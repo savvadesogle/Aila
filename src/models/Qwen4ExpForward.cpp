@@ -1241,7 +1241,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                 int cold = 0, cold_prev = 0, overlap = 0;
                 for (int k = 0; k < top_k; ++k) {
                     const int e = router_host_ids_[k];
-                    const bool is_cold = adaptive_cache_.GetSlot(L, e) < 0;
+                    const bool is_cold = adaptive_cache_.GetSlot(L, e) < 0 && !IsDualGpuResident(L, e);
                     bool in_prev = false;
                     if (s_route_prev_valid[L]) {
                         for (int j = 0; j < top_k; ++j) {
@@ -1294,7 +1294,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             std::array<int, 16> miss_ids{}, miss_ranks{};
             for (int k = 0; k < top_k; ++k) {
                 const int e = router_host_ids_[k];
-                if (adaptive_cache_.GetSlot(L, e) < 0) {
+                if (adaptive_cache_.GetSlot(L, e) < 0 && !IsDualGpuResident(L, e)) {
                     miss_ids[miss_n] = e;
                     miss_ranks[miss_n] = k;
                     ++miss_n;
@@ -1455,8 +1455,18 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     }
     if (run_adaptive_swap_now) {
         if (defer_adaptive_swap_to_caller_) {
+            // Preserve the deferred-swap contract under dual-GPU:
+            // RunPendingAdaptiveSwap no-ops while DualGpuEnabled().
             pending_adaptive_swap_ = true;
             pending_adaptive_max_swaps_ = adaptive_max_swaps;
+        } else if (DualGpuEnabled()) {
+            // v1 keeps both pools static: PlanSwaps is GPU1-only and would
+            // wastefully promote GPU2-resident experts. Decay still applies.
+            static const bool s_adaptive_swap_decay =
+                aila::env::read_flag("AILA_Q4E_ADAPTIVE_SWAP_DECAY", true);
+            if (s_adaptive_swap_decay) {
+                adaptive_cache_.Decay(end_of_prefill ? 0.50f : 0.85f);
+            }
         } else {
             static const int s_max_per_layer = std::max(1, aila::env::read_int_raw("AILA_Q4E_MAX_SWAPS_PER_LAYER", 2));
             auto swap_plans = adaptive_cache_.PlanSwaps(s_max_per_layer, adaptive_max_swaps);

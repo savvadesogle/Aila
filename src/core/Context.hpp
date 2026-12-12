@@ -32,8 +32,10 @@ class Context {
 public:
     Context() : Context(nullptr) {}
     explicit Context(Trace* trace, bool enableProfiling = false)
+        : Context(trace, enableProfiling, select_default_device()) {}
+    Context(Trace* trace, bool enableProfiling, sycl::device device)
         : trace_(trace), async_errors_(std::make_shared<aila::AsyncErrorState>()),
-          q_(select_default_device(),
+          q_(std::move(device),
              [errors = async_errors_](sycl::exception_list exceptions) noexcept {
                  for (const auto& error : exceptions) errors->Record(error);
              },
@@ -41,6 +43,17 @@ public:
                  ? sycl::property_list{sycl::property::queue::in_order(),
                                        sycl::property::queue::enable_profiling()}
                  : sycl::property_list{sycl::property::queue::in_order()}) {
+        TraceScope stage(trace_, TraceStage::ContextInitialize);
+        stage.Complete();
+        CheckTrace();
+    }
+
+    // Shares the primary Context's SYCL context (required for cross-device
+    // USM visibility) while targeting @p queue's device. The queue's own
+    // async handler remains authoritative for that queue.
+    explicit Context(sycl::queue queue, Trace* trace = nullptr)
+        : trace_(trace), async_errors_(std::make_shared<aila::AsyncErrorState>()),
+          q_(std::move(queue)) {
         TraceScope stage(trace_, TraceStage::ContextInitialize);
         stage.Complete();
         CheckTrace();
@@ -61,6 +74,7 @@ public:
     }
 
     sycl::queue& queue() { async_errors_->Rethrow(); CheckTrace(); return q_; }
+    sycl::device device() const { return q_.get_device(); }
     aurex::Context& aurex();
     std::shared_ptr<aurex::Context> aurex_shared();
     bool has_aurex() const noexcept { return static_cast<bool>(aurex_ctx_); }
@@ -519,3 +533,25 @@ private:
         }
     }
 };
+
+// Selects a second GPU distinct from @p primary for the dual-GPU
+// expert-parallel experiment (AILA_Q4E_SECOND_GPU). Honors
+// AILA_Q4E_SECOND_GPU_INDEX when set (>= 0 picks that GPU enumeration index,
+// failing closed if it equals the primary); otherwise returns the first
+// enumerated GPU that is not the primary device.
+inline bool select_second_gpu_device(const sycl::device& primary, sycl::device& out) {
+    aila::env::ensure_sycl_runtime_initialized();
+    const auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
+    if (gpus.size() < 2) return false;
+    const int index = aila::env::read_int("AILA_Q4E_SECOND_GPU_INDEX", -1);
+    if (index >= 0) {
+        if (static_cast<size_t>(index) >= gpus.size()) return false;
+        if (gpus[static_cast<size_t>(index)] == primary) return false;
+        out = gpus[static_cast<size_t>(index)];
+        return true;
+    }
+    for (const auto& gpu : gpus) {
+        if (!(gpu == primary)) { out = gpu; return true; }
+    }
+    return false;
+}

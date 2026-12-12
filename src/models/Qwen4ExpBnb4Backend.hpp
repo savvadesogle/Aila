@@ -553,6 +553,16 @@ public:
     aila::Qwen4ExpHostArena& host_arena() noexcept { return host_arena_; }
     const aila::Qwen4ExpAdaptiveCache& adaptive_cache() const noexcept { return adaptive_cache_; }
     aila::Qwen4ExpAdaptiveCache& adaptive_cache() noexcept { return adaptive_cache_; }
+    // Dual-GPU expert-parallel experiment (AILA_Q4E_SECOND_GPU=1, Qwen4-35B-A3B):
+    // a second resident expert pool on a distinct GPU. Experts resident there
+    // execute on that GPU; RAM arena copies are retained in v1 as the prefill
+    // fallback. Disabled (single-GPU path byte-identical) unless opted in.
+    bool DualGpuEnabled() const noexcept { return dual_gpu_enabled_; }
+    const aila::Qwen4ExpAdaptiveCache& gpu2_cache() const noexcept { return gpu2_cache_; }
+    bool IsDualGpuResident(int layer, int expert_id) const noexcept {
+        return dual_gpu_enabled_ && gpu2_cache_.IsAllocated() &&
+               gpu2_cache_.GetSlot(layer, expert_id) >= 0;
+    }
     bool HasResidentEmbedding() const noexcept { return embed_host_.valid() && resident_embedding_ != nullptr; }
     bool HasResidentPleShards() const noexcept { return ple_.has_resident_host_shards(); }
 
@@ -746,6 +756,19 @@ private:
     aila::Qwen4ExpExpertExecutor expert_executor_;
     aila::Qwen4ExpHostArena host_arena_;
     aila::Qwen4ExpAdaptiveCache adaptive_cache_;
+    // Dual-GPU experiment state (see DualGpuEnabled). Removal order in the
+    // destructor is explicit because gpu2 allocations are freed through
+    // gpu2_ctx_ before that context is reset.
+    std::unique_ptr<Context> gpu2_ctx_;
+    aila::Qwen4ExpAdaptiveCache gpu2_cache_;
+    bool dual_gpu_enabled_ = false;
+    std::vector<aila::LayerNestedMetadata> gpu2_nested_meta_;
+    std::vector<void*> gpu2_nested_allocs_;
+    bf16* gpu2_x_ = nullptr;
+    bf16* gpu2_h_ = nullptr;
+    float* gpu2_down_ = nullptr;
+    bf16* gpu2_x_host_ = nullptr;
+    float* gpu2_down_host_ = nullptr;
     std::unique_ptr<sycl::queue> copy_q_;
     int ping_pong_index_ = 0;
     void* resident_embedding_ = nullptr;

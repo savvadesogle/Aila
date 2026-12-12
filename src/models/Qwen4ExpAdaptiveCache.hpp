@@ -261,6 +261,15 @@ public:
     /// Record individual expert access
     void RecordAccess(int layer, int expert_id, float weight = 1.0f);
 
+    /// Converts previously counted misses into hits for experts served by an
+    /// external resident tier (dual-GPU experiment). Call after ObserveRouting.
+    void RecordExternalHits(int count) noexcept {
+        if (count <= 0) return;
+        const uint64_t converted = std::min<uint64_t>(static_cast<uint64_t>(count), stats_.cache_misses);
+        stats_.cache_misses -= converted;
+        stats_.cache_hits += converted;
+    }
+
     /// Decay historical frequency usage by decay_factor (e.g. 0.7f)
     void Decay(float factor = -1.0f);
 

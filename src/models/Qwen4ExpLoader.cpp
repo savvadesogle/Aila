@@ -85,6 +85,22 @@ Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
         try { copy_q_->wait(); } catch (...) {}
         copy_q_.reset();
     }
+    if (gpu2_ctx_) (void)gpu2_ctx_->drain_noexcept();
+    gpu2_cache_.Release();
+    if (gpu2_ctx_) {
+        for (void* p : gpu2_nested_allocs_) if (p) gpu2_ctx_->free_device(p);
+        gpu2_nested_allocs_.clear();
+        gpu2_nested_meta_.clear();
+        if (gpu2_x_) gpu2_ctx_->free_device(gpu2_x_);
+        if (gpu2_h_) gpu2_ctx_->free_device(gpu2_h_);
+        if (gpu2_down_) gpu2_ctx_->free_device(gpu2_down_);
+        if (gpu2_x_host_) gpu2_ctx_->free_host(gpu2_x_host_);
+        if (gpu2_down_host_) gpu2_ctx_->free_host(gpu2_down_host_);
+        gpu2_x_ = nullptr; gpu2_h_ = nullptr; gpu2_down_ = nullptr;
+        gpu2_x_host_ = nullptr; gpu2_down_host_ = nullptr;
+    }
+    gpu2_ctx_.reset();
+    dual_gpu_enabled_ = false;
     adaptive_cache_.Release();
     host_arena_.Release();
     if (resident_embedding_) {
@@ -871,6 +887,60 @@ bool Qwen4ExpBnb4Backend::load(
         if (error_message) *error_message="Qwen4Exp resident cache exceeds the admitted VRAM budget";
         return false;
     }
+    // Dual-GPU expert-parallel experiment (opt-in, default off): a second
+    // resident expert pool on a distinct GPU. Selection failures fall back to
+    // the single-GPU path; v1 supports only the Qwen4-35B-A3B geometry
+    // (40 layers x 256 experts), whose full expert payload can become
+    // GPU-resident across two 16 GB cards.
+    const bool want_second_gpu = aila::env::read_flag("AILA_Q4E_SECOND_GPU", false);
+    const bool is_35b_geometry = cfg_.num_hidden_layers == 40 && cfg_.num_experts == 256;
+    int gpu2_slot_count = 0;
+    bool gpu2_cache_ready = false;
+    if (want_second_gpu && !is_35b_geometry) {
+        AILA_LOG_WARN("[Q4E DualGPU] AILA_Q4E_SECOND_GPU=1 ignored: v1 supports only Qwen4-35B-A3B geometry (40x256)");
+    } else if (want_second_gpu) {
+        sycl::device gpu2_device;
+        if (!select_second_gpu_device(ctx.device(), gpu2_device)) {
+            AILA_LOG_WARN("[Q4E DualGPU] no distinct second GPU found; continuing single-GPU");
+        } else {
+            try {
+                sycl::queue gpu2_queue(ctx.queue().get_context(), gpu2_device,
+                    [](sycl::exception_list exceptions) noexcept {
+                        for (const auto& e : exceptions) {
+                            try {
+                                if (e) std::rethrow_exception(e);
+                            } catch (const std::exception& ex) {
+                                std::fprintf(stderr, "[gpu2 async exception] %s\n", ex.what());
+                            } catch (...) {
+                                std::fprintf(stderr, "[gpu2 async exception] unknown\n");
+                            }
+                        }
+                    },
+                    sycl::property_list{sycl::property::queue::in_order()});
+                gpu2_ctx_ = std::make_unique<Context>(std::move(gpu2_queue), nullptr);
+                const int remaining_slots = total_model_experts - cache_cfg.num_gpu_slots;
+                const int gpu2_slots_env = aila::env::read_int("AILA_Q4E_GPU2_SLOTS", 0);
+                if (gpu2_slots_env > 0) {
+                    gpu2_slot_count = std::min(remaining_slots, gpu2_slots_env);
+                } else {
+                    const size_t gpu2_total = gpu2_device.get_info<sycl::info::device::global_mem_size>();
+                    const size_t gpu2_reserve = static_cast<size_t>(
+                        std::max(0, aila::env::read_int("AILA_Q4E_GPU2_RESERVE_MB", 1024))) << 20;
+                    const size_t gpu2_avail = gpu2_total > gpu2_reserve ? gpu2_total - gpu2_reserve : 0;
+                    gpu2_slot_count = std::min(remaining_slots, static_cast<int>(gpu2_avail / slot_bytes));
+                }
+                if (gpu2_slot_count <= 0) {
+                    AILA_LOG_WARN("[Q4E DualGPU] second GPU has no room for expert slots; continuing single-GPU");
+                    gpu2_ctx_.reset();
+                }
+            } catch (const std::exception& e) {
+                AILA_LOG_WARN("[Q4E DualGPU] second GPU setup failed (%s); continuing single-GPU", e.what());
+                gpu2_ctx_.reset();
+                gpu2_slot_count = 0;
+            }
+        }
+    }
+    const bool dual_gpu_requested = gpu2_ctx_ != nullptr && gpu2_slot_count > 0;
     const auto hotset_profile_path=aila::env::read_string("AILA_Q4E_HOTSET_PROFILE","");
     const bool profile_hotset=!hotset_profile_path.empty();
     const auto hotset_export_path=aila::env::read_string("AILA_Q4E_HOTSET_EXPORT","");
@@ -906,7 +976,7 @@ bool Qwen4ExpBnb4Backend::load(
                 return false;
             }
             const size_t resident_rank_count=std::min<size_t>(
-                static_cast<size_t>(cache_cfg.num_gpu_slots),policy.ranking.size());
+                static_cast<size_t>(dual_gpu_requested ? cache_cfg.num_gpu_slots + gpu2_slot_count : cache_cfg.num_gpu_slots),policy.ranking.size());
             initial_ranked_profile.reserve(resident_rank_count);
             for (size_t i=0;i<resident_rank_count;++i) {
                 const int key=policy.ranking[i];
@@ -964,6 +1034,117 @@ bool Qwen4ExpBnb4Backend::load(
     }
     adaptive_cache_.FinishInitialLoad(ctx.queue());
     load_mark("FinishInitialLoad");
+    if (dual_gpu_requested) {
+        // Second resident pool on GPU2: disjoint continuation of the ranked
+        // hotset (GPU1 keeps the first num_gpu_slots). Weights come from the
+        // RAM arena payloads (GPU2 experts are not GPU1-owned, so their arena
+        // pointers are valid DMA sources); nested metadata is replicated onto
+        // GPU2 because device pointers are per-device. Any failure falls back
+        // to the single-GPU residency computed above.
+        try {
+            const size_t gpu2_total = gpu2_ctx_->device().get_info<sycl::info::device::global_mem_size>();
+            const size_t gpu2_reserve = static_cast<size_t>(
+                std::max(0, aila::env::read_int("AILA_Q4E_GPU2_RESERVE_MB", 1024))) << 20;
+            gpu2_ctx_->set_allocation_limits(gpu2_total > gpu2_reserve ? gpu2_total - gpu2_reserve : 0, 0);
+            aila::AdaptiveCacheConfig gpu2_cfg = cache_cfg;
+            gpu2_cfg.num_gpu_slots = gpu2_slot_count;
+            gpu2_cfg.staging_slots_per_buffer = 1;  // GPU2 pool never stages cold experts.
+            std::string gpu2_error;
+            if (!gpu2_cache_.Allocate(*gpu2_ctx_, gpu2_cfg, &gpu2_error))
+                throw std::runtime_error(gpu2_error.empty() ? "GPU2 expert pool allocation failed" : gpu2_error);
+            std::vector<std::pair<int,int>> gpu2_profile;
+            gpu2_profile.reserve(static_cast<size_t>(gpu2_slot_count));
+            {
+                std::vector<char> taken(static_cast<size_t>(total_model_experts), 0);
+                for (int s = 0; s < adaptive_cache_.NumGpuSlots(); ++s) {
+                    const auto resident = adaptive_cache_.GetResidentEntry(s);
+                    if (resident.layer >= 0 && resident.expert_id >= 0)
+                        taken[static_cast<size_t>(resident.layer) * cfg_.num_experts + resident.expert_id] = 1;
+                }
+                auto try_add = [&](int l, int e) {
+                    if (static_cast<int>(gpu2_profile.size()) >= gpu2_slot_count) return;
+                    if (l < 0 || l >= cfg_.num_hidden_layers || e < 0 || e >= cfg_.num_experts) return;
+                    const size_t key = static_cast<size_t>(l) * cfg_.num_experts + e;
+                    if (taken[key]) return;
+                    taken[key] = 1;
+                    gpu2_profile.emplace_back(l, e);
+                };
+                if (profile_hotset) {
+                    for (const auto& kv : initial_ranked_profile) try_add(kv.first, kv.second);
+                } else {
+                    for (int idx = 0; idx < aila::kDefaultHotExperts35BGlobalCount; ++idx) {
+                        const uint16_t key = aila::kQwen4Exp35BDefaultHotKeys[idx];
+                        try_add(key / 256, key % 256);
+                        if (static_cast<int>(gpu2_profile.size()) >= gpu2_slot_count) break;
+                    }
+                }
+                for (int e = 0; e < cfg_.num_experts && static_cast<int>(gpu2_profile.size()) < gpu2_slot_count; ++e)
+                    for (int l = 0; l < cfg_.num_hidden_layers && static_cast<int>(gpu2_profile.size()) < gpu2_slot_count; ++l)
+                        try_add(l, e);
+            }
+            gpu2_cache_.InitializeResidency(&gpu2_profile);
+            for (int s = 0; s < gpu2_cache_.NumGpuSlots(); ++s) {
+                const auto resident = gpu2_cache_.GetResidentEntry(s);
+                host_arena_.DmaTransferToGpu(gpu2_ctx_->queue(), gpu2_cache_.GetSlotDevicePtr(s),
+                                             resident.layer, resident.expert_id).wait_and_throw();
+            }
+            gpu2_cache_.FinishInitialLoad(gpu2_ctx_->queue());
+            gpu2_nested_meta_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
+            for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+                const auto& src = host_arena_.GetLayerNestedMetadata(layer);
+                auto& dst = gpu2_nested_meta_[static_cast<size_t>(layer)];
+                dst = src;
+                const size_t gu_bytes = src.gu_nested_absmax.size() * sizeof(float);
+                const size_t dn_bytes = src.dn_nested_absmax.size() * sizeof(float);
+                const size_t gu_map_bytes = src.gu_nested_quant_map.size() * sizeof(float);
+                const size_t dn_map_bytes = src.dn_nested_quant_map.size() * sizeof(float);
+                void* dev = gpu2_ctx_->alloc_device(gu_bytes + dn_bytes + gu_map_bytes + dn_map_bytes);
+                gpu2_nested_allocs_.push_back(dev);
+                auto* base = static_cast<uint8_t*>(dev);
+                dst.gu_nested_absmax_dev = reinterpret_cast<const float*>(base);
+                dst.dn_nested_absmax_dev = reinterpret_cast<const float*>(base + gu_bytes);
+                dst.gu_nested_quant_map_dev = reinterpret_cast<const float*>(base + gu_bytes + dn_bytes);
+                dst.dn_nested_quant_map_dev = reinterpret_cast<const float*>(base + gu_bytes + dn_bytes + gu_map_bytes);
+                gpu2_ctx_->queue().memcpy(base, src.gu_nested_absmax.data(), gu_bytes);
+                gpu2_ctx_->queue().memcpy(base + gu_bytes, src.dn_nested_absmax.data(), dn_bytes);
+                gpu2_ctx_->queue().memcpy(base + gu_bytes + dn_bytes, src.gu_nested_quant_map.data(), gu_map_bytes);
+                gpu2_ctx_->queue().memcpy(base + gu_bytes + dn_bytes + gu_map_bytes, src.dn_nested_quant_map.data(), dn_map_bytes);
+            }
+            gpu2_ctx_->queue().wait_and_throw();
+            gpu2_x_ = static_cast<bf16*>(gpu2_ctx_->alloc_device(static_cast<size_t>(hidden_size_) * sizeof(bf16)));
+            gpu2_h_ = static_cast<bf16*>(gpu2_ctx_->alloc_device(
+                static_cast<size_t>(cfg_.num_experts_per_tok) * cfg_.moe_intermediate_size * sizeof(bf16)));
+            gpu2_down_ = static_cast<float*>(gpu2_ctx_->alloc_device(
+                static_cast<size_t>(cfg_.num_experts_per_tok) * hidden_size_ * sizeof(float)));
+            gpu2_x_host_ = static_cast<bf16*>(gpu2_ctx_->alloc_host(static_cast<size_t>(hidden_size_) * sizeof(bf16)));
+            gpu2_down_host_ = static_cast<float*>(gpu2_ctx_->alloc_host(
+                static_cast<size_t>(cfg_.num_experts_per_tok) * hidden_size_ * sizeof(float)));
+            dual_gpu_enabled_ = true;
+            gpu2_cache_ready = true;
+            AILA_LOG_INFO("[Q4E DualGPU] enabled: gpu1_slots=%d gpu2_slots=%d combined_resident=%d/%d",
+                adaptive_cache_.NumGpuSlots(), gpu2_cache_.NumGpuSlots(),
+                adaptive_cache_.NumGpuSlots() + gpu2_cache_.NumGpuSlots(), total_model_experts);
+        } catch (const std::exception& e) {
+            AILA_LOG_WARN("[Q4E DualGPU] GPU2 pool setup failed (%s); continuing single-GPU", e.what());
+            dual_gpu_enabled_ = false;
+            gpu2_cache_ready = false;
+            if (gpu2_ctx_) (void)gpu2_ctx_->drain_noexcept();
+            gpu2_cache_.Release();
+            if (gpu2_ctx_) {
+                for (void* p : gpu2_nested_allocs_) if (p) gpu2_ctx_->free_device(p);
+                gpu2_nested_allocs_.clear();
+                gpu2_nested_meta_.clear();
+                if (gpu2_x_) gpu2_ctx_->free_device(gpu2_x_);
+                if (gpu2_h_) gpu2_ctx_->free_device(gpu2_h_);
+                if (gpu2_down_) gpu2_ctx_->free_device(gpu2_down_);
+                if (gpu2_x_host_) gpu2_ctx_->free_host(gpu2_x_host_);
+                if (gpu2_down_host_) gpu2_ctx_->free_host(gpu2_down_host_);
+                gpu2_x_ = nullptr; gpu2_h_ = nullptr; gpu2_down_ = nullptr;
+                gpu2_x_host_ = nullptr; gpu2_down_host_ = nullptr;
+            }
+            gpu2_ctx_.reset();
+        }
+    }
     copy_q_=std::make_unique<sycl::queue>(ctx.queue().get_context(),ctx.queue().get_device(),
         [](sycl::exception_list exceptions) noexcept {
             for (const auto& e : exceptions) {

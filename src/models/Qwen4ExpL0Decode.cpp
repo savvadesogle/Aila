@@ -217,6 +217,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         cfg_.indexer_kv_heads != 1 || cfg_.indexer_head_dim != 128 ||
         cfg_.num_experts_per_tok < 1 ||
         cfg_.num_experts_per_tok * rows > Qwen4ExpL0DecodePlan::kMaxTopK || !head_l0_ok ||
+        DualGpuEnabled() ||
         !adaptive_cache_.IsAllocated() || !adaptive_cache_.DeviceSlotTable() ||
         adaptive_cache_.NumGpuSlots() <= 0 ||
         !embed_host_.valid() || !embed_host_rows_ || !router_host_ids_ ||
@@ -1068,7 +1069,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         !options.need_logits || options.checkpoint_after > 0 ||
         decodeHcReferenceForTest_ || gpuNf4Q8ReferenceForTest_ ||
         component_profile_active_for_test_ || resident_probe_ != nullptr ||
-        session.HasVisionOrMrope() ||
+        session.HasVisionOrMrope() || DualGpuEnabled() ||
         session.graph_gdn_state_enabled_ || !adaptive_cache_.IsAllocated() ||
         host_arena_.NumLayers() <= 0 || (!lmHeadQ8Enabled_ && !lmHeadNf4Enabled_) || !embed_host_.valid()) {
         return false;

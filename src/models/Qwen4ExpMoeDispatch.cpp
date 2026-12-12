@@ -79,7 +79,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
         // with the PrepareDecodeVerification scratch present (MTP path) and a
         // complete arena/GPU cover for every routed rank; otherwise the
         // per-token loop below is byte-for-byte unchanged.
-        bool arena_verify = verify_rows && count >= 2 && count <= 4 && !decodeHcReferenceForTest_ &&
+        bool arena_verify = !DualGpuEnabled() && verify_rows && count >= 2 && count <= 4 && !decodeHcReferenceForTest_ &&
             verify_down_.valid() && verify_weights_.valid() &&
             expert_executor_.CanExecuteArenaVerifyRows(host_arena_, count, top_k);
         if (arena_verify)
@@ -153,7 +153,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
         // prefix and fails closed on any drift. Any unmet condition drops back
         // to the untouched per-row G1 path.
         static const bool s_verify_cpu_batch = aila::env::read_flag("AILA_Q4E_VERIFY_CPU_BATCH", true);
-        bool verify_cpu_batch = s_verify_cpu_batch && verify_cpu_cold && !d1_stash_valid &&
+        bool verify_cpu_batch = !DualGpuEnabled() && s_verify_cpu_batch && verify_cpu_cold && !d1_stash_valid &&
             expert_executor_.CanExecuteArenaColdRows(count);
         bool batch_all_hits = false;
         std::array<std::array<int, kMaxTopK>, 4> pre_hit_slots{}, pre_hit_ranks{}, pre_miss_experts{}, pre_miss_ranks{};
@@ -212,7 +212,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
             }
         }
 
-        const bool batch_split_gpu_join = (verify_cpu_batch || batch_all_hits) && verify_down_.valid();
+        const bool batch_split_gpu_join = !DualGpuEnabled() && (verify_cpu_batch || batch_all_hits) && verify_down_.valid();
         const bool batch_pack_gpu_hot = batch_split_gpu_join;
         std::array<ops::MoeExpertSlotDev, 16> combined_hot{};
         std::array<int, 16> combined_tokens{}, combined_ranks{};
@@ -241,6 +241,10 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
             std::array<int, kMaxTopK> hit_ranks{};
             std::array<int, kMaxTopK> miss_experts{};
             std::array<int, kMaxTopK> miss_ranks{};
+            // GPU2-resident ("warm") experts for the dual-GPU experiment.
+            int warm_count = 0;
+            std::array<int, kMaxTopK> warm_slots{};
+            std::array<int, kMaxTopK> warm_ranks{};
 
             if (pre_classified) {
                 hit_count = pre_hit_count[t];
@@ -261,6 +265,10 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                         hit_slots[hit_count] = slot;
                         hit_ranks[hit_count] = k;
                         hit_count++;
+                    } else if (DualGpuEnabled() && gpu2_cache_.GetSlot(layer, exp_id) >= 0) {
+                        warm_slots[warm_count] = gpu2_cache_.GetSlot(layer, exp_id);
+                        warm_ranks[warm_count] = k;
+                        ++warm_count;
                     } else {
                         miss_experts[miss_count] = exp_id;
                         miss_ranks[miss_count] = k;
@@ -272,6 +280,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
             // 2. Observe routing for frequency tracking & stats
             if (cold_epoch_enabled_) {
                 adaptive_cache_.ObserveRouting(layer, t_ids, top_k, 1.0f);
+                if (warm_count > 0) adaptive_cache_.RecordExternalHits(warm_count);
             }
             if (export_enabled_ && cold_epoch_enabled_) export_policy_.Observe(layer, t_ids, 1, top_k, false);
 
@@ -453,6 +462,42 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                 adaptive_cache_.RecordStagingConsumer(staging.ping_pong_index,last);
             }
 
+            // Dual-GPU: execute GPU2-resident ("warm") experts on GPU2 and copy
+            // their rank rows back into the shared down buffer. The copy-back
+            // submissions on the primary in-order queue (assigned to `last`)
+            // order the rows before the ordered accumulate below.
+            if (DualGpuEnabled() && warm_count > 0) {
+                if (!gpu2_ctx_ || !gpu2_x_ || !gpu2_h_ || !gpu2_down_ ||
+                    !gpu2_x_host_ || !gpu2_down_host_)
+                    throw std::logic_error("Qwen4Exp DualGPU: warm scratch buffers unavailable");
+                std::array<ops::MoeExpertSlotDev, kMaxTopK> warm{};
+                for (int i = 0; i < warm_count; ++i)
+                    warm[i] = gpu2_cache_.GetResidentSlotDev(warm_slots[i], &gpu2_nested_meta_[layer]);
+                sycl::event x_ev = ctx.queue().memcpy(gpu2_x_host_, x_t,
+                    static_cast<size_t>(hidden_size_) * sizeof(bf16));
+                x_ev.wait_and_throw();
+                const sycl::event gx_ev = gpu2_ctx_->queue().memcpy(gpu2_x_, gpu2_x_host_,
+                    static_cast<size_t>(hidden_size_) * sizeof(bf16));
+                sycl::event gev = ops::moe_decode_gate_up_swiglu_grouped(
+                    *gpu2_ctx_, warm.data(), nullptr, gpu2_x_, gpu2_h_, warm_count,
+                    hidden_size_, intermediate, 64, &gx_ev, nullptr, nested, nested_fixed256);
+                sycl::event dev = ops::moe_decode_down_to_rank_f32(
+                    *gpu2_ctx_, warm.data(), warm_ranks.data(), gpu2_h_, gpu2_down_,
+                    warm_count, top_k, intermediate, hidden_size_, 64,
+                    nullptr, nullptr, &gev, nested, nested_fixed256);
+                sycl::event back_ev = gpu2_ctx_->queue().memcpy(gpu2_down_host_, gpu2_down_,
+                    static_cast<size_t>(top_k) * hidden_size_ * sizeof(float));
+                back_ev.wait_and_throw();
+                for (int i = 0; i < warm_count; ++i) {
+                    last = ctx.queue().memcpy(row_down + static_cast<size_t>(warm_ranks[i]) * hidden_size_,
+                        gpu2_down_host_ + static_cast<size_t>(warm_ranks[i]) * hidden_size_,
+                        static_cast<size_t>(hidden_size_) * sizeof(float));
+                }
+                // Do not let the next row/layer overwrite gpu2_down_host_ while
+                // this primary-queue copy is still reading it.
+                last.wait_and_throw();
+            }
+
             if (batch_split_gpu_join) {
                 batch_device_live[t] = hit_count > 0 || staging.count > 0;
                 batch_device_last[t] = last;
@@ -464,7 +509,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
             // P1: release the queued kernels before the host blocks on the CPU
             // join (a condvar wait, not a SYCL wait), so the GPU executes the
             // resident/cold expert kernels while the CPU finishes its rows.
-            bool device_event_live = hit_count > 0 || staging.count > 0;
+            bool device_event_live = hit_count > 0 || staging.count > 0 || warm_count > 0;
             if (s_join_release) {
                 if (!device_event_live) {
                     last = ctx.queue().ext_oneapi_submit_barrier();
@@ -689,6 +734,12 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
     if (cold_epoch_enabled_) {
         const float prefill_weight = std::min(1.0f, 32.0f / static_cast<float>(std::max(1, count)));
         adaptive_cache_.ObserveRouting(layer, router_host_ids_, count * top_k, prefill_weight);
+        if (DualGpuEnabled()) {
+            int warm_n = 0;
+            for (int i = 0; i < count * top_k; ++i)
+                if (IsDualGpuResident(layer, router_host_ids_[i])) ++warm_n;
+            if (warm_n > 0) adaptive_cache_.RecordExternalHits(warm_n);
+        }
     }
     if (export_enabled_ && cold_epoch_enabled_) export_policy_.Observe(layer, router_host_ids_, count, top_k, true);
     std::fill(prefill_expert_uses_.begin(),prefill_expert_uses_.end(),0);
@@ -1138,6 +1189,13 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
 void Qwen4ExpBnb4Backend::RunPendingAdaptiveSwap(Context& ctx) {
     if (!pending_adaptive_swap_) return;
     pending_adaptive_swap_ = false;
+    if (DualGpuEnabled()) {  // v1: static dual-GPU pools; keep decay symmetric
+        pending_adaptive_max_swaps_ = 0;
+        static const bool s_adaptive_swap_decay =
+            aila::env::read_flag("AILA_Q4E_ADAPTIVE_SWAP_DECAY", true);
+        if (s_adaptive_swap_decay) adaptive_cache_.Decay(0.92f);
+        return;
+    }
     const int max_swaps = pending_adaptive_max_swaps_;
     pending_adaptive_max_swaps_ = 0;
     static const int s_max_per_layer = std::max(1, aila::env::read_int_raw("AILA_Q4E_MAX_SWAPS_PER_LAYER", 2));
