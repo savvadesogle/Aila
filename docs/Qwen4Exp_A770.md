@@ -48,6 +48,26 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
 - **Adjacent-slot copy coalescing**: Consecutive cold experts in the arena are merged into single contiguous `memcpy` transfers (~13–20 MB each).
 - **Decoupled host submission & dequant release fence**: `StageColdExpertsAsync` does not stall the host submit thread on `staging_copy_` under `direct_arena`, and each staging bank is released as soon as `submit_dequant` completes (`AILA_Q4E_STAGE_DEQUANT_FENCE=1`) rather than waiting for the end of the chunk's GEMM/scatter pipeline.
 
+### 2.4 Dual-GPU Expert-Parallel Experiment (`Qwen4-35B-A3B`, branch `exp/q4e-35b-dual-gpu`)
+
+**Goal**: keep the (layer, expert) weights and the MoE compute on the same GPU (expert-parallelism), so PCIe carries only activations (~4 KB/token/layer at `hidden=2048`) instead of the **1,622,400 B** per-expert slot. This is the GPU analogue of the existing CPU-overlap cold path — CPU AVX2 overlap is already measured **1.6–2.1× faster than PCIe staging** on this model (`73.8–90.1 tok/s` vs `24.2–32.5 tok/s`), so a second A770 executing its resident experts locally should beat both.
+
+**Why 35B first**: `40 layers × 256 experts × 1.62 MB ≈ 16.6 GB` total expert payload. A single 16 GB A770 admits `6,462` slots (Round 14); the remaining **~3,780 experts (~6.1 GB)** fit on a second, otherwise-empty GPU with room to spare — i.e. **100% VRAM-resident experts** is reachable, retiring the CPU cold-join wait (`0.34 ms` after the global hotset) and the host arena from the decode critical path entirely. `Qwen3.8-Flash-Next` (62.3 GB of experts) can only grow its hotset, never full residency.
+
+**Design (opt-in, default-OFF; single-GPU behaviour unchanged when disabled)**:
+
+- **Three residency tiers per layer**: GPU0-hot (existing `Qwen4ExpAdaptiveCache`, static weights/KV/lm_head stay here), GPU1-warm (new expert pool on the second device, weights only), RAM cold (`Qwen4ExpHostArena` + CPU overlap as the fallback for anything non-resident on both).
+- **Device selection**: `Context` grows an optional second queue/context (`AILA_Q4E_SECOND_GPU=1`); the primary device remains `sycl::default_selector_v`. GPU1 gets its own `aurex::Context` (kernels are device-bound) and its own USM budget ledger; DXGI budget query must run per-device.
+- **Routing**: per-layer top-8 split by residency (GPU0 / GPU1 / CPU-RAM). GPU1 executes its subset on its own queue; GPU0 continues attention/GDN/HC. Join = ordered accumulate reduction of the three partials (mirrors the existing GPU-hot + CPU-cold join semantics, including route weights by value).
+- **Load-time placement**: initial ranking from `kQwen4Exp35BDefaultHotKeys[7200]` extended by the next-ranked keys into GPU1 slots; `HostArena` then holds only the (hopefully zero) non-resident remainder. Adaptive swaps learn over both pools — candidate/victim selection is global (usage-scored), placement respects per-device slot ownership.
+- **L0 Decode Graph**: the monolithic/native per-layer graphs capture a single device; dual-GPU mode must either gate the graph off for layers with GPU1-resident routed experts, or record cross-device command lists with `zeEvent` waits. v1 targets the SYCL path + prefill; graph-compatible dual-GPU recording is a follow-up, not a blocker.
+- **Prefill**: broadcast the MoE input rows to GPU1, run grouped experts locally per device, reduce. Activation broadcast per chunk is negligible vs expert weight traffic.
+- **Fallback safety**: any failure to enumerate/select the second device (or `AILA_Q4E_SECOND_GPU=0`) silently keeps today's single-GPU path — the experiment must never regress the shipping configuration.
+
+**Expected effect (to be measured, not assumed)**: decode is expert-bandwidth/cold-join bound; removing CPU cold compute + PCIe weight staging in favour of local VRAM reads should lift single-stream decode meaningfully above the current `85.00 tok/s` B1 / `109.64 tok/s` T=2 (Round 15 scoreboard), and 8K-class prefill above `1,882 tok/s` (Round 14). Honest risk: per-layer join exposes the slower straggler, and imbalance between hotsets can cap the gain well below 2×. Success gate per AGENTS.md §8: paired back-to-back A/B in one session, Tier 1–3 green, promote-or-prune.
+
+**Out of scope for v1**: Flash-Next 512-expert geometry, MTP draft on GPU2 (draft stays GPU0), tensor/data parallelism of attention or dense projections, Linux parity (Windows/DXGI path first).
+
 ---
 
 ## 3. Prefill & Decode Architecture & Latest Scoreboard
