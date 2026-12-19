@@ -756,6 +756,141 @@ void test_block_file_primitives() {
     std::cout << "  BlockFile batching, range checks and the aligned slot path verified! [PASSED]\n";
 }
 
+// Real-model check of the block reader: byte equality against the mmap reader
+// on the deployed shards plus a first/second-read timing table. Enabled only
+// when AILA_Q4E_EXPERT_BLOCKS names the packed block image and the model
+// directory is available (AILA_QWEN4EXP_MODEL_DIR), so the default ctest run
+// without a model stays untouched.
+void test_real_model_blockfile_ab() {
+    const char* spec_env = std::getenv("AILA_Q4E_EXPERT_BLOCKS");
+    const std::string spec = spec_env ? spec_env : "";
+    const std::string model_dir = resolve_qwen4exp_model_dir();
+    if (spec.empty() || model_dir.empty()) {
+        std::cout << "[Test 9] skipped (set AILA_Q4E_EXPERT_BLOCKS and AILA_QWEN4EXP_MODEL_DIR to run)\n";
+        return;
+    }
+    std::cout << "[Test 9] Real-model block reader check: model=" << model_dir
+              << " blocks=" << spec << "\n";
+
+    auto ends_with = [](const std::string& text, const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+    };
+    std::string image_path, index_path;
+    if (ends_with(spec, ".bin")) {
+        image_path = spec;
+        index_path = spec.substr(0, spec.size() - 4) + ".idx";
+    } else if (ends_with(spec, ".idx")) {
+        index_path = spec;
+        image_path = spec.substr(0, spec.size() - 4) + ".bin";
+    } else {
+        image_path = spec + ".bin";
+        index_path = spec + ".idx";
+    }
+
+    const aila::ExpertBlockIndex index = aila::load_expert_block_index(index_path);
+    ModelWeights weights = LoadModelWeightsLazy(model_dir);
+    const int num_experts = static_cast<int>(index.num_experts);
+    const int num_layers = static_cast<int>(index.num_layers);
+    const size_t per_expert = static_cast<size_t>(num_experts);
+
+    auto packed_name = [&](int layer, const char* kind) {
+        const std::string base = "model.language_model.layers." + std::to_string(layer) +
+                                 ".mlp.experts." + kind;
+        return weights.has_host(base) ? base : base + ".weight";
+    };
+    auto absmax_name = [&](int layer, const char* kind) {
+        const std::string base = "model.language_model.layers." + std::to_string(layer) +
+                                 ".mlp.experts." + kind;
+        return weights.has_host(base + ".absmax") ? base + ".absmax" : base + ".weight.absmax";
+    };
+
+    std::vector<aila::ExpertLayerSource> layers(static_cast<size_t>(num_layers));
+    int mapped_layers = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        const std::string gu = packed_name(l, "gate_up_proj");
+        const std::string dn = packed_name(l, "down_proj");
+        const std::string gua = absmax_name(l, "gate_up_proj");
+        const std::string dna = absmax_name(l, "down_proj");
+        if (!weights.has_host(gu) || !weights.has_host(dn) || !weights.has_host(gua) ||
+            !weights.has_host(dna)) {
+            continue;
+        }
+        layers[static_cast<size_t>(l)].gate_up.packed_weight = weights.host_view(gu);
+        layers[static_cast<size_t>(l)].gate_up.absmax = weights.host_view(gua);
+        layers[static_cast<size_t>(l)].down.packed_weight = weights.host_view(dn);
+        layers[static_cast<size_t>(l)].down.absmax = weights.host_view(dna);
+        layers[static_cast<size_t>(l)].valid = true;
+        ++mapped_layers;
+    }
+    expect(mapped_layers == num_layers, "every layer of the block image must exist in the model");
+
+    aila::ExpertSlotGeometry geom;
+    geom.gu_packed_bytes = weights.host_view(packed_name(0, "gate_up_proj")).bytes / per_expert;
+    geom.gu_absmax_bytes = weights.host_view(absmax_name(0, "gate_up_proj")).bytes / per_expert;
+    geom.gu_absmax_count = geom.gu_absmax_bytes;
+    geom.dn_packed_bytes = weights.host_view(packed_name(0, "down_proj")).bytes / per_expert;
+    geom.dn_absmax_bytes = weights.host_view(absmax_name(0, "down_proj")).bytes / per_expert;
+    geom.dn_absmax_count = geom.dn_absmax_bytes;
+    geom.gu_packed_offset = 0;
+    geom.gu_absmax_offset = geom.gu_packed_bytes;
+    geom.dn_packed_offset = geom.gu_absmax_offset + geom.gu_absmax_bytes;
+    geom.dn_absmax_offset = geom.dn_packed_offset + geom.dn_packed_bytes;
+    geom.slot_bytes = geom.dn_absmax_offset + geom.dn_absmax_bytes;
+    geom.compact_nested = true;
+    expect(geom.slot_bytes == index.slot_bytes,
+           "model geometry slot_bytes " + std::to_string(geom.slot_bytes) +
+           " does not match the block image index (" + std::to_string(index.slot_bytes) + ")");
+
+    auto mmap_reader = aila::CreateMmapExpertReader(geom, layers, false);
+    auto block_reader = aila::CreateDirectBlockFileExpertReader(
+        geom, image_path, index_path, layers);
+    std::cout << "  geometry: slot_bytes=" << geom.slot_bytes
+              << " gu=" << geom.gu_packed_bytes << "+" << geom.gu_absmax_bytes
+              << " dn=" << geom.dn_packed_bytes << "+" << geom.dn_absmax_bytes
+              << " layers=" << num_layers << " experts=" << num_experts
+              << " unbuffered=" << 1 << "\n";
+
+    auto sample = [&](int i) {
+        const int layer = (i == 3) ? (num_layers - 1) : (i % std::min(num_layers, 2));
+        const int expert = (i == 0) ? 0 : (i == 1) ? 1 : (i == 2) ? (num_experts - 1)
+                                                              : ((i * 97) % num_experts);
+        return std::make_pair(layer, expert);
+    };
+
+    std::vector<uint8_t> ref(geom.slot_bytes, 0);
+    std::vector<uint8_t> out(geom.slot_bytes, 0);
+    constexpr int kSamples = 8;
+    for (int i = 0; i < kSamples; ++i) {
+        const auto [layer, expert] = sample(i);
+        mmap_reader->read_expert_slice(layer, expert, ref.data(), 0, 1);
+        std::fill(out.begin(), out.end(), 0x5A);
+        block_reader->read_expert_slice(layer, expert, out.data(), 0, 1);
+        expect(std::memcmp(ref.data(), out.data(), geom.slot_bytes) == 0,
+               "real model mismatch at layer " + std::to_string(layer) + " expert " +
+                   std::to_string(expert));
+    }
+
+    auto time_reads = [&](aila::IExpertReader& reader) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kSamples; ++i) {
+            const auto [layer, expert] = sample(i);
+            reader.read_expert_slice(layer, expert, out.data(), 2, 4); // middle half
+        }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                   .count() /
+               kSamples;
+    };
+    const double mmap_1 = time_reads(*mmap_reader);
+    const double mmap_2 = time_reads(*mmap_reader);
+    const double block_1 = time_reads(*block_reader);
+    const double block_2 = time_reads(*block_reader);
+    std::cout << "  per-expert 4 KiB-block read (half slot, ms):"
+              << " mmap " << mmap_1 << " / " << mmap_2
+              << ", blockfile " << block_1 << " / " << block_2 << "\n";
+    std::cout << "  Real-model block reader matches mmap bitwise! [PASSED]\n";
+}
+
 } // namespace
 
 
@@ -773,6 +908,7 @@ int main() {
         test_non_compact_unnested_float_absmax();
         test_direct_block_file_reader();
         test_block_file_primitives();
+        test_real_model_blockfile_ab();
 
         std::cout << "========================================\n";
         std::cout << "  All H4 ExpertReader Tests PASSED!     \n";

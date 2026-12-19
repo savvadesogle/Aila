@@ -33,13 +33,14 @@ std::string io_error_text(const char* what, const std::string& path, long long c
 constexpr size_t kMaxBatchBlocks = 1u << 20;
 
 #ifndef _WIN32
-// Reads one whole 4 KiB block at a 4 KiB-aligned offset into an aligned buffer.
-int pread_block(int fd, uint32_t block_id, uint8_t* dst) {
-    const off_t offset = static_cast<off_t>(static_cast<uint64_t>(block_id) * BlockFile::kBlockSize);
+// Reads `blocks` consecutive 4 KiB blocks from a 4 KiB-aligned offset into an
+// aligned buffer as one contiguous request.
+int pread_run(int fd, uint32_t first_block, size_t blocks, uint8_t* dst) {
+    const off_t offset = static_cast<off_t>(static_cast<uint64_t>(first_block) * BlockFile::kBlockSize);
+    const size_t total = blocks * BlockFile::kBlockSize;
     size_t done = 0;
-    while (done < BlockFile::kBlockSize) {
-        const ssize_t n = ::pread(fd, dst + done, BlockFile::kBlockSize - done,
-                                  offset + static_cast<off_t>(done));
+    while (done < total) {
+        const ssize_t n = ::pread(fd, dst + done, total - done, offset + static_cast<off_t>(done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return errno != 0 ? errno : EIO;
@@ -119,11 +120,42 @@ struct BlockFile::Batch {
 #ifdef _WIN32
     std::vector<OVERLAPPED> ov;
     std::vector<HANDLE> events;
+    std::vector<DWORD> lengths;
     std::vector<DWORD> transferred;
     size_t count = 0;
     DWORD first_error = 0;
 #endif
 };
+
+namespace {
+
+struct BlockRun {
+    uint32_t first_block = 0;
+    size_t dst_index = 0; // index of the run's first block in the request list
+    size_t length = 0;    // consecutive blocks covered by this run
+};
+
+// Merges runs of consecutive block ids. The destination is laid out in request
+// order, so a run of adjacent ids is also contiguous in memory and becomes one
+// transfer instead of one read per 4 KiB block.
+std::vector<BlockRun> build_runs(const BlockFile::BlockRef* blocks, size_t count) {
+    constexpr size_t kMaxRunBlocks = (size_t{4} << 20) / BlockFile::kBlockSize; // 4 MiB per request
+    std::vector<BlockRun> runs;
+    runs.reserve(std::min<size_t>(count, 64));
+    for (size_t i = 0; i < count;) {
+        size_t length = 1;
+        while (i + length < count && length < kMaxRunBlocks &&
+               blocks[i + length].block_id ==
+                   blocks[i].block_id + static_cast<uint32_t>(length)) {
+            ++length;
+        }
+        runs.push_back(BlockRun{blocks[i].block_id, i, length});
+        i += length;
+    }
+    return runs;
+}
+
+} // namespace
 
 BlockFile::BlockFile(const std::string& path, bool unbuffered)
     : path_(path), unbuffered_(unbuffered) {
@@ -230,38 +262,41 @@ void BlockFile::submit_batch(const BlockRef* blocks, size_t count, uint8_t* dst)
     validate_batch(blocks, count, dst);
     if (count == 0) return;
     aborted_ = false;
+    const std::vector<BlockRun> runs = build_runs(blocks, count);
 #ifdef _WIN32
     HANDLE h = reinterpret_cast<HANDLE>(handle_);
     auto* batch = new Batch();
-    batch->ov.resize(count);
-    batch->events.resize(count, NULL);
-    batch->transferred.assign(count, 0);
-    batch->count = count;
-    for (size_t i = 0; i < count; ++i) {
-        batch->events[i] = CreateEventA(NULL, TRUE, FALSE, NULL);
-        if (batch->events[i] == NULL) batch->first_error = GetLastError();
+    batch->ov.resize(runs.size());
+    batch->events.resize(runs.size(), NULL);
+    batch->lengths.resize(runs.size());
+    batch->transferred.assign(runs.size(), 0);
+    batch->count = runs.size();
+    for (size_t r = 0; r < runs.size(); ++r) {
+        batch->events[r] = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (batch->events[r] == NULL && batch->first_error == 0) batch->first_error = GetLastError();
     }
     batch_ = batch;
-    for (size_t i = 0; i < count; ++i) {
-        auto& op = batch->ov[i];
+    for (size_t r = 0; r < runs.size(); ++r) {
+        auto& op = batch->ov[r];
         op = OVERLAPPED{};
-        op.hEvent = batch->events[i];
-        const uint64_t offset = static_cast<uint64_t>(blocks[i].block_id) * kBlockSize;
+        op.hEvent = batch->events[r];
+        const uint64_t offset = static_cast<uint64_t>(runs[r].first_block) * kBlockSize;
         op.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
         op.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFFull);
+        const DWORD length = static_cast<DWORD>(runs[r].length) * kBlockSize;
+        batch->lengths[r] = length;
         DWORD bytes_read = 0;
-        if (!ReadFile(h, dst + i * kBlockSize, kBlockSize, &bytes_read, &op)) {
+        if (!ReadFile(h, dst + runs[r].dst_index * kBlockSize, length, &bytes_read, &op)) {
             const DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING && batch->first_error == 0) batch->first_error = err;
         }
     }
-    (void)handle_;
 #else
     // POSIX has no asynchronous per-batch primitive on this handle path yet: the
-    // blocks are read in order, and cancellation is honoured between blocks.
-    for (size_t done = 0; done < count; ++done) {
+    // runs are read in order, and cancellation is honoured between runs.
+    for (const auto& run : runs) {
         if (aborted_) break;
-        const int err = pread_block(fd_, blocks[done].block_id, dst + done * kBlockSize);
+        const int err = pread_run(fd_, run.first_block, run.length, dst + run.dst_index * kBlockSize);
         if (err != 0) throw std::runtime_error(io_error_text("read", path_, err));
     }
 #endif
@@ -275,20 +310,20 @@ bool BlockFile::finish_batch() {
     HANDLE h = reinterpret_cast<HANDLE>(handle_);
     DWORD error = batch->first_error;
     bool aborted = aborted_;
-    for (size_t i = 0; i < batch->count; ++i) {
-        if (batch->events[i] == NULL) continue;
+    for (size_t r = 0; r < batch->count; ++r) {
+        if (batch->events[r] == NULL) continue;
         DWORD transferred = 0;
-        if (!GetOverlappedResult(h, &batch->ov[i], &transferred, TRUE)) {
+        if (!GetOverlappedResult(h, &batch->ov[r], &transferred, TRUE)) {
             const DWORD err = GetLastError();
             if (err == ERROR_OPERATION_ABORTED) {
                 aborted = true;
             } else if (error == 0) {
                 error = err;
             }
-        } else if (transferred != kBlockSize && error == 0) {
+        } else if (transferred != batch->lengths[r] && error == 0) {
             error = ERROR_HANDLE_EOF;
         }
-        CloseHandle(batch->events[i]);
+        CloseHandle(batch->events[r]);
     }
     delete batch;
     if (error != 0) throw std::runtime_error(io_error_text("read", path_, error));
