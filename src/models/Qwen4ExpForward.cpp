@@ -8,6 +8,7 @@
 #include "../ops/Qwen4ExpAttentionPair.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
+#include "models/Qwen4ExpRouteTrace.hpp"
 #include "../utils/EnvUtils.hpp"
 #include "../utils/DxgiMemory.hpp"
 #include "../profile/Profiling.hpp"
@@ -1258,6 +1259,17 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
                 rr_overlap += static_cast<uint64_t>(overlap);
                 for (int k = 0; k < top_k; ++k) s_route_prev[L][k] = router_host_ids_[k];
                 s_route_prev_valid[L] = 1;
+            }
+            if (aila::RouteTrace::instance().enabled() && count == 1 && L >= 0 && L < 64 &&
+                adaptive_cache_.IsAllocated()) {
+                int ids[16] = {};
+                unsigned char cold[16] = {};
+                const int n = std::min(top_k, 16);
+                for (int k = 0; k < n; ++k) {
+                    ids[k] = router_host_ids_[k];
+                    cold[k] = adaptive_cache_.GetSlot(L, ids[k]) < 0 ? 1 : 0;
+                }
+                aila::RouteTrace::instance().record(start_pos, L, ids, cold, n);
             }
         };
         auto wait_actual_route = [&] {

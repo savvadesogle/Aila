@@ -5,6 +5,7 @@
 #include "../ops/QsaIndexerOps.hpp"
 #include "../utils/EnvUtils.hpp"
 #include "../profile/Profiling.hpp"
+#include "models/Qwen4ExpRouteTrace.hpp"
 
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
@@ -1413,6 +1414,17 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
             if (export_enabled_ && cold_epoch_enabled_) {
                 export_policy_.Observe(L, r_ids, 1, top_k, false);
             }
+        }
+        if (aila::RouteTrace::instance().enabled() && count == 1 && L >= 0 && L < 64 &&
+            adaptive_cache_.IsAllocated()) {
+            int ids[16] = {};
+            unsigned char cold[16] = {};
+            const int n = std::min(top_k, 16);
+            for (int k = 0; k < n; ++k) {
+                ids[k] = router_host_ids_[k];
+                cold[k] = adaptive_cache_.GetSlot(L, ids[k]) < 0 ? 1 : 0;
+            }
+            aila::RouteTrace::instance().record(start_pos, L, ids, cold, n);
         }
         if (count == 1) {
             if (total_misses > 0) session.consecutive_no_miss_layers_ = 0;

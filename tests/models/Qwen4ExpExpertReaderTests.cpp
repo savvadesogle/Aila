@@ -885,7 +885,12 @@ void test_real_model_blockfile_ab() {
     const double mmap_2 = time_reads(*mmap_reader);
     const double block_1 = time_reads(*block_reader);
     const double block_2 = time_reads(*block_reader);
-    std::cout << "  per-expert 4 KiB-block read (half slot, ms):"
+    // time_reads() reads part 2 of 4, i.e. a quarter of the slot (99 blocks on the
+    // 40x256 geometry) - print the real slice so the numbers cannot be misread.
+    const size_t slice_bytes = geom.slot_bytes / 4;
+    std::cout << "  per-expert read of " << slice_bytes << " B ("
+              << slice_bytes / aila::BlockFile::kBlockSize << " blocks, part 2/4 of a "
+              << geom.slot_bytes << " B slot), ms:"
               << " mmap " << mmap_1 << " / " << mmap_2
               << ", blockfile " << block_1 << " / " << block_2 << "\n";
     std::cout << "  Real-model block reader matches mmap bitwise! [PASSED]\n";
