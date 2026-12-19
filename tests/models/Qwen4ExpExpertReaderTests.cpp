@@ -1,4 +1,5 @@
-#define _CRT_SECURE_NO_WARNINGS
+﻿#define _CRT_SECURE_NO_WARNINGS
+#include "memory/BlockFile.hpp"
 #include "models/Qwen4ExpExpertReader.hpp"
 #include "utils/SafeTensors.hpp"
 
@@ -478,7 +479,285 @@ void test_non_compact_unnested_float_absmax() {
     std::cout << "  Non-compact unnested float32 absmax reader verified! [PASSED]\n";
 }
 
+// Builds the 4 KiB block image + blocks.idx table for the synthetic fixture:
+// expert `e` occupies blocks_per_slot consecutive blocks holding its mmap slot.
+struct BlockImageFixture {
+    fs::path image_path;
+    fs::path index_path;
+    uint32_t blocks_per_slot = 0;
+    std::vector<uint8_t> expert0_slot;
+
+    BlockImageFixture(SyntheticSafetensorsShard& fixture,
+                      const aila::ExpertSlotGeometry& geom,
+                      aila::IExpertReader& mmap_reader) {
+        const uint32_t block = aila::BlockFile::kBlockSize;
+        blocks_per_slot = static_cast<uint32_t>((geom.slot_bytes + block - 1) / block);
+        image_path = fixture.temp_dir / "blocks.bin";
+        index_path = fixture.temp_dir / "blocks.idx";
+
+        std::vector<uint8_t> slot(geom.slot_bytes, 0);
+        std::vector<uint8_t> padded(static_cast<size_t>(blocks_per_slot) * block, 0);
+        std::ofstream image(image_path, std::ios::binary | std::ios::trunc);
+        if (!image) throw std::runtime_error("cannot create block image");
+        for (int e = 0; e < fixture.num_experts; ++e) {
+            std::fill(slot.begin(), slot.end(), 0);
+            mmap_reader.read_expert_slice(0, e, slot.data(), 0, 1);
+            if (e == 0) expert0_slot = slot;
+            std::fill(padded.begin(), padded.end(), 0);
+            std::memcpy(padded.data(), slot.data(), geom.slot_bytes);
+            image.write(reinterpret_cast<const char*>(padded.data()),
+                        static_cast<std::streamsize>(padded.size()));
+        }
+        image.close();
+
+        aila::ExpertBlockIndex index;
+        index.block_size = block;
+        index.slot_bytes = geom.slot_bytes;
+        index.blocks_per_slot = blocks_per_slot;
+        index.num_layers = 1;
+        index.num_experts = static_cast<uint32_t>(fixture.num_experts);
+        index.first_block.resize(fixture.num_experts);
+        index.block_count.resize(fixture.num_experts);
+        for (int e = 0; e < fixture.num_experts; ++e) {
+            index.first_block[static_cast<size_t>(e)] = static_cast<uint32_t>(e) * blocks_per_slot;
+            index.block_count[static_cast<size_t>(e)] = blocks_per_slot;
+        }
+        aila::write_expert_block_index(index_path.string(), index);
+    }
+};
+
+void test_direct_block_file_reader() {
+    std::cout << "[Test 7] Testing DirectBlockFile reader against Mmap on a block image...\n";
+    SyntheticSafetensorsShard fixture;
+    ModelWeights weights = LoadModelWeightsLazy(fixture.temp_dir.string());
+
+    aila::ExpertSlotGeometry geom;
+    geom.gu_packed_bytes = fixture.gu_packed_bytes;
+    geom.gu_absmax_count = fixture.gu_absmax_bytes;
+    geom.gu_absmax_bytes = fixture.gu_absmax_bytes;
+    geom.dn_packed_bytes = fixture.dn_packed_bytes;
+    geom.dn_absmax_count = fixture.dn_absmax_bytes;
+    geom.dn_absmax_bytes = fixture.dn_absmax_bytes;
+    geom.gu_packed_offset = 0;
+    geom.gu_absmax_offset = geom.gu_packed_bytes;
+    geom.dn_packed_offset = geom.gu_absmax_offset + geom.gu_absmax_bytes;
+    geom.dn_absmax_offset = geom.dn_packed_offset + geom.dn_packed_bytes;
+    geom.slot_bytes = fixture.slot_bytes;
+    geom.compact_nested = true;
+
+    aila::ExpertLayerSource layer_src;
+    layer_src.gate_up.packed_weight = weights.host_view("model.layers.0.mlp.experts.gate_up_proj.weight");
+    layer_src.gate_up.absmax = weights.host_view("model.layers.0.mlp.experts.gate_up_proj.weight.absmax");
+    layer_src.down.packed_weight = weights.host_view("model.layers.0.mlp.experts.down_proj.weight");
+    layer_src.down.absmax = weights.host_view("model.layers.0.mlp.experts.down_proj.weight.absmax");
+    layer_src.valid = true;
+    std::vector<aila::ExpertLayerSource> layers = { layer_src };
+
+    auto mmap_reader = aila::CreateMmapExpertReader(geom, layers, false);
+    BlockImageFixture image(fixture, geom, *mmap_reader);
+
+    auto reader = aila::CreateDirectBlockFileExpertReader(
+        geom, image.image_path.string(), image.index_path.string(), layers);
+    expect(reader->type() == aila::ExpertReaderType::DirectBlockFile, "reader type must be DirectBlockFile");
+    expect(std::strcmp(reader->name(), "direct_block_file") == 0, "reader name must be direct_block_file");
+
+    std::vector<uint8_t> ref(geom.slot_bytes, 0);
+    std::vector<uint8_t> out(geom.slot_bytes, 0);
+    for (int e = 0; e < fixture.num_experts; ++e) {
+        mmap_reader->read_expert_slice(0, e, ref.data(), 0, 1);
+        std::fill(out.begin(), out.end(), 0xAB);
+        reader->read_expert_slice(0, e, out.data(), 0, 1);
+        expect(std::memcmp(ref.data(), out.data(), geom.slot_bytes) == 0,
+               "DirectBlockFile vs mmap mismatch for expert " + std::to_string(e));
+    }
+
+    // Sliced reads land on the same bytes as the whole-slot read.
+    constexpr int nparts = 7;
+    mmap_reader->read_expert_slice(0, 2, ref.data(), 0, 1);
+    std::fill(out.begin(), out.end(), 0xCD);
+    for (int p = 0; p < nparts; ++p) {
+        reader->read_expert_slice(0, 2, out.data(), p, nparts);
+    }
+    expect(std::memcmp(ref.data(), out.data(), geom.slot_bytes) == 0,
+           "DirectBlockFile sliced read mismatch");
+    const auto stats = reader->stats();
+    expect(stats.read_count == static_cast<uint64_t>(fixture.num_experts) + nparts,
+           "unexpected DirectBlockFile read count");
+    expect(stats.read_bytes == geom.slot_bytes * (static_cast<uint64_t>(fixture.num_experts) + 1),
+           "unexpected DirectBlockFile read byte count");
+    expect(stats.read_ns > 0, "DirectBlockFile read duration must be positive");
+
+    // cancel() stops serving until reset_cancelled().
+    reader->cancel();
+    expect(reader->is_cancelled(), "cancel() must latch is_cancelled()");
+    expect(reader->stats().cancel_calls == 1, "cancel() must be counted");
+    std::fill(out.begin(), out.end(), 0);
+    reader->read_expert_slice(0, 0, out.data(), 0, 1);
+    bool all_zero = true;
+    for (uint8_t b : out) all_zero = all_zero && b == 0;
+    expect(all_zero, "a cancelled reader must not touch the staging slot");
+    reader->reset_cancelled();
+    reader->read_expert_slice(0, 0, out.data(), 0, 1);
+    expect(std::memcmp(out.data(), image.expert0_slot.data(), geom.slot_bytes) == 0,
+           "the reader must resume after reset_cancelled()");
+
+    // prefetch is advisory but must validate the range.
+    reader->prefetch_expert(0, 0);
+    bool prefetch_threw = false;
+    try {
+        reader->prefetch_expert(7, 0);
+    } catch (...) {
+        prefetch_threw = true;
+    }
+    expect(!prefetch_threw, "prefetch on an unmapped layer must be a no-op, not a throw");
+
+    // An absent slot reads as zeros instead of failing.
+    {
+        aila::ExpertBlockIndex sparse = aila::load_expert_block_index(image.index_path.string());
+        sparse.first_block[fixture.num_experts - 1] = aila::ExpertBlockIndex::kAbsentBlock;
+        sparse.block_count[fixture.num_experts - 1] = 0;
+        const fs::path sparse_index = fixture.temp_dir / "sparse.idx";
+        aila::write_expert_block_index(sparse_index.string(), sparse);
+        auto sparse_reader = aila::CreateDirectBlockFileExpertReader(
+            geom, image.image_path.string(), sparse_index.string(), layers);
+        std::fill(out.begin(), out.end(), 0xEE);
+        sparse_reader->read_expert_slice(0, fixture.num_experts - 1, out.data(), 0, 1);
+        bool zeroed = true;
+        for (uint8_t b : out) zeroed = zeroed && b == 0;
+        expect(zeroed, "an absent expert slot must zero the staging slot");
+    }
+
+    // A table pointing past the image is rejected at construction.
+    {
+        aila::ExpertBlockIndex bad_index = aila::load_expert_block_index(image.index_path.string());
+        bad_index.first_block[0] = 1u << 20;
+        const fs::path bad_path = fixture.temp_dir / "bad.idx";
+        aila::write_expert_block_index(bad_path.string(), bad_index);
+        bool threw = false;
+        try {
+            auto bad_reader = aila::CreateDirectBlockFileExpertReader(
+                geom, image.image_path.string(), bad_path.string(), layers);
+            (void)bad_reader;
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        expect(threw, "an index running past the image must be rejected");
+    }
+
+    // A missing image file is reported with its path.
+    {
+        bool threw = false;
+        try {
+            auto missing = aila::CreateDirectBlockFileExpertReader(
+                geom, (fixture.temp_dir / "no_such_image.bin").string(),
+                image.index_path.string(), layers);
+            (void)missing;
+        } catch (const std::exception& e) {
+            threw = std::string(e.what()).find("no_such_image") != std::string::npos;
+        }
+        expect(threw, "a missing block image must fail with its path in the message");
+    }
+
+    std::cout << "  DirectBlockFile matches mmap bitwise, cancel/stats/sparse slots verified! [PASSED]\n";
+}
+
+void test_block_file_primitives() {
+    std::cout << "[Test 8] Testing BlockFile batching and a block-aligned slot path...\n";
+    const fs::path dir = fs::temp_directory_path() /
+        ("aila_blockfile_test_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { try { fs::remove_all(dir); } catch (...) {} }
+    } cleanup{dir};
+
+    const uint32_t block = aila::BlockFile::kBlockSize;
+    constexpr int kBlocks = 6;
+    std::vector<uint8_t> contents(static_cast<size_t>(kBlocks) * block);
+    std::mt19937 rng(4242);
+    for (auto& b : contents) b = static_cast<uint8_t>(rng() & 0xFF);
+    const fs::path image = dir / "blocks.bin";
+    {
+        std::ofstream out(image, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(contents.data()),
+                  static_cast<std::streamsize>(contents.size()));
+    }
+
+    aila::BlockFile file(image.string());
+    expect(file.block_count() == kBlocks, "block count must be file size / 4096");
+    expect(file.size_bytes() == contents.size(), "size_bytes must cover the whole blocks");
+
+    aila::BlockBuffer buffer(static_cast<size_t>(kBlocks) * block);
+    std::vector<aila::BlockFile::BlockRef> refs = {{4}, {0}, {5}};
+    file.submit_batch(refs.data(), refs.size(), buffer.data());
+    expect(file.finish_batch(), "finish_batch must complete the submitted batch");
+    expect(std::memcmp(buffer.data(), contents.data() + 4 * block, block) == 0,
+           "first block of the batch must land at dst + 0");
+    expect(std::memcmp(buffer.data() + block, contents.data(), block) == 0,
+           "second block of the batch must land at dst + 4096");
+    expect(std::memcmp(buffer.data() + 2 * block, contents.data() + 5 * block, block) == 0,
+           "third block of the batch must land at dst + 2*4096");
+    expect(file.finish_batch(), "finish_batch without a batch is a no-op success");
+
+    aila::BlockFile::BlockRef out_of_range{static_cast<uint32_t>(kBlocks)};
+    bool threw = false;
+    try {
+        (void)file.read_blocks(&out_of_range, 1, buffer.data());
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    expect(threw, "a block past the end of the file must be rejected");
+    threw = false;
+    try {
+        (void)file.read_blocks(refs.data(), 1, buffer.data() + 1); // unaligned destination
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    expect(threw, "an unaligned destination must be rejected");
+    file.prefetch(1, 2);
+
+    // Slot geometry whose size is a whole number of blocks exercises the
+    // zero-copy path (the reader stages straight into the aligned slot).
+    aila::ExpertSlotGeometry whole{};
+    whole.gu_packed_bytes = 4096;
+    whole.gu_absmax_count = 0;
+    whole.gu_absmax_bytes = 0;
+    whole.dn_packed_bytes = 4096;
+    whole.dn_absmax_count = 0;
+    whole.dn_absmax_bytes = 0;
+    whole.gu_packed_offset = 0;
+    whole.gu_absmax_offset = 4096;
+    whole.dn_packed_offset = 4096;
+    whole.dn_absmax_offset = 8192;
+    whole.slot_bytes = 8192;
+    whole.compact_nested = true;
+    aila::ExpertBlockIndex index;
+    index.block_size = block;
+    index.slot_bytes = whole.slot_bytes;
+    index.blocks_per_slot = 2;
+    index.num_layers = 1;
+    index.num_experts = 2;
+    index.first_block = {0, 2};
+    index.block_count = {2, 2};
+    const fs::path index_path = dir / "blocks.idx";
+    aila::write_expert_block_index(index_path.string(), index);
+
+    auto reader = aila::CreateDirectBlockFileExpertReader(whole, image.string(), index_path.string(), {});
+    aila::BlockBuffer slot(whole.slot_bytes);
+    reader->read_expert_slice(0, 1, slot.data(), 0, 1);
+    expect(std::memcmp(slot.data(), contents.data() + 2 * block, block) == 0 &&
+               std::memcmp(slot.data() + block, contents.data() + 3 * block, block) == 0,
+           "an aligned whole-block slot read must copy both blocks");
+    aila::BlockBuffer slice_slot(whole.slot_bytes);
+    reader->read_expert_slice(0, 0, slice_slot.data(), 1, 2);
+    expect(std::memcmp(slice_slot.data() + block, contents.data() + block, block) == 0,
+           "the second half of a block-aligned slot must come from its own block");
+
+    std::cout << "  BlockFile batching, range checks and the aligned slot path verified! [PASSED]\n";
+}
+
 } // namespace
+
 
 int main() {
     try {
@@ -492,6 +771,8 @@ int main() {
         test_first_vs_second_read_latency_comparison();
         test_cancellation_and_boundaries();
         test_non_compact_unnested_float_absmax();
+        test_direct_block_file_reader();
+        test_block_file_primitives();
 
         std::cout << "========================================\n";
         std::cout << "  All H4 ExpertReader Tests PASSED!     \n";

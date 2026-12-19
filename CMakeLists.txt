@@ -323,6 +323,7 @@ set(MODEL_QWEN4EXP_ARENA_SOURCES
     src/models/Qwen4ExpExpertReader.cpp
     src/models/Qwen4ExpHostArena.cpp
     src/models/Qwen4ExpAdaptiveCache.cpp
+    src/memory/BlockFile.cpp
 )
 
 set(MODEL_QWEN4EXP_SOURCES
@@ -678,6 +679,7 @@ aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
 list(REMOVE_ITEM AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES
     src/models/Qwen4ExpExpertReader.cpp
+    src/memory/BlockFile.cpp
 )
 aila_enable_sycl_pch(AilaModelQwen4ExpArena SOURCES ${AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES})
 

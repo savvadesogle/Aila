@@ -12,7 +12,8 @@ namespace aila {
 
 enum class ExpertReaderType : uint8_t {
     Mmap = 0,
-    OverlappedReadFile = 1
+    OverlappedReadFile = 1,
+    DirectBlockFile = 2
 };
 
 struct ExpertSlotGeometry {
@@ -90,8 +91,30 @@ std::unique_ptr<IExpertReader> CreateOverlappedReadFileExpertReader(
     const std::vector<std::string>& shard_paths,
     const std::vector<ExpertLayerSource>& layers);
 
+// Reads a pre-packed 4 KiB block image of the routed experts (blocks.bin plus
+// its blocks.idx table, produced by tools/pack_expert_blocks.py). Each expert
+// slot is blocks_per_slot consecutive blocks addressed by block id, so the
+// image is a drop-in L3 tier for the MoE weights: RAM keeps only what it
+// currently serves.
+std::unique_ptr<IExpertReader> CreateDirectBlockFileExpertReader(
+    const ExpertSlotGeometry& geom,
+    const std::string& image_path,
+    const std::string& index_path,
+    const std::vector<ExpertLayerSource>& layers);
+
+// `shard_paths` for ExpertReaderType::DirectBlockFile is [image_path, index_path].
 std::unique_ptr<IExpertReader> CreateExpertReader(
     ExpertReaderType type,
+    const ExpertSlotGeometry& geom,
+    const std::vector<std::string>& shard_paths,
+    const std::vector<ExpertLayerSource>& layers);
+
+// Picks the reader from the environment:
+//   AILA_Q4E_EXPERT_READER = mmap | readfile | blockfile  (default mmap)
+//   AILA_Q4E_EXPERT_BLOCKS = block image path (blocks.bin) or index path
+//                            (blocks.idx); the sibling path is derived.
+// `blockfile` without AILA_Q4E_EXPERT_BLOCKS keeps the mmap reader.
+std::unique_ptr<IExpertReader> CreateExpertReaderFromEnv(
     const ExpertSlotGeometry& geom,
     const std::vector<std::string>& shard_paths,
     const std::vector<ExpertLayerSource>& layers);

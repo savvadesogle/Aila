@@ -1,4 +1,5 @@
 #include "models/Qwen4ExpExpertReader.hpp"
+#include "memory/BlockFile.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
@@ -8,10 +9,12 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace aila {
 
@@ -566,6 +569,135 @@ private:
 };
 
 // ============================================================
+// DirectBlockFileExpertReader
+// ============================================================
+// Serves the routed experts out of a pre-packed 4 KiB block image (blocks.bin +
+// blocks.idx). Every (layer, expert) slot is blocks_per_slot consecutive blocks,
+// block id = byte offset / 4096, so the image behaves as an NVMe-backed L3 tier
+// for MoE weights while the block table replaces the per-shard FileSpan math.
+class DirectBlockFileExpertReader : public IExpertReader {
+public:
+    DirectBlockFileExpertReader(const ExpertSlotGeometry& geom,
+                                const std::string& image_path,
+                                const std::string& index_path,
+                                const std::vector<ExpertLayerSource>& layers)
+        : geom_(geom), layers_(layers), index_(load_expert_block_index(index_path)) {
+        if (index_.slot_bytes != geom_.slot_bytes) {
+            throw std::runtime_error("DirectBlockFileExpertReader: index '" + index_path +
+                                     "' describes " + std::to_string(index_.slot_bytes) +
+                                     "-byte slots, geometry has " +
+                                     std::to_string(geom_.slot_bytes));
+        }
+        const uint32_t expected_blocks = static_cast<uint32_t>(
+            (geom_.slot_bytes + BlockFile::kBlockSize - 1) / BlockFile::kBlockSize);
+        if (index_.blocks_per_slot != expected_blocks) {
+            throw std::runtime_error("DirectBlockFileExpertReader: index '" + index_path +
+                                     "' expects " + std::to_string(index_.blocks_per_slot) +
+                                     " blocks per slot, " + std::to_string(expected_blocks) +
+                                     " are needed for " + std::to_string(geom_.slot_bytes) + " bytes");
+        }
+        image_ = std::make_unique<BlockFile>(image_path);
+        for (size_t i = 0; i < index_.first_block.size(); ++i) {
+            if (index_.first_block[i] == ExpertBlockIndex::kAbsentBlock) continue;
+            const uint64_t end = static_cast<uint64_t>(index_.first_block[i]) + index_.block_count[i];
+            if (index_.block_count[i] < index_.blocks_per_slot || end > image_->block_count()) {
+                throw std::runtime_error("DirectBlockFileExpertReader: slot " + std::to_string(i) +
+                                         " of '" + index_path + "' does not fit the block image '" +
+                                         image_path + "' (" + std::to_string(image_->block_count()) +
+                                         " blocks)");
+            }
+        }
+        refs_.resize(index_.blocks_per_slot);
+    }
+
+    ExpertReaderType type() const override { return ExpertReaderType::DirectBlockFile; }
+    const char* name() const override { return "direct_block_file"; }
+
+    void read_expert_slice(int layer, int expert_id, uint8_t* staging_slot,
+                           int part, int nparts, uint64_t /*slot_gen*/) override {
+        if (cancelled_.load(std::memory_order_acquire)) return;
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        size_t b0 = 0, b1 = 0;
+        part_range(geom_.slot_bytes, part, nparts, b0, b1);
+        if (b1 <= b0) return;
+
+        uint32_t first = 0, blocks = 0;
+        const bool mapped = layer >= 0 && layer < static_cast<int>(index_.num_layers) &&
+                            index_.slot(layer, expert_id, first, blocks);
+        if (!mapped) {
+            std::memset(staging_slot + b0, 0, b1 - b0);
+            return;
+        }
+
+        const uint32_t first_blk = static_cast<uint32_t>(b0 / BlockFile::kBlockSize);
+        const uint32_t last_blk = static_cast<uint32_t>((b1 - 1) / BlockFile::kBlockSize);
+        const uint32_t nblk = last_blk - first_blk + 1;
+        if (static_cast<uint64_t>(first) + first_blk + nblk > image_->block_count()) {
+            throw std::runtime_error("DirectBlockFileExpertReader: expert (" +
+                                     std::to_string(layer) + ", " + std::to_string(expert_id) +
+                                     ") reaches past the end of '" + image_->path() + "'");
+        }
+        refs_.resize(nblk);
+        for (uint32_t i = 0; i < nblk; ++i) refs_[i].block_id = first + first_blk + i;
+
+        // Staging slots come from the arena page-aligned, so a whole-block slice
+        // can go straight into it; any other slice lands in the aligned scratch.
+        const bool whole_blocks = (b1 - b0) == static_cast<size_t>(nblk) * BlockFile::kBlockSize;
+        const bool aligned_dst =
+            (reinterpret_cast<uintptr_t>(staging_slot + b0) % BlockFile::kBlockSize) == 0 &&
+            (b0 % BlockFile::kBlockSize) == 0;
+        if (whole_blocks && aligned_dst) {
+            if (!image_->read_blocks(refs_.data(), nblk, staging_slot + b0)) return;
+        } else {
+            scratch_.resize(static_cast<size_t>(nblk) * BlockFile::kBlockSize);
+            if (!image_->read_blocks(refs_.data(), nblk, scratch_.data())) return;
+            std::memcpy(staging_slot + b0, scratch_.data() + (b0 % BlockFile::kBlockSize), b1 - b0);
+        }
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        stats_.record_read(staged_part_bytes(geom_, part, nparts),
+                           static_cast<uint64_t>(
+                               std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+    }
+
+    void prefetch_expert(int layer, int expert_id) override {
+        uint32_t first = 0, blocks = 0;
+        if (layer < 0 || layer >= static_cast<int>(index_.num_layers) ||
+            !index_.slot(layer, expert_id, first, blocks)) {
+            return;
+        }
+        image_->prefetch(first, blocks);
+        stats_.prefetch_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void cancel() override {
+        stats_.cancel_calls.fetch_add(1, std::memory_order_relaxed);
+        cancelled_.store(true, std::memory_order_release);
+        image_->cancel_pending();
+    }
+
+    void reset_cancelled() override { cancelled_.store(false, std::memory_order_release); }
+
+    bool is_cancelled() const override { return cancelled_.load(std::memory_order_acquire); }
+
+    void set_layer_source(int layer, const ExpertLayerSource& src) override {
+        if (layer >= 0 && layer < static_cast<int>(layers_.size())) layers_[layer] = src;
+    }
+
+    ExpertReaderStats stats() const override { return stats_.snapshot(); }
+    void reset_stats() override { stats_.reset(); }
+
+private:
+    ExpertSlotGeometry geom_{};
+    std::vector<ExpertLayerSource> layers_;
+    ExpertBlockIndex index_{};
+    std::unique_ptr<BlockFile> image_;
+    std::vector<BlockFile::BlockRef> refs_;
+    BlockBuffer scratch_{};
+    std::atomic<bool> cancelled_{false};
+    AtomicExpertReaderStats stats_{};
+};
+
+// ============================================================
 // Factory Functions
 // ============================================================
 std::unique_ptr<IExpertReader> CreateMmapExpertReader(
@@ -582,12 +714,70 @@ std::unique_ptr<IExpertReader> CreateOverlappedReadFileExpertReader(
     return std::make_unique<OverlappedReadFileExpertReader>(geom, shard_paths, layers);
 }
 
+std::unique_ptr<IExpertReader> CreateDirectBlockFileExpertReader(
+    const ExpertSlotGeometry& geom,
+    const std::string& image_path,
+    const std::string& index_path,
+    const std::vector<ExpertLayerSource>& layers) {
+    return std::make_unique<DirectBlockFileExpertReader>(geom, image_path, index_path, layers);
+}
+
 std::unique_ptr<IExpertReader> CreateExpertReader(
     ExpertReaderType type,
     const ExpertSlotGeometry& geom,
     const std::vector<std::string>& shard_paths,
     const std::vector<ExpertLayerSource>& layers) {
+    if (type == ExpertReaderType::DirectBlockFile) {
+        if (shard_paths.size() < 2) {
+            throw std::invalid_argument(
+                "CreateExpertReader: DirectBlockFile needs [image_path, index_path]");
+        }
+        return CreateDirectBlockFileExpertReader(geom, shard_paths[0], shard_paths[1], layers);
+    }
     if (type == ExpertReaderType::OverlappedReadFile) {
+        return CreateOverlappedReadFileExpertReader(geom, shard_paths, layers);
+    }
+    const bool virtual_prefetch = aila::env::read_flag("AILA_Q4E_MMAP_PREFETCH", false);
+    return CreateMmapExpertReader(geom, layers, virtual_prefetch);
+}
+
+namespace {
+
+bool ends_with(const std::string& text, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return text.size() >= n && text.compare(text.size() - n, n, suffix) == 0;
+}
+
+// AILA_Q4E_EXPERT_BLOCKS may name the image (blocks.bin), the index (blocks.idx)
+// or a bare stem; the sibling path is derived from whichever half was given.
+std::pair<std::string, std::string> block_image_paths(const std::string& spec) {
+    if (ends_with(spec, ".bin")) {
+        return {spec, spec.substr(0, spec.size() - 4) + ".idx"};
+    }
+    if (ends_with(spec, ".idx")) {
+        return {spec.substr(0, spec.size() - 4) + ".bin", spec};
+    }
+    return {spec + ".bin", spec + ".idx"};
+}
+
+} // namespace
+
+std::unique_ptr<IExpertReader> CreateExpertReaderFromEnv(
+    const ExpertSlotGeometry& geom,
+    const std::vector<std::string>& shard_paths,
+    const std::vector<ExpertLayerSource>& layers) {
+    std::string mode = aila::env::read_string("AILA_Q4E_EXPERT_READER", "mmap");
+    std::transform(mode.begin(), mode.end(), mode.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (mode == "blockfile" || mode == "block_file" || mode == "direct_block_file") {
+        const std::string spec = aila::env::read_string("AILA_Q4E_EXPERT_BLOCKS", "");
+        if (!spec.empty()) {
+            const auto paths = block_image_paths(spec);
+            return CreateDirectBlockFileExpertReader(geom, paths.first, paths.second, layers);
+        }
+        AILA_LOG_WARN("[ExpertReader] AILA_Q4E_EXPERT_READER=%s needs AILA_Q4E_EXPERT_BLOCKS; "
+                      "keeping the mmap reader", mode.c_str());
+    } else if (mode == "readfile" || mode == "overlapped" || mode == "overlapped_read_file") {
         return CreateOverlappedReadFileExpertReader(geom, shard_paths, layers);
     }
     const bool virtual_prefetch = aila::env::read_flag("AILA_Q4E_MMAP_PREFETCH", false);

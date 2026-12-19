@@ -48,6 +48,16 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
 - **Adjacent-slot copy coalescing**: Consecutive cold experts in the arena are merged into single contiguous `memcpy` transfers (~13–20 MB each).
 - **Decoupled host submission & dequant release fence**: `StageColdExpertsAsync` does not stall the host submit thread on `staging_copy_` under `direct_arena`, and each staging bank is released as soon as `submit_dequant` completes (`AILA_Q4E_STAGE_DEQUANT_FENCE=1`) rather than waiting for the end of the chunk's GEMM/scatter pipeline.
 
+### 2.4 Block-Image Expert Reader (`DirectBlockFileExpertReader`)
+
+An opt-in L3 tier for the routed experts, shaped after MFlashKV's IoLink block ABI (one block = 4 KiB, block id = byte offset / 4096, batched submit/finish) but driven from a host CPU thread, because Aila has no device-side NVMe initiator on Intel/Level Zero.
+
+- **Image**: `tools/pack_expert_blocks.py` packs the model's expert shards into `blocks.bin` (every `(layer, expert)` slot padded up to whole 4 KiB blocks) plus `blocks.idx` — a fixed-size binary table of `first_block` / `block_count` per slot, with a version, `slot_bytes` and `blocks_per_slot` header. `blocks.json` is the human-readable copy of the same table.
+- **Reader**: `ExpertReaderType::DirectBlockFile = 2` (`CreateDirectBlockFileExpertReader`, and `CreateExpertReader` with `shard_paths = [image, index]`) implements the existing `IExpertReader` contract: `read_expert_slice` maps the `[part, nparts)` byte slice onto its blocks, reads them as one batch, and stages them straight into the caller's slot when the slot is 4 KiB-aligned and the slice covers whole blocks (otherwise through an aligned scratch buffer); `prefetch_expert` issues the advisory range hint; `cancel()` aborts the outstanding batch; `stats()` reuses `ExpertReaderStats`.
+- **Activation**: `AILA_Q4E_EXPERT_READER=blockfile` + `AILA_Q4E_EXPERT_BLOCKS=<path>` via `CreateExpertReaderFromEnv`; both default to the current `mmap` behaviour. See `docs/Environment_Variables.md`.
+- **Why a CPU thread**: the resolved bottleneck is host RAM (experts are ~16.6 GB on 35B and ~62 GB on Flash-Next), and `qsa_kv_stream_resolve` already shows the device cannot dereference file-backed pages — the block image is read by the CPU into the existing arena/staging path, not by a GPU-initiated queue.
+- **Rejected**: GPU-initiated NVMe (porting MFlashKV's `IoLink`/`IoBatch` to Level Zero). There is no user-space path for an Xe kernel to write an NVMe SQ and ring its doorbell (it needs VFIO/P2P or a kernel-side target that claims the SSD exclusively), P2P to a consumer NVMe doorbell on DG2 is unconfirmed, and no public MFlashKV measurement on Arc exists.
+
 ---
 
 ## 3. Prefill & Decode Architecture & Latest Scoreboard
