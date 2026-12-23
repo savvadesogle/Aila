@@ -48,6 +48,200 @@ bool is_known_effort_token(const std::string& value) {
            value == "xhigh" || value == "max";
 }
 
+bool is_effort_identifier_char(char ch) {
+    return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+}
+
+size_t skip_effort_whitespace(const std::string& text, size_t pos, size_t limit) {
+    while (pos < limit && std::isspace(static_cast<unsigned char>(text[pos]))) {
+        ++pos;
+    }
+    return pos;
+}
+
+// Finds `identifier = {...}` / `identifier = [...]` literals such as Muse's
+// `reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}`.
+// `before_pos` is the offset of the `in <identifier>` use; the closest
+// assignment before it wins, so a later (or unrelated) dictionary is not picked
+// up when the same name is assigned more than once.
+std::string find_identifier_literal(const std::string& source,
+                                    const std::string& identifier,
+                                    size_t before_pos) {
+    if (identifier.empty()) {
+        return "";
+    }
+    std::string nearest_before;
+    std::string first_after;
+    size_t pos = 0;
+    while ((pos = source.find(identifier, pos)) != std::string::npos) {
+        const size_t match_pos = pos;
+        const size_t after = pos + identifier.size();
+        const bool left_ok = pos == 0 || !is_effort_identifier_char(source[pos - 1]);
+        const bool right_ok =
+            after >= source.size() || !is_effort_identifier_char(source[after]);
+        pos = after;
+        if (!left_ok || !right_ok) {
+            continue;
+        }
+        size_t i = skip_effort_whitespace(source, after, source.size());
+        if (i >= source.size() || source[i] != '=') {
+            continue;
+        }
+        if (i + 1 < source.size() && source[i + 1] == '=') {
+            continue;
+        }
+        i = skip_effort_whitespace(source, i + 1, source.size());
+        if (i >= source.size() || (source[i] != '{' && source[i] != '[')) {
+            continue;
+        }
+        const char open = source[i];
+        const char close = open == '{' ? '}' : ']';
+        int depth = 0;
+        char quote = '\0';
+        for (size_t j = i; j < source.size(); ++j) {
+            const char ch = source[j];
+            if (quote != '\0') {
+                if (ch == '\\' && j + 1 < source.size()) {
+                    ++j;
+                    continue;
+                }
+                if (ch == quote) {
+                    quote = '\0';
+                }
+                continue;
+            }
+            if (ch == '\'' || ch == '"') {
+                quote = ch;
+            } else if (ch == open) {
+                ++depth;
+            } else if (ch == close) {
+                --depth;
+                if (depth == 0) {
+                    if (match_pos < before_pos) {
+                        nearest_before = source.substr(i, j - i + 1);
+                    } else if (first_after.empty()) {
+                        first_after = source.substr(i, j - i + 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return !nearest_before.empty() ? nearest_before : first_after;
+}
+
+void collect_effort_tokens_from_literal(std::string_view literal,
+                                        std::unordered_set<std::string>& found) {
+    if (literal.size() < 2) {
+        return;
+    }
+    const bool object_literal = literal.front() == '{';
+    size_t i = 1;
+    while (i + 1 < literal.size()) {
+        const char quote = literal[i];
+        if (quote != '\'' && quote != '"') {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1;
+        while (end < literal.size() && literal[end] != quote) {
+            if (literal[end] == '\\' && end + 1 < literal.size()) {
+                ++end;
+            }
+            ++end;
+        }
+        if (end >= literal.size()) {
+            break;
+        }
+        const std::string token =
+            to_lower_ascii(std::string(literal.substr(i + 1, end - i - 1)));
+        size_t after = end + 1;
+        while (after < literal.size() &&
+               std::isspace(static_cast<unsigned char>(literal[after]))) {
+            ++after;
+        }
+        const bool is_key =
+            !object_literal || (after < literal.size() && literal[after] == ':');
+        if (is_key && is_known_effort_token(token)) {
+            found.insert(token);
+        }
+        i = end + 1;
+    }
+}
+
+// Scan `... in <identifier>` membership checks and collect levels from the
+// backing object/array literal. Muse uses a dict map (`reasoning_effort in
+// reasoning_effort_map`), while Qwen templates use a tuple (`not in (...)`).
+void collect_membership_effort_levels(const std::string& source,
+                                      std::string_view window,
+                                      size_t window_offset,
+                                      std::unordered_set<std::string>& found) {
+    size_t scan = 0;
+    while (scan < window.size()) {
+        const size_t in_pos = window.find("in", scan);
+        if (in_pos == std::string_view::npos) {
+            break;
+        }
+        const bool left_ok = in_pos > 0 &&
+            std::isspace(static_cast<unsigned char>(window[in_pos - 1]));
+        const bool right_ok = in_pos + 2 < window.size() &&
+            std::isspace(static_cast<unsigned char>(window[in_pos + 2]));
+        if (!left_ok || !right_ok) {
+            scan = in_pos + 2;
+            continue;
+        }
+        size_t p = in_pos + 2;
+        while (p < window.size() &&
+               std::isspace(static_cast<unsigned char>(window[p]))) {
+            ++p;
+        }
+        if (p < window.size() && (window[p] == '{' || window[p] == '[')) {
+            const char open = window[p];
+            const char close = open == '{' ? '}' : ']';
+            int depth = 0;
+            char quote = '\0';
+            for (size_t j = p; j < window.size(); ++j) {
+                const char ch = window[j];
+                if (quote != '\0') {
+                    if (ch == '\\' && j + 1 < window.size()) {
+                        ++j;
+                        continue;
+                    }
+                    if (ch == quote) {
+                        quote = '\0';
+                    }
+                    continue;
+                }
+                if (ch == '\'' || ch == '"') {
+                    quote = ch;
+                } else if (ch == open) {
+                    ++depth;
+                } else if (ch == close && --depth == 0) {
+                    collect_effort_tokens_from_literal(
+                        window.substr(p, j - p + 1), found);
+                    break;
+                }
+            }
+        } else if (p < window.size() &&
+                   is_effort_identifier_char(window[p]) &&
+                   !std::isdigit(static_cast<unsigned char>(window[p]))) {
+            size_t end = p;
+            while (end < window.size() &&
+                   is_effort_identifier_char(window[end])) {
+                ++end;
+            }
+            const std::string identifier(window.substr(p, end - p));
+            const std::string literal =
+                find_identifier_literal(source, identifier, window_offset + p);
+            if (!literal.empty()) {
+                collect_effort_tokens_from_literal(literal, found);
+            }
+            p = end;
+        }
+        scan = p > in_pos ? p : in_pos + 2;
+    }
+}
+
 } // namespace
 
 ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::string& template_source) {
@@ -88,6 +282,7 @@ ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::str
                 }
             }
         }
+        collect_membership_effort_levels(template_source, window, hit, found);
 
         // Detect default level from `default('xhigh')` or `else 'high'`.
         if (caps.default_level.empty()) {

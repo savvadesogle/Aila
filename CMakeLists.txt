@@ -1746,7 +1746,7 @@ add_executable(AilaInferenceWorkerTests
 target_compile_definitions(AilaInferenceWorkerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceWorkerTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_link_options(AilaInferenceWorkerTests PRIVATE -fno-sycl)
-target_link_libraries(AilaInferenceWorkerTests PRIVATE AilaInferenceWorkerCore)
+target_link_libraries(AilaInferenceWorkerTests PRIVATE AilaInferenceWorkerCore AilaCore)
 add_test(NAME AilaInferenceWorkerTests COMMAND AilaInferenceWorkerTests)
 set_tests_properties(AilaInferenceWorkerTests PROPERTIES LABELS "cpu;inference;ipc" TIMEOUT 90)
 

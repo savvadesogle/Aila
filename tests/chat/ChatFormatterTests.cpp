@@ -3,7 +3,39 @@
 #include "chat/BuiltinTemplates.hpp"
 #include "chat/ChatSessionState.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
 namespace aila::chat::test {
+
+namespace {
+
+std::string read_text_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return "";
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+// Full Muse Glimmer 1.5 chat template, checked into the repository next to
+// this test. Loaded relative to the source file, so the suite never reads the
+// workspace research folder on another machine.
+std::string load_muse_reference_template() {
+    const std::filesystem::path path =
+        std::filesystem::path(__FILE__).parent_path() / "fixtures" /
+        "muse_glimmer_chat_template.jinja";
+    std::string text = read_text_file(path);
+    if (text.empty()) {
+        std::cerr << "[SKIP] Muse Glimmer fixture not found: " << path.string()
+                  << " (Muse Glimmer chat formatter checks will fail)\n";
+    }
+    return text;
+}
+
+} // namespace
 
 void run_chat_formatter_tests() {
     ChatRequest req;
@@ -253,6 +285,226 @@ void run_chat_formatter_tests() {
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "medium").find("EFFORT:") == std::string::npos);
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, "high").find("EFFORT:XHIGH") != std::string::npos);
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, true, std::nullopt).find("EFFORT:XHIGH") != std::string::npos);
+
+    // Muse Glimmer 1.5: dict-style reasoning_effort levels
+    // (`reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}`,
+    // default xhigh) and real template rendering.
+    {
+        const std::string muse_template = load_muse_reference_template();
+        AILA_CHAT_EXPECT_TRUE(!muse_template.empty());
+
+        const auto caps = inspect_reasoning_effort_capabilities(muse_template);
+        AILA_CHAT_EXPECT_TRUE(caps.supported);
+        AILA_CHAT_EXPECT_TRUE(!caps.accepts_off_in_template);
+        AILA_CHAT_EXPECT_EQ(caps.default_level, std::string("xhigh"));
+        AILA_CHAT_EXPECT_EQ(caps.levels.size(), static_cast<size_t>(4));
+        if (caps.levels.size() == 4) {
+            AILA_CHAT_EXPECT_EQ(caps.levels[0], std::string("low"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[1], std::string("medium"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[2], std::string("high"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[3], std::string("xhigh"));
+        }
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "low").value_or(""),
+                            std::string("low"));
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "medium").value_or(""),
+                            std::string("medium"));
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "high").value_or(""),
+                            std::string("high"));
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "xhigh").value_or(""),
+                            std::string("xhigh"));
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "minimal").value_or(""),
+                            std::string("low"));
+        AILA_CHAT_EXPECT_EQ(resolve_template_reasoning_effort(caps, "max").value_or(""),
+                            std::string("xhigh"));
+        AILA_CHAT_EXPECT_TRUE(!resolve_template_reasoning_effort(caps, "off").has_value());
+        AILA_CHAT_EXPECT_TRUE(!resolve_template_reasoning_effort(caps, "none").has_value());
+
+        ChatRequest base;
+        ChatMessage sys;
+        sys.role = ChatRole::System;
+        sys.content.push_back(ChatContentPart::text_part("Be brief."));
+        base.messages.push_back(sys);
+        ChatMessage user;
+        user.role = ChatRole::User;
+        user.content.push_back(ChatContentPart::text_part("Hello"));
+        base.messages.push_back(user);
+
+        auto render_muse = [&](const std::optional<std::string>& effort,
+                               const ChatRequest& source,
+                               bool add_generation_prompt = true) {
+            ChatRequest request = source;
+            request.template_options.template_override_text = muse_template;
+            request.template_options.reasoning_effort = effort;
+            ChatFormatInput input;
+            input.request = &request;
+            input.family = ModelFamily::MuseGlimmer;
+            input.tokenizer_chat_template = muse_template;
+            input.bos_token = "<|begin_of_text|>";
+            input.eos_token = "<|eot|>";
+            ChatFormatTextResult out;
+            std::string error;
+            AILA_CHAT_EXPECT_TRUE(formatter.render_text(input, add_generation_prompt, out, &error));
+            return out.text;
+        };
+
+        // Default (no request effort) is xhigh -> 512.
+        const std::string default_text = render_muse(std::nullopt, base);
+        AILA_CHAT_EXPECT_TRUE(default_text.find("<|start|>system<|message|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(default_text.find("Reasoning strength: 512.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(default_text.find("<|start|>user<|message|>Hello<|eot|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(default_text.find("<|start|>assistant") != std::string::npos);
+        AILA_CHAT_EXPECT_EQ(default_text.compare(default_text.size() - std::string("<|start|>assistant").size(),
+                                                 std::string("<|start|>assistant").size(),
+                                                 "<|start|>assistant"),
+                            0);
+
+        AILA_CHAT_EXPECT_TRUE(render_muse("low", base).find("Reasoning strength: 8.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("medium", base).find("Reasoning strength: 32.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("high", base).find("Reasoning strength: 256.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("xhigh", base).find("Reasoning strength: 512.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("minimal", base).find("Reasoning strength: 8.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("max", base).find("Reasoning strength: 512.") != std::string::npos);
+        // Muse has no "off" tier in its template; ChatFormatter drops the effort
+        // and disables thinking, so the template falls back to its xhigh default.
+        AILA_CHAT_EXPECT_TRUE(render_muse("off", base).find("Reasoning strength: 512.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("none", base).find("Reasoning strength: 512.") != std::string::npos);
+
+        // Assistant / tool messages and ATEM tool calls rendered by the real template.
+        ChatRequest conv = base;
+        ChatMessage assistant;
+        assistant.role = ChatRole::Assistant;
+        assistant.reasoning_content = "need data";
+        assistant.content.push_back(ChatContentPart::text_part("Searching."));
+        ChatToolCall call;
+        call.id = "call_a";
+        call.type = "function";
+        call.function.name = "search";
+        call.function.arguments_json = R"({"query":"cats"})";
+        assistant.tool_calls.push_back(call);
+        conv.messages.push_back(assistant);
+        ChatMessage tool_result;
+        tool_result.role = ChatRole::Tool;
+        tool_result.tool_call_id = "call_a";
+        tool_result.content.push_back(ChatContentPart::text_part("cats result"));
+        conv.messages.push_back(tool_result);
+        ChatTool tool;
+        tool.name = "search";
+        tool.description = "Search";
+        tool.parameters_json = R"({"type":"object","properties":{"query":{"type":"string"}}})";
+        conv.tools.push_back(tool);
+
+        const std::string conv_text = render_muse("low", conv);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("Reasoning strength: 8.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("In this environment you have access to a set of tools") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("\"name\": \"search\", \"description\": \"Search\"") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("\"additionalProperties\": false") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("<atem:function_calls>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("<|start|>user<|message|>Hello<|eot|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("<|start|>assistant to=self<|message|>need data<|eom|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find("<|start|>assistant to=commentary<|message|>Searching.<|eom|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find(
+            "<|start|>tool search<|message|><tool_output name=\"search\">\ncats result\n</tool_output><|eot|>") !=
+            std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find(
+            "<atem:function_calls>\n<atem:invoke name=\"search\">\n"
+            "<atem:parameter name=\"query\">cats</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(conv_text.find(
+            "\"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}, \"additionalProperties\": false}") !=
+            std::string::npos);
+
+        ChatRequest plain;
+        ChatMessage plain_user;
+        plain_user.role = ChatRole::User;
+        plain_user.content.push_back(ChatContentPart::text_part("Hi"));
+        plain.messages.push_back(plain_user);
+        ChatMessage plain_assistant;
+        plain_assistant.role = ChatRole::Assistant;
+        plain_assistant.content.push_back(ChatContentPart::text_part("Done"));
+        plain.messages.push_back(plain_assistant);
+        const std::string plain_text = render_muse(std::nullopt, plain);
+        AILA_CHAT_EXPECT_TRUE(plain_text.find("<|start|>user<|message|>Hi<|eot|>") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(plain_text.find("<|start|>assistant to=user<|message|>Done<|eot|>") != std::string::npos);
+
+        // tool_choice=none suppresses tools in the template context.
+        ChatRequest no_tools = conv;
+        no_tools.tool_choice = ToolChoice::None;
+        const std::string no_tools_text = render_muse("low", no_tools);
+        AILA_CHAT_EXPECT_TRUE(no_tools_text.find("In this environment you have access to a set of tools") == std::string::npos);
+
+        // tool_choice=function narrows the tool definitions to the named tool.
+        ChatRequest named_tool = conv;
+        named_tool.tool_choice = ToolChoice::Function;
+        named_tool.tool_choice_function_name = "read";
+        ChatTool read_tool;
+        read_tool.name = "read";
+        read_tool.description = "Read";
+        read_tool.parameters_json = R"({"type":"object","properties":{"path":{"type":"string"}}})";
+        named_tool.tools.push_back(read_tool);
+        const std::string named_text = render_muse("low", named_tool);
+        AILA_CHAT_EXPECT_TRUE(named_text.find("In this environment you have access to a set of tools") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(named_text.find("\"name\": \"read\"") != std::string::npos);
+    }
+
+    // Dict-style effort detection: the identifier literal is resolved to the
+    // closest assignment before the `in <ident>` use, and quoted keys may
+    // contain escaped quotes without breaking the literal scan.
+    {
+        const std::string escaped_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set decoy = {'nope': 1} -%}"
+            "{%- set reasoning_effort_map = {'note': 'it\\'s {curly}', 'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+            "{{- raise_exception('bad') -}}"
+            "{%- endif -%}"
+            "{{- '<|start|>system<|message|>Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.<|eot|>' -}}"
+            "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ '<|message|>' ~ m.content ~ '<|eot|>' -}}{%- endfor -%}";
+        const auto escaped_caps = inspect_reasoning_effort_capabilities(escaped_tpl);
+        AILA_CHAT_EXPECT_TRUE(escaped_caps.supported);
+        AILA_CHAT_EXPECT_EQ(escaped_caps.default_level, std::string("xhigh"));
+        AILA_CHAT_EXPECT_EQ(escaped_caps.levels.size(), size_t(4));
+        if (escaped_caps.levels.size() == 4) {
+            AILA_CHAT_EXPECT_EQ(escaped_caps.levels[0], std::string("low"));
+            AILA_CHAT_EXPECT_EQ(escaped_caps.levels[1], std::string("medium"));
+            AILA_CHAT_EXPECT_EQ(escaped_caps.levels[2], std::string("high"));
+            AILA_CHAT_EXPECT_EQ(escaped_caps.levels[3], std::string("xhigh"));
+        }
+
+        // The same identifier assigned twice: the assignment closest to the
+        // membership test (before it) must win over the earlier one.
+        const std::string reassigned_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set reasoning_effort_map = {'legacy': 1} -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+            "{{- raise_exception('bad') -}}"
+            "{%- endif -%}";
+        const auto reassigned_caps = inspect_reasoning_effort_capabilities(reassigned_tpl);
+        AILA_CHAT_EXPECT_TRUE(reassigned_caps.supported);
+        AILA_CHAT_EXPECT_EQ(reassigned_caps.default_level, std::string("xhigh"));
+        AILA_CHAT_EXPECT_EQ(reassigned_caps.levels.size(), size_t(4));
+        if (reassigned_caps.levels.size() == 4) {
+            AILA_CHAT_EXPECT_EQ(reassigned_caps.levels[0], std::string("low"));
+            AILA_CHAT_EXPECT_EQ(reassigned_caps.levels[3], std::string("xhigh"));
+        }
+
+        // An unrelated dictionary assigned after the membership test must not
+        // be picked up.
+        const std::string trailing_decoy_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('high') -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'high': 256} -%}"
+            "{%- if not (reasoning_effort in reasoning_effort_map) -%}{{- raise_exception('bad') -}}{%- endif -%}"
+            "{%- set other_map = {'minimal': 2, 'maximal': 1024} -%}"
+            "{{- '<|start|>system<|message|>' ~ reasoning_effort ~ '<|eot|>' -}}";
+        const auto trailing_caps = inspect_reasoning_effort_capabilities(trailing_decoy_tpl);
+        AILA_CHAT_EXPECT_TRUE(trailing_caps.supported);
+        AILA_CHAT_EXPECT_EQ(trailing_caps.default_level, std::string("high"));
+        AILA_CHAT_EXPECT_EQ(trailing_caps.levels.size(), size_t(2));
+        if (trailing_caps.levels.size() == 2) {
+            AILA_CHAT_EXPECT_EQ(trailing_caps.levels[0], std::string("low"));
+            AILA_CHAT_EXPECT_EQ(trailing_caps.levels[1], std::string("high"));
+        }
+    }
     AILA_CHAT_EXPECT_TRUE(render_effort(qwen38_effort_tpl, false, "xhigh").find("<think>\n\n</think>\n\n") != std::string::npos);
 }
 

@@ -153,6 +153,19 @@ namespace ops {
     void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
                              Tensor& output, int seq_len, int hidden_size);
 
+    // Post-sublayer residual with the norm on the sublayer output:
+    //   hidden += rms_norm(sublayer, weight, eps)
+    // (Muse Glimmer post-attention / post-FFN RMSNorm, eps 1e-8). This is not
+    // fused_add_rms_norm, which normalises hidden + residual instead.
+    // Muse block norms are centered RMSNorm (x * rsqrt(mean + eps) * (1 + w)),
+    // so the caller passes the synthesized 1 + w weight (see plus_one_norm_weight
+    // in Qwen35HybridBackend.cpp); a plain w would apply x * w instead.
+    // hidden/sublayer/norm_scratch: [rows, hidden_size] bf16, weight: [hidden_size];
+    // norm_scratch must not alias hidden or sublayer.
+    void post_norm_residual(Context& ctx, Tensor& hidden, Tensor& sublayer,
+                            Tensor& weight, float eps, Tensor& norm_scratch,
+                            int rows, int hidden_size);
+
     // LayerNorm: output = ((x - mean) / sqrt(var + eps)) * weight + bias
     // input/output: [rows, cols], weight/bias: [cols]
     void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
@@ -182,12 +195,17 @@ namespace ops {
     // RoPE: 对 Q 和 K 施加旋转位置编码 (in-place)
     // q: [seq_len, num_heads_q * head_dim]
     // k: [seq_len, num_kv_heads * head_dim]
+    // NoPE layers pass theta <= 0 or rotary_dim <= 0: the rotation is skipped
+    // entirely (Q and K are left exactly as given).
     void apply_rope(Context& ctx, Tensor& q, Tensor& k,
                     int seq_len, int start_pos,
                     int num_heads_q, int num_kv_heads, int head_dim,
                     float theta);
 
     // RoPE with explicit rotary dimension (must be even and <= head_dim).
+    // interleaved == false is the HF rotate_half pairing (d, d + rot/2), which
+    // is what Muse Glimmer and the Gemma family use; interleaved == true is the
+    // mRoPE stream pairing. theta <= 0 or rotary_dim <= 0 skips the rotation.
     void apply_rope_partial(Context& ctx, Tensor& q, Tensor& k,
                             int seq_len, int start_pos,
                             int num_heads_q, int num_kv_heads, int head_dim,
@@ -220,6 +238,8 @@ namespace ops {
 
     // Decode fused prep (seq_len=1):
     // Q/K per-head RMSNorm + RoPE, and write K/V to cache at start_pos.
+    // theta <= 0 is the NoPE signal: the rotation is skipped and rope_freq is
+    // never read (QK-norm + cache write only).
     void decode_prepare_qkv(Context& ctx,
                             Tensor& q, Tensor& k, Tensor& v,
                             Tensor& rope_freq,
@@ -231,6 +251,7 @@ namespace ops {
 
     // Decode fused prep with partial RoPE / mRoPE support (seq_len=1):
     // Q/K per-head RMSNorm + partial RoPE, then write K/V to cache.
+    // theta <= 0 or rotary_dim <= 0 skips the rotation (NoPE layers).
     void decode_prepare_qkv_partial(Context& ctx,
                                     Tensor& q, Tensor& k, Tensor& v,
                                     Tensor& q_norm_weight, Tensor& k_norm_weight,
@@ -287,6 +308,7 @@ namespace ops {
 
     // Multi-row decode_prepare_qkv for 1..4 independent sequences packed in qkv
     // with row stride qkv_row_stride ([q | k | v]). Bitwise identical per row to B=1.
+    // theta <= 0 skips the rotation (NoPE layers), same as the single-row call.
     void decode_prepare_qkv_rows(Context& ctx,
                                  Tensor& qkv, int qkv_row_stride,
                                  Tensor& rope_freq,
@@ -342,6 +364,28 @@ namespace ops {
     // k_cache: [num_kv_heads, cached_len, head_dim]
     // v_cache: [num_kv_heads, cached_len, head_dim]
     // output:  [1, num_heads * head_dim]
+    // gate_buf (optional): [1, num_heads * head_dim] bf16, multiplied into
+    // output as sigmoid(gate) per head; must be valid BF16 with at least
+    // num_heads*head_dim elements (std::invalid_argument otherwise).
+    // window overrides the process-wide AILA_ATTN_DECODE_WINDOW/SINK settings
+    // for this call only (nullptr keeps the env behaviour), which is how a
+    // model gives sliding-window layers their window and full layers none.
+    //
+    // Priority, deliberately: a per-call window belongs to the model, not to
+    // the CLI/env, so when window != nullptr the env variables
+    // AILA_ATTN_DECODE_WINDOW / AILA_ATTN_DECODE_SINK /
+    // AILA_ATTN_DECODE_WINDOW_START are not applied at all (window->window == 0
+    // means no window even when the env sets one). The env settings apply only
+    // when window == nullptr.
+    struct DecodeAttnWindow {
+        int window = 0;        // visible tail length; 0 = no window (full attention)
+        int sink = 0;          // always-visible leading sink tokens
+        // -1 = the window applies as soon as cached_len > window, i.e. the
+        // visible tail is exactly [q - window + 1, q]; a value >= 0 keeps the
+        // hysteresis and turns the window on only past that cached_len.
+        int window_start = -1;
+    };
+
     void attention_decode(Context& ctx,
                           Tensor& q, Tensor& k_cache, Tensor& v_cache,
                           Tensor& output, Tensor& scores_buf,
@@ -354,7 +398,8 @@ namespace ops {
                           const int* active_blocks = nullptr,
                           int num_active_blocks = 0,
                           const Tensor* k_scale = nullptr,
-                          const Tensor* v_scale = nullptr);
+                          const Tensor* v_scale = nullptr,
+                          const DecodeAttnWindow* window = nullptr);
 
     // Graph-safe Qwen4Exp block-native sparse-QSA decode.
     //
@@ -403,7 +448,16 @@ namespace ops {
     // single-row kernel body, reduction order and rounding, so a row's output
     // is bitwise identical to calling attention_decode for that row alone.
     // Falls back to per-row attention_decode when any row needs a path that has
-    // no multi-row implementation (joint-matrix or exact partial merge).
+    // no multi-row implementation (joint-matrix, exact partial merge, a gate or
+    // a window/sink).
+    // gate_buf: [row_count, num_heads * head_dim] bf16, applied as
+    // attn_out *= sigmoid(gate) per head before o_proj; window is the same
+    // per-call override as attention_decode.
+    // A gate disables the multi-row kernel: every row runs as its own
+    // attention_decode call (per-row), so results stay correct but the
+    // multi-row speedup is lost; a gated multi-row kernel is a planned
+    // optimisation. gate_buf must be valid BF16 with at least
+    // row_count*num_heads*head_dim elements (std::invalid_argument otherwise).
     // q_row_stride is the distance between consecutive sequences inside q,
     // which is num_heads*head_dim only when q is stored as a dense row stack.
     void attention_decode_rows(Context& ctx,
@@ -411,7 +465,9 @@ namespace ops {
                                Tensor& scores_buf, const DecodeRowGeometry* rows,
                                int row_count, int num_heads, int num_kv_heads,
                                int head_dim, int max_cached_len,
-                               Tensor* exact_partials_buf = nullptr);
+                               Tensor* exact_partials_buf = nullptr,
+                               const Tensor* gate_buf = nullptr,
+                               const DecodeAttnWindow* window = nullptr);
 
     // Batched multi-row sparse QSA decode attention for 1..4 verify rows
     // (head_dim == 256, block-native active_blocks at stride block_stride).
@@ -474,13 +530,18 @@ namespace ops {
     // mask: [q_len, kv_len] float (0.0 = attend, -inf = block)
     // output: [q_len, num_heads * head_dim] bf16
     // scores_buf: [num_heads, q_len, kv_len] float scratch
+    // scale <= 0 selects the default 1/sqrt(head_dim); the 1.0f default keeps
+    // the DiffusionGemma pre-scaled-Q behaviour. gate_buf: [q_len, num_heads *
+    // head_dim] bf16 is multiplied into output as sigmoid(gate) when present.
     void attention_prefill_masked(Context& ctx,
                                   Tensor& q, Tensor& k, Tensor& v,
                                   Tensor& mask, Tensor& output,
                                   Tensor& scores_buf,
                                   int q_len, int kv_len,
                                   int num_heads, int num_kv_heads,
-                                  int head_dim);
+                                  int head_dim,
+                                  float scale = 1.0f,
+                                  const Tensor* gate_buf = nullptr);
 
     // Phase A4: Batched QSA Prefill Attention (Prompt > 2051)
     // q: [count, num_heads * head_dim] bf16
@@ -574,6 +635,11 @@ namespace ops {
 
     // In-place final logit softcap (fp32): x = tanh(x / cap) * cap
     void logit_softcap_inplace(Context& ctx, Tensor& input, float cap, int n);
+
+    // In-place fp32 logits epilogue: x = cap * tanh(x * multiplier / cap).
+    // Muse Glimmer: multiplier = 1/sqrt(26) (0.19611613513818404), cap = 20.
+    void logits_scale_softcap_inplace(Context& ctx, Tensor& logits,
+                                      float multiplier, float cap, int n);
 
     // Bias add: input[row, col] += bias[col] (in-place)
     void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols);

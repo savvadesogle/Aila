@@ -188,10 +188,11 @@ bool ChatTemplateEngine::render(const ChatTemplateRenderInput& input,
     }
 
     try {
+        const std::string& template_source = input.template_source;
         jinja::lexer lex;
-        jinja::lexer_result lexed = lex.tokenize(input.template_source);
+        jinja::lexer_result lexed = lex.tokenize(template_source);
         jinja::program program = jinja::parse_from_tokens(lexed);
-        jinja::context ctx(input.template_source);
+        jinja::context ctx(template_source);
 
         ctx.set_val("messages", mk_messages(*input.request));
         ctx.set_val("tools", mk_tools(*input.request));

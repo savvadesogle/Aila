@@ -46,7 +46,8 @@ private:
     enum class State {
         Content,
         Reasoning,
-        ToolCall
+        ToolCall,
+        AtemToolCall
     };
 
     enum class LineFencePhase {

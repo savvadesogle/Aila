@@ -2548,12 +2548,34 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
                       const int *active_blocks,
                       int num_active_blocks,
                       const Tensor *k_scale,
-                      const Tensor *v_scale) {
+                      const Tensor *v_scale,
+                      const DecodeAttnWindow *window) {
   const auto &attn_cfg = get_decode_attn_config();
   int decode_wg = attn_cfg.decode_wg;
   int decode_window = attn_cfg.decode_window;
   int decode_window_start = attn_cfg.decode_window_start;
   int decode_sink = attn_cfg.decode_sink;
+  if (window != nullptr) {
+    // Per-call override for models that mix sliding-window and full layers.
+    // It replaces the env settings outright: window == 0 disables the window
+    // even when AILA_ATTN_DECODE_WINDOW/SINK are set, and no env threshold is
+    // consulted (the window is part of the model, not a CLI/env knob).
+    // A negative window_start means "window right away", i.e. the visible tail
+    // is exactly [q - window + 1, q].
+    decode_window = std::max(0, window->window);
+    decode_sink = std::max(0, window->sink);
+    decode_window_start = (window->window_start < 0)
+                              ? decode_window
+                              : window->window_start;
+  }
+  const int64_t gate_elems = static_cast<int64_t>(num_heads) * head_dim;
+  if (gate_buf != nullptr &&
+      (!gate_buf->valid() || gate_buf->dtype() != aila::DType::bf16 ||
+       gate_buf->numel() < gate_elems)) {
+    throw std::invalid_argument(
+        "attention_decode: gate must be BF16 with at least "
+        "num_heads*head_dim elements");
+  }
 
   int effective_len = cached_len;
   int tail_start = 0;
@@ -2699,7 +2721,9 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
                            const DecodeRowGeometry *rows,
                            int row_count, int num_heads, int num_kv_heads,
                            int head_dim, int max_cached_len,
-                           Tensor *exact_partials_buf) {
+                           Tensor *exact_partials_buf,
+                           const Tensor *gate_buf,
+                           const DecodeAttnWindow *window) {
   if (row_count < 1 || row_count > 4 || rows == nullptr) {
     throw std::invalid_argument("attention_decode_rows: row_count must be 1..4");
   }
@@ -2721,6 +2745,17 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
           "multi-row decode path");
     }
   }
+  // The gate is one [row_count, num_heads * head_dim] BF16 row stack; the
+  // per-row path hands attention_decode a [1, num_heads * head_dim] view of
+  // it, so the size is checked here before any per-row view is built.
+  if (gate_buf != nullptr &&
+      (!gate_buf->valid() || gate_buf->dtype() != aila::DType::bf16 ||
+       gate_buf->numel() <
+           static_cast<int64_t>(row_count) * num_heads * head_dim)) {
+    throw std::invalid_argument(
+        "attention_decode_rows: gate must be BF16 with at least "
+        "row_count*num_heads*head_dim elements");
+  }
   // One multi-row kernel covers a row when it matches the single-row choice
   // exactly, so its body, rounding and reduction order are reused verbatim:
   // baseline below the exact-merge threshold, exact partial merge at or above
@@ -2728,14 +2763,23 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
   // head_dim 128 below 128 tokens prefers the joint matrix, an unusable
   // partials region has no merge kernel, and rows straddling a threshold need
   // two different bodies; all of those keep the original per-row calls.
-  const int window = read_env_int_local("AILA_ATTN_DECODE_WINDOW", 0);
-  const int sink = read_env_int_local("AILA_ATTN_DECODE_SINK", 0);
+  const auto &attn_cfg = get_decode_attn_config();
+  const int win_len = (window != nullptr) ? std::max(0, window->window)
+                                          : attn_cfg.decode_window;
+  const int sink = (window != nullptr) ? std::max(0, window->sink)
+                                       : attn_cfg.decode_sink;
+  // An output gate is applied per head to the attention output (before o_proj);
+  // only the per-row path carries it, so a gate keeps the per-row calls. That
+  // costs the multi-row speedup but keeps the result correct; the gated
+  // multi-row kernel is a later optimisation.
+  const bool rows_gate = gate_buf != nullptr;
   // AILA_ATTN_DECODE_ROWS=0 restores the per-row decode attention calls, which
   // lets an A/B comparison run both variants from one binary.
   static const bool multi_row_enabled =
       read_env_int_local("AILA_ATTN_DECODE_ROWS", 1) != 0;
   const bool rows_eligible =
-      multi_row_enabled && row_count > 1 && window <= 0 && sink <= 0;
+      multi_row_enabled && row_count > 1 && win_len <= 0 && sink <= 0 &&
+      !rows_gate;
   // The multi-row merge kernels address a private region per sequence, so the
   // partials buffer must be laid out [row, head, tile, stride]. Anything else
   // (a 3-D single-row region, or too few rows) keeps the per-row path.
@@ -2775,9 +2819,21 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
             exact_partials_buf->dtype());
       }
       Tensor* partialsArg = row_partials_ok ? &rowPartials : exact_partials_buf;
+      Tensor rowGate;
+      const Tensor* gateArg = nullptr;
+      if (rows_gate) {
+        // Tensor::view takes void*, and the gate tensor is const here: the view
+        // is read-only inside attention_decode, so the pointer stays untouched.
+        rowGate = Tensor::view(ctx,
+            const_cast<bf16*>(gate_buf->data_as<bf16>()) +
+                static_cast<size_t>(r) * static_cast<size_t>(num_heads) * head_dim,
+            {1, static_cast<int64_t>(num_heads) * head_dim}, gate_buf->dtype());
+        gateArg = &rowGate;
+      }
       attention_decode(ctx, qRow, *rows[r].k_cache, *rows[r].v_cache, oRow,
                        scores_buf, num_heads, num_kv_heads, head_dim,
-                       rows[r].cached_len, partialsArg);
+                       rows[r].cached_len, partialsArg, gateArg,
+                       nullptr, 0, nullptr, 0, nullptr, nullptr, window);
     }
   };
 
@@ -2811,7 +2867,7 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
 
   // Standard contiguous BF16 decode (except long-context head_dim==256 exact merge)
   // routes to Aurex sdpa_decode_bf16 per row for bitwise B=1 vs B=2..4 symmetry.
-  if (!quantized && window <= 0 && sink <= 0 &&
+  if (!quantized && win_len <= 0 && sink <= 0 &&
       !(head_dim == 256 && all_merge)) {
     per_row();
     return;
@@ -3523,7 +3579,9 @@ void attention_prefill_masked(Context& ctx,
                               Tensor& scores_buf,
                               int q_len, int kv_len,
                               int num_heads, int num_kv_heads,
-                              int head_dim) {
+                              int head_dim,
+                              float scale,
+                              const Tensor* gate_buf) {
     (void)scores_buf;
     if (num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads != 0) {
         throw std::runtime_error(
@@ -3532,10 +3590,20 @@ void attention_prefill_masked(Context& ctx,
     if (q_len <= 0 || kv_len <= 0 || head_dim <= 0) return;
     const int q_dim = num_heads * head_dim;
     const int kv_dim = num_kv_heads * head_dim;
+    const int64_t gate_elems = static_cast<int64_t>(q_len) * q_dim;
+    if (gate_buf != nullptr &&
+        (!gate_buf->valid() ||
+         gate_buf->dtype() != aila::DType::bf16 ||
+         gate_buf->numel() < gate_elems)) {
+        throw std::invalid_argument(
+            "attention_prefill_masked: gate must be BF16 with at least "
+            "q_len*num_heads*head_dim elements");
+    }
     const auto mask_v = aurex::TensorView::make_2d(
         mask.data(), q_len, kv_len, aurex::DType::F32);
-    // DiffusionGemma applies attention scaling to Q prior to attention_prefill_masked,
-    // so pass scale=1.0f to preserve exact unscaled QK + mask semantics.
+    // scale <= 0 selects the default 1/sqrt(head_dim), like every other prefill
+    // entry point. DiffusionGemma pre-scales Q and keeps the 1.0f default, so
+    // existing callers stay bitwise unchanged.
     aurex::sdpa_prefill_bshd_bf16(
         ctx.aurex(),
         aurex::TensorView::make_2d(q.data(), q_len, q_dim, aurex::DType::BF16),
@@ -3543,7 +3611,16 @@ void attention_prefill_masked(Context& ctx,
         aurex::TensorView::make_2d(v.data(), kv_len, kv_dim, aurex::DType::BF16),
         aurex::TensorView::make_2d(output.data(), q_len, q_dim, aurex::DType::BF16),
         num_heads, num_kv_heads, q_len, kv_len,
-        /*causal=*/false, /*start_pos=*/0, /*scale=*/1.0f, &mask_v);
+        /*causal=*/false, /*start_pos=*/0, /*scale=*/scale, &mask_v);
+    if (gate_buf != nullptr) {
+        // gate_buf was validated above to hold gate_elems BF16 values.
+        const auto out_v = aurex::TensorView::make_1d(
+            output.data(), gate_elems, aurex::DType::BF16);
+        const auto gate_v = aurex::TensorView::make_1d(
+            const_cast<void*>(gate_buf->data()), gate_elems,
+            aurex::DType::BF16);
+        aurex::sigmoid_mul_bf16(ctx.aurex(), out_v, gate_v, out_v);
+    }
 }
 template <int Fmt>
 void attention_prefill_qsa_batched_impl(

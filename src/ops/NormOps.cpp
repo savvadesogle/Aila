@@ -38,6 +38,61 @@ void rms_norm_unweighted(Context& ctx, Tensor& input, float eps,
     aurex::rms_norm_unweighted_bf16(ctx.aurex(), xv, ov, eps);
 }
 
+namespace {
+
+// Byte window [base, base + elems) of a bf16 tensor, used for the alias check.
+bool bf16_range_overlaps(const Tensor& a, const Tensor& b, int64_t elems) {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a.data());
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b.data());
+    const uintptr_t span = static_cast<uintptr_t>(elems) * sizeof(bf16);
+    return a0 < b0 + span && b0 < a0 + span;
+}
+
+} // namespace
+
+// Post-sublayer residual with a weighted RMSNorm applied to the sublayer
+// output BEFORE the residual add: hidden += rms_norm(sublayer, weight, eps).
+// Muse Glimmer normalises post-attention and post-FFN outputs this way (eps
+// 1e-8). fused_add_rms_norm is the opposite order (norm(hidden + residual))
+// and must not be substituted. norm_scratch is [rows, hidden_size] bf16 and
+// must not alias hidden or sublayer. The body is the existing Aurex kernels, so
+// the result is bitwise identical to calling rms_norm + residual_add directly.
+// Muse block norms are centered (x * rsqrt(mean + eps) * (1 + w)), so weight is
+// the synthesized 1 + w tensor, matching the Qwen35HybridBackend loader; the
+// weight must be bf16 because aurex::rmsnorm_bf16 takes bf16 weights only.
+void post_norm_residual(Context& ctx, Tensor& hidden, Tensor& sublayer,
+                        Tensor& weight, float eps, Tensor& norm_scratch,
+                        int rows, int hidden_size) {
+    if (rows <= 0 || hidden_size <= 0) return;
+    const int64_t elems = static_cast<int64_t>(rows) * hidden_size;
+    if (!hidden.valid() || !sublayer.valid() || !weight.valid() ||
+        !norm_scratch.valid()) {
+        throw std::invalid_argument(
+            "post_norm_residual: hidden/sublayer/weight/norm_scratch must be valid");
+    }
+    if (hidden.dtype() != aila::DType::bf16 ||
+        sublayer.dtype() != aila::DType::bf16 ||
+        weight.dtype() != aila::DType::bf16 ||
+        norm_scratch.dtype() != aila::DType::bf16) {
+        throw std::invalid_argument(
+            "post_norm_residual: hidden/sublayer/weight/norm_scratch must be bf16");
+    }
+    if (hidden.numel() < elems || sublayer.numel() < elems ||
+        norm_scratch.numel() < elems || weight.numel() < hidden_size) {
+        throw std::invalid_argument(
+            "post_norm_residual: tensors are too small for [rows, hidden_size]");
+    }
+    // rms_norm writes norm_scratch and residual_add reads it back while
+    // updating hidden, so an overlap with either vector would corrupt the tail.
+    if (bf16_range_overlaps(norm_scratch, hidden, elems) ||
+        bf16_range_overlaps(norm_scratch, sublayer, elems)) {
+        throw std::invalid_argument(
+            "post_norm_residual: norm_scratch must not alias hidden or sublayer");
+    }
+    rms_norm(ctx, sublayer, weight, eps, norm_scratch, rows, hidden_size);
+    residual_add(ctx, hidden, norm_scratch, rows * hidden_size);
+}
+
 void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
                 float eps, Tensor& output, int rows, int cols) {
     if (rows <= 0 || cols <= 0) return;

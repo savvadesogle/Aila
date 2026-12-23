@@ -62,6 +62,8 @@ public:
     int im_start_id() const { return im_start_id_; }
     int im_end_id() const { return im_end_id_; }
     int eos_id() const { return eos_id_; }
+    int bos_id() const { return bos_id_; }
+    int pad_id() const { return pad_id_; }
     const std::string& chat_template() const { return chat_template_; }
     const std::string& bos_token() const { return bos_token_; }
     const std::string& eos_token() const { return eos_token_; }
@@ -74,6 +76,15 @@ private:
     // tokenizer.json BPE dialect. Qwen uses GPT-2 byte-to-unicode, while
     // Gemma uses a SentencePiece-style space marker plus byte fallback.
     bool sentencepiece_bpe_ = false;
+    // o200k-shaped Split pre-tokenizer (Muse Glimmer / o200k_base): case-aware
+    // letter runs, digit runs of up to three, contractions attached to the
+    // word. Emulated by pretokenize_plain_segment_o200k. Detected from the
+    // Split regex signature or the Muse marker vocabulary; it only selects the
+    // pre-tokenizer, never the eos/eot resolution.
+    bool o200k_pretokenize_ = false;
+    // tokenizer.json model.ignore_merges: a pre-tokenized piece that already
+    // is a vocabulary entry is emitted without running the merges.
+    bool ignore_merges_ = false;
 
     // 词表
     std::unordered_map<std::string, int> token_to_id_;
@@ -94,34 +105,40 @@ private:
     int im_end_id_ = 151645;
     int eos_id_ = 151645;
     int eot_id_ = 151643;
+    int bos_id_ = -1;
+    int pad_id_ = -1;
     std::string chat_template_;
     std::string bos_token_;
     std::string eos_token_;
+    std::string pad_token_;
 
     // Added/special token maps (special_tokens_ holds all added tokens for atomic
     // encode/lookup; true_special_token_ids_ tracks tokens with "special": true
     // that decode() should skip, while added_token_ids_ preserves non-special added
     // tokens verbatim).
     std::unordered_map<std::string, int> special_tokens_;
-    std::vector<std::string> special_token_order_;
-    std::array<bool, 256> special_first_byte_{};
+    // Added/special tokens bucketed by their first byte, longest match first.
+    // Muse Glimmer registers 2048 added tokens, so a flat scan of every token
+    // at every text position is not viable.
+    std::array<std::vector<std::string>, 256> special_by_first_byte_{};
     std::unordered_set<int> added_token_ids_;
     std::unordered_set<int> true_special_token_ids_;
 
     void rebuild_special_token_index() {
-        special_token_order_.clear();
-        special_token_order_.reserve(special_tokens_.size());
-        special_first_byte_.fill(false);
+        for (auto& bucket : special_by_first_byte_) {
+            bucket.clear();
+        }
         for (const auto& [token, _] : special_tokens_) {
             if (token.empty()) continue;
-            special_token_order_.push_back(token);
-            special_first_byte_[static_cast<unsigned char>(token[0])] = true;
+            special_by_first_byte_[static_cast<unsigned char>(token[0])].push_back(token);
         }
-        std::sort(special_token_order_.begin(), special_token_order_.end(),
-                  [](const std::string& a, const std::string& b) {
-                      if (a.size() != b.size()) return a.size() > b.size();
-                      return a < b;
-                  });
+        for (auto& bucket : special_by_first_byte_) {
+            std::sort(bucket.begin(), bucket.end(),
+                      [](const std::string& a, const std::string& b) {
+                          if (a.size() != b.size()) return a.size() > b.size();
+                          return a < b;
+                      });
+        }
     }
 
     // BPE 编码核心: 将 byte 序列进行 BPE 合并
@@ -130,6 +147,8 @@ private:
     // 将 UTF-8 文本拆分为初始 token (byte-level BPE 的初始化)
     std::vector<std::string> pretokenize(const std::string& text) const;
     void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
+    void pretokenize_plain_segment_o200k(std::string_view text,
+                                         std::vector<std::string>& result) const;
 
     // 将单个 word 拆分为字符级别 token
     std::vector<std::string> split_to_chars(const std::string& word) const;

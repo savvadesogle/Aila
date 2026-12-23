@@ -14,6 +14,8 @@ constexpr const char* kThinkOpen = "<think>";
 constexpr const char* kThinkClose = "</think>";
 constexpr const char* kToolOpen = "<tool_call>";
 constexpr const char* kToolClose = "</tool_call>";
+constexpr const char* kAtemOpen = "<atem:function_calls>";
+constexpr const char* kAtemClose = "</atem:function_calls>";
 
 std::string trim(const std::string& value) {
     size_t begin = 0;
@@ -47,7 +49,7 @@ size_t longest_suffix_matching_prefix(const std::string& value, const std::strin
 }
 
 size_t longest_content_marker_prefix_suffix(const std::string& value) {
-    const std::string markers[] = {kThinkOpen, kThinkClose, kToolOpen};
+    const std::string markers[] = {kThinkOpen, kThinkClose, kToolOpen, kAtemOpen};
     size_t best = 0;
     for (const auto& marker : markers) {
         best = std::max(best, longest_suffix_matching_prefix(value, marker));
@@ -210,6 +212,23 @@ void StructuredStreamParser::finish_with_tool_sink(std::vector<StructuredStreamE
         } else {
             emit(StructuredStreamEventType::ToolCallDelta, buffer_, out_events);
         }
+    } else if (state_ == State::AtemToolCall) {
+        // ATEM tool calls are always delivered as canonical `<tool_call>`
+        // blocks on the event path, never through tool_sink: the sink speaks
+        // the incremental `<tool_call><function=...>` XML protocol only, while
+        // an ATEM invoke can be converted only once its whole block is present.
+        std::vector<std::string> blocks;
+        if (atem_tool_calls_to_tool_call_blocks(buffer_, blocks)) {
+            for (const auto& block : blocks) {
+                emit(StructuredStreamEventType::ToolCallDelta, block, out_events);
+            }
+        } else {
+            // Symmetric with process(): the opening tag was consumed when
+            // entering AtemToolCall, so restore it for the raw fallback.
+            emit(StructuredStreamEventType::ToolCallDelta,
+                 std::string(kAtemOpen) + buffer_,
+                 out_events);
+        }
     } else {
         emit(StructuredStreamEventType::ContentDelta, buffer_, out_events);
     }
@@ -226,6 +245,8 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
     constexpr size_t kThinkCloseLen = 8;  // "</think>"
     constexpr size_t kToolOpenLen = 11;   // "<tool_call>"
     constexpr size_t kToolCloseLen = 12;  // "</tool_call>"
+    constexpr size_t kAtemOpenLen = 21;   // "<atem:function_calls>"
+    constexpr size_t kAtemCloseLen = 22;  // "</atem:function_calls>"
     while (!buffer_.empty()) {
         if (state_ == State::Reasoning) {
             size_t search_pos = scan_offset_;
@@ -345,11 +366,43 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             continue;
         }
 
+        if (state_ == State::AtemToolCall) {
+            // See finish_with_tool_sink: ATEM never goes through tool_sink.
+            const size_t close = buffer_.find(kAtemClose, scan_offset_);
+            if (close == std::string::npos) {
+                if (!final) {
+                    scan_offset_ = buffer_.size() > (kAtemCloseLen - 1)
+                        ? buffer_.size() - (kAtemCloseLen - 1)
+                        : 0;
+                }
+                return;
+            }
+
+            const size_t block_end = close + kAtemCloseLen;
+            const std::string block =
+                std::string(kAtemOpen) + buffer_.substr(0, block_end);
+            buffer_.erase(0, block_end);
+            content_tracker_.reset();
+            reasoning_tracker_.reset();
+            scan_offset_ = 0;
+            state_ = State::Content;
+            std::vector<std::string> blocks;
+            if (atem_tool_calls_to_tool_call_blocks(block, blocks)) {
+                for (const auto& canonical : blocks) {
+                    emit(StructuredStreamEventType::ToolCallDelta, canonical, out_events);
+                }
+            } else {
+                emit(StructuredStreamEventType::ToolCallDelta, block, out_events);
+            }
+            continue;
+        }
+
         size_t search_pos = scan_offset_;
         size_t marker_pos = std::string::npos;
         size_t marker_len = 0;
         bool marker_is_think = false;
         bool marker_is_orphan_think_close = false;
+        bool marker_is_atem = false;
         bool hold_for_quote_lookahead = false;
         size_t hold_from = std::string::npos;
 
@@ -357,17 +410,26 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             const size_t think_pos = buffer_.find(kThinkOpen, search_pos);
             const size_t think_close_pos = buffer_.find(kThinkClose, search_pos);
             const size_t tool_pos = buffer_.find(kToolOpen, search_pos);
+            const size_t atem_pos = buffer_.find(kAtemOpen, search_pos);
             size_t cand_pos = std::string::npos;
             size_t cand_len = 0;
             bool cand_is_think = false;
             bool cand_is_orphan_think_close = false;
-            if (think_pos != std::string::npos && (tool_pos == std::string::npos || think_pos < tool_pos)) {
+            bool cand_is_atem = false;
+            if (think_pos != std::string::npos &&
+                (tool_pos == std::string::npos || think_pos < tool_pos) &&
+                (atem_pos == std::string::npos || think_pos < atem_pos)) {
                 cand_pos = think_pos;
                 cand_len = kThinkOpenLen;
                 cand_is_think = true;
-            } else if (tool_pos != std::string::npos) {
+            } else if (tool_pos != std::string::npos &&
+                       (atem_pos == std::string::npos || tool_pos < atem_pos)) {
                 cand_pos = tool_pos;
                 cand_len = kToolOpenLen;
+            } else if (atem_pos != std::string::npos) {
+                cand_pos = atem_pos;
+                cand_len = kAtemOpenLen;
+                cand_is_atem = true;
             }
             if (think_close_pos != std::string::npos &&
                 (cand_pos == std::string::npos || think_close_pos < cand_pos)) {
@@ -375,6 +437,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 cand_len = kThinkCloseLen;
                 cand_is_think = false;
                 cand_is_orphan_think_close = true;
+                cand_is_atem = false;
             }
             if (cand_pos == std::string::npos) {
                 break;
@@ -407,6 +470,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             marker_len = cand_len;
             marker_is_think = cand_is_think;
             marker_is_orphan_think_close = cand_is_orphan_think_close;
+            marker_is_atem = cand_is_atem;
             break;
         }
         (void)marker_len;
@@ -467,6 +531,12 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             content_tracker_.reset();
             scan_offset_ = 0;
             state_ = State::Reasoning;
+        } else if (marker_is_atem) {
+            buffer_.erase(0, kAtemOpenLen);
+            reasoning_tracker_.reset();
+            content_tracker_.reset();
+            scan_offset_ = 0;
+            state_ = State::AtemToolCall;
         } else {
             if (tool_sink) {
                 buffer_.erase(0, kToolOpenLen);

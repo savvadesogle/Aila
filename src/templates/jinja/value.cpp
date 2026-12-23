@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string>
 #include <cctype>
+#include <unordered_set>
 #include <vector>
 #include <optional>
 #include <algorithm>
@@ -521,9 +522,17 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            // Python's `is`: values coming from a chat template are literals or
+            // deserialized JSON, so object identity is not observable. Compare
+            // strictly by type and value, so `none is sameas false` and
+            // `undefined is sameas false` are false, `false is sameas false` is true.
+            args.ensure_count(2, 2);
+            const value & a = args.get_pos(0);
+            const value & b = args.get_pos(1);
+            if (typeid(*a) != typeid(*b)) {
+                return mk_val<value_bool>(false);
+            }
+            return mk_val<value_bool>(*a == *b);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -893,8 +902,39 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique filter expects an array, got " + args.get_pos(0)->type());
+    }
+    value case_val = args.get_kwarg_or_pos("case_sensitive", 1);
+    const bool case_sensitive = case_val->is_undefined() ? false : case_val->as_bool();
+
+    auto result = mk_val<value_array>();
+    std::unordered_set<std::string> seen;
+    for (const auto & item : args.get_pos(0)->as_array()) {
+        std::string key;
+        if (is_val<value_string>(item)) {
+            std::string str = item->as_string().str();
+            if (!case_sensitive) {
+                std::transform(str.begin(), str.end(), str.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            }
+            key = "s:" + str;
+        } else if (is_val<value_bool>(item)) {
+            key = item->as_bool() ? "b:1" : "b:0";
+        } else if (is_val<value_none>(item)) {
+            key = "n:";
+        } else if (item->is_undefined()) {
+            key = "u:";
+        } else {
+            key = "v:" + value_to_json(item);
+        }
+        if (seen.insert(key).second) {
+            result->push_back(item);
+        }
+    }
+    return result;
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1096,7 +1136,7 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }
