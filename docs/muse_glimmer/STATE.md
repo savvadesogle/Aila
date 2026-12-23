@@ -92,6 +92,20 @@ swarm надо остановить** — иначе он может просн�
 `C:\aila\_research\tools\extract_agy_reviews.py`. Старый `C:\aila\_research\HANDOFF_STATE.md` помечен
 SUPERSEDED (описывает HEAD `d2ec189`).
 
+## Планы и отчёты (23–24.12)
+
+- Планы патчей (готовы, read-only, реализуемы без повторного дизайна):
+  `_research\plans\B1.md` (GQA-16 сплит), `B2.md` (PP-реле, 670 строк), `B3.md` (prefill: **B3.0**
+  `prefillChunkSize=8192` → B3.1 `micro_chunk=512` → B3.2 Copy Engine), `B4.md` (микро-оптимизации, 6 коммитов),
+  `B5.md` (INT4Sym prefill через `QuantKind`-шаблон), `A6b.md` (пер-проекционный INT4Sym).
+- Аудиты: `_research\reports\audit-dflash2.md` (4 TRUE / 3 PARTIAL / 1 FALSE по блокерам DFlash-2),
+  `audit-bench-harness.md` (identity-гейт, команды бенча, ловушки), `precheck-tests-and-int4sym.md`.
+- Отчёты задач: `_research\reports\A1.md` (+`A1-review.md`), `A2.md` (+`A2-review.md`), `A3-A4.md`, `A5.md`, `A6a.md`.
+- Важные выводы аудитов: (1) сервер режет промпт на `prefillChunkSize=512`, поэтому `micro_chunk` без поднятия
+  этого лимита инертен; (2) на 30B гейт INT4Sym-GEMM сводится к `M%64==0`, т.е. хвосты `M=72/164` и `M=16`
+  идут по 1.74-TFLOPS пути; (3) `AilaServer` жёстко сверяет worker identity (по коммиту) — после пересборки
+  `build-aot` обязательно пересобирать `build-server`, иначе handshake mismatch и `/health` 503.
+
 ## Следующие три шага
 
 1. **A2** (BF16-голова выключает L0Decode) → **A3/A4** (alignment-gate, `rows`-dispatch) → **A5**
