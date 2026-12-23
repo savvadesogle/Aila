@@ -181,10 +181,6 @@ public:
         int currentLen_ = 0;
         int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
-        // True after any SYCL work touches this session's Context; drained once
-        // before replaying a Level Zero command list (Context::synchronize only
-        // waits on the SYCL queue, not ze_compute_queue).
-        bool SyclDirty_ = false;
         // Follower-stage sessions created by the pipeline head (one per peer).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
@@ -392,9 +388,10 @@ private:
     struct PpDecodeSlot {
         void* host = nullptr;
         std::size_t bytes = 0;
+        ze_context_handle_t zctx = nullptr;
     };
 
-    void mark_sycl_dirty(Session& s) noexcept { s.SyclDirty_ = true; }
+    void mark_sycl_dirty() noexcept { sycl_dirty_ = true; }
     bool ensure_pp_decode_slots(Context& ctx);
     void free_pp_decode_slots() noexcept;
 
@@ -519,6 +516,11 @@ private:
     std::vector<PeerStage> pp_peers_;
     std::vector<PpDecodeSlot> pp_decode_slots_;
     std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
+    // True after any SYCL work touches this backend's Context/scratch; drained
+    // once before replaying a Level Zero command list (Context::synchronize only
+    // waits on the SYCL queue, not ze_compute_queue). Stored on the backend
+    // rather than per Session because ctx.queue() and buf_* are shared.
+    bool sycl_dirty_ = false;
     std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
     int last_l0_argmax_rows_ = 0;
 };

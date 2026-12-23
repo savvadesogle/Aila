@@ -701,18 +701,24 @@ void run_b2_relay_and_argmax_checks(const std::string& modelDir, const Golden& g
         tokens.push_back(tok);
 
         Tensor devTok = Tensor::allocate(ctx, {1}, aila::DType::s32);
+        std::vector<int> tokStorage(static_cast<size_t>(steps + 1), 0);
         for (int step = 1; step < steps; ++step) {
-            // Write token asynchronously when useHostToken is true so no accidental
-            // synchronous H2D/D2H token cache masks a missing SyclDirty_ sync.
+            tokStorage[static_cast<size_t>(step)] = tok;
+            const int* hTokPtr = &tokStorage[static_cast<size_t>(step)];
+            // Write token asynchronously into per-step host slot so no synchronous
+            // H2D/D2H token cache masks a missing sycl_dirty_ sync and the host
+            // source stays alive across the entire decode step.
+            sycl::event h2dEv{};
             if (useHostToken) {
-                ctx.memcpy_h2d_async(devTok.data(), &tok, sizeof(int));
+                h2dEv = ctx.memcpy_h2d_async(devTok.data(), hTokPtr, sizeof(int));
             } else {
-                ctx.memcpy_h2d(devTok.data(), &tok, sizeof(int));
+                ctx.memcpy_h2d(devTok.data(), hTokPtr, sizeof(int));
             }
             ForwardOptions opts{};
-            opts.host_token_ids = useHostToken ? &tok : nullptr;
+            opts.host_token_ids = useHostToken ? hTokPtr : nullptr;
             opts.skip_logits_d2d_if_l0_argmax = skipD2D;
             Tensor& logits = backend.forward(ctx, devTok.data_as<int>(), 1, opts);
+            if (useHostToken) h2dEv.wait();
             if (skipD2D) {
                 int l0Tok = -1;
                 require(backend.ConsumeLastL0Argmax(&l0Tok),
@@ -795,8 +801,35 @@ void run_b2_relay_and_argmax_checks(const std::string& modelDir, const Golden& g
         require(max_abs_diff(pipeStep1, onStep1) <= 0.05f,
                 "B2 micro=7->L0 decode step1 logits diverged > 0.05 from micro=0");
 
+        // True undrained prefill -> immediate L0 decode (no blocking memcpy_d2h
+        // between prefill and step 1) with host_token_ids supplied.
+        {
+            ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+            set_env("AILA_PP_PREFILL_MICRO_CHUNK", "0");
+            backend.reset();
+            const int pLen = static_cast<int>(golden.promptIds.size());
+            Tensor devPrompt = Tensor::allocate(ctx, {pLen}, aila::DType::s32);
+            Tensor devTok = Tensor::allocate(ctx, {1}, aila::DType::s32);
+            const int firstTok = sharedOnTokens[0];
+            ctx.memcpy_h2d(devPrompt.data(), golden.promptIds.data(),
+                           static_cast<size_t>(pLen) * sizeof(int));
+            ForwardOptions prefillOpts{};
+            (void)backend.forward(ctx, devPrompt.data_as<int>(), pLen, prefillOpts);
+            // NO decodeBf16 / synchronize here!
+            auto h2dEv = ctx.memcpy_h2d_async(devTok.data(), &firstTok, sizeof(int));
+            ForwardOptions decOpts{};
+            decOpts.host_token_ids = &firstTok;
+            decOpts.skip_logits_d2d_if_l0_argmax = false;
+            Tensor& undrainedLogits = backend.forward(ctx, devTok.data_as<int>(), 1, decOpts);
+            h2dEv.wait();
+            const auto undrainedHost = decodeBf16(ctx, undrainedLogits.data(), golden.vocabSize);
+            require(max_abs_diff(undrainedHost, onStep1) <= 0.001f,
+                    "B2 undrained prefill->L0 decode diverged from drained step1");
+            require(argmax_logits(undrainedHost) == sharedOnTokens[1],
+                    "B2 undrained prefill->L0 decode argmax mismatch");
+        }
+
         // skip_logits_d2d_if_l0_argmax=true matches non-skipped greedy tokens
-        set_env("AILA_MUSE_PROFILE_PP_RELAY", "1");
         const auto skipTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
                                                 /*skipD2D=*/true, /*micro=*/0, nullptr);
         for (size_t i = 0; i < skipTokens.size(); ++i) {

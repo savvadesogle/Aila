@@ -531,6 +531,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
             cfg_.output_multiplier, cfg_.final_logit_softcapping);
         const bool want_argmax = aila::env::read_flag("AILA_MUSE_L0_HEAD_ARGMAX", true);
         if (want_argmax) {
+            // 5 * kArgmaxGroups (5 * 64 = 320 int32s) in Aurex hybrid_decode_ops.cpp.
             plan->d_argmax_scratch = static_cast<int32_t*>(alloc_dev(320 * sizeof(int32_t)));
             plan->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
                 alloc_dev(sizeof(aurex::ArgmaxMarginResult)));
@@ -655,11 +656,11 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
     }
 
     // Context::synchronize() drains only ctx.queue(), never ze_compute_queue;
-    // drain once whenever SYCL work touched this session since the last L0 replay.
-    if (session.SyclDirty_ && !drained_sycl) {
+    // drain once whenever SYCL work touched this backend since the last L0 replay.
+    if (sycl_dirty_ && !drained_sycl) {
         ctx.synchronize();
     }
-    session.SyclDirty_ = false;
+    sycl_dirty_ = false;
 
     l0_check(zeEventHostReset(plan.ev_done), "zeEventHostReset");
     ze_command_queue_handle_t comp_q = actx.ze_compute_queue();

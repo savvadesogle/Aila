@@ -292,7 +292,7 @@ bool MuseGlimmerBnb4Backend::ensure_pp_decode_slots(Context& ctx) {
     if (pp_decode_slots_.size() == n) {
         bool ok = true;
         for (const auto& s : pp_decode_slots_) {
-            if (!s.host || s.bytes != want_bytes) { ok = false; break; }
+            if (!s.host || !s.zctx || s.bytes != want_bytes) { ok = false; break; }
         }
         if (ok) return true;
     }
@@ -311,33 +311,29 @@ bool MuseGlimmerBnb4Backend::ensure_pp_decode_slots(Context& ctx) {
             free_pp_decode_slots();
             return false;
         }
-        pp_decode_slots_[p] = PpDecodeSlot{ptr, want_bytes};
+        pp_decode_slots_[p] = PpDecodeSlot{ptr, want_bytes, zctx};
     }
     return true;
 }
 
 void MuseGlimmerBnb4Backend::free_pp_decode_slots() noexcept {
     if (pp_decode_slots_.empty()) return;
-    if (context_) {
-        try {
-            auto& actx = context_->aurex();
-            if (actx.ze_compute_queue()) {
-                (void)zeCommandQueueSynchronize(actx.ze_compute_queue(), UINT64_MAX);
+    try {
+        if (context_ && context_->has_aurex() && context_->aurex().ze_compute_queue()) {
+            (void)zeCommandQueueSynchronize(context_->aurex().ze_compute_queue(), UINT64_MAX);
+        }
+        for (auto& peer : pp_peers_) {
+            if (peer.ctx && peer.ctx->has_aurex() && peer.ctx->aurex().ze_compute_queue()) {
+                (void)zeCommandQueueSynchronize(peer.ctx->aurex().ze_compute_queue(), UINT64_MAX);
             }
-            for (auto& peer : pp_peers_) {
-                if (peer.ctx && peer.ctx->has_aurex() && peer.ctx->aurex().ze_compute_queue()) {
-                    (void)zeCommandQueueSynchronize(peer.ctx->aurex().ze_compute_queue(), UINT64_MAX);
-                }
-            }
-            auto zctx = actx.ze_context();
-            if (zctx) {
-                for (auto& s : pp_decode_slots_) {
-                    if (s.host) { zeMemFree(zctx, s.host); s.host = nullptr; }
-                    s.bytes = 0;
-                }
-            }
-        } catch (...) {}
-    }
+        }
+        for (auto& s : pp_decode_slots_) {
+            if (s.host && s.zctx) { zeMemFree(s.zctx, s.host); }
+            s.host = nullptr;
+            s.bytes = 0;
+            s.zctx = nullptr;
+        }
+    } catch (...) {}
     pp_decode_slots_.clear();
 }
 
@@ -1896,7 +1892,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     }
     // Every path past here submits work onto ctx.queue() (SYCL), so the next
     // L0 replay must drain ctx.queue() once before launching ze_compute_queue.
-    mark_sycl_dirty(session);
+    mark_sycl_dirty();
 
     bf16* hidden_rows = buf_.hidden.data_as<bf16>();
     for (int row_begin = 0; row_begin < rows; row_begin += chunk_cap) {
@@ -2067,6 +2063,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         aila::env::read_flag("AILA_MUSE_PP_L0_RELAY", true) &&
         !g_debug_hidden_callback &&
         CanUseL0DecodeStage(/*input_is_hidden=*/false, /*emit_logits=*/false) &&
+        pp_peers_[0].backend->CanUseL0DecodeStage(
+            /*input_is_hidden=*/true,
+            /*emit_logits=*/pp_peers_[0].backend->pipeline_stage_config().is_last_stage()) &&
         ensure_pp_decode_slots(ctx);
 
     L0DecodeRelay head_relay{};
@@ -2094,7 +2093,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
     const bool use_baked_relay = relay_capable && head_used_l0;
     Context* cur_ctx = &ctx;
     void* cur_hidden = buf_.hidden.data();
-    Session* cur_sess = &session;
+    MuseGlimmerBnb4Backend* cur_backend = this;
     try {
         for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
             auto& peer = pp_peers_[p];
@@ -2117,13 +2116,13 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
                 meta.start_pos = head_start;
                 meta.hidden_bytes = hidden_bytes;
                 meta.sequence_id = static_cast<uint64_t>(head_start);
+                cur_backend->mark_sycl_dirty();
                 pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx, cur_hidden,
                                     hidden_bytes, nullptr, 0, meta);
-                mark_sycl_dirty(*cur_sess);
+                peer.backend->mark_sycl_dirty();
                 (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
                                           peer.backend->StageHiddenData(), hidden_bytes,
                                           nullptr, 0);
-                mark_sycl_dirty(peer_sess);
                 peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
                                            /*input_is_hidden=*/true,
                                            /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage(),
@@ -2133,11 +2132,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
             }
             cur_ctx = peer.ctx.get();
             cur_hidden = peer.backend->StageHiddenData();
-            cur_sess = &peer_sess;
+            cur_backend = peer.backend.get();
         }
 
         auto& tail = pp_peers_.back();
-        auto& tail_sess = *session.peer_sessions_.back();
         last_l0_argmax_ = tail.backend->last_l0_argmax_;
         last_l0_argmax_rows_ = tail.backend->last_l0_argmax_rows_;
         const bool skip_d2d =
@@ -2153,10 +2151,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
             const std::size_t logit_bytes =
                 static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
             d2d_bytes = logit_bytes;
+            tail.backend->mark_sycl_dirty();
+            mark_sycl_dirty();
             pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
                                               ctx, buf_.logits.data(), logit_bytes);
-            mark_sycl_dirty(tail_sess);
-            mark_sycl_dirty(session);
         }
         if (count == 1 && aila::env::read_flag("AILA_MUSE_PROFILE_PP_RELAY", false)) {
             const std::size_t send_bytes = use_baked_relay ? 0 : (hidden_bytes * pp_peers_.size());
@@ -2233,10 +2231,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                     const uint32_t slot = static_cast<uint32_t>(c & 1);
                     const std::size_t hidden_bytes =
                         static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
+                    st.backend->mark_sycl_dirty();
                     (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
                                               st.backend->StageHiddenData(), hidden_bytes,
                                               nullptr, 0);
-                    mark_sycl_dirty(*peer_sess);
                     const bool last_chunk = (c == num_chunks - 1);
                     // The follower's KV length is committed by the head once
                     // every chunk of every stage succeeded.
@@ -2255,10 +2253,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                         meta.start_pos = base_start + offset;
                         meta.hidden_bytes = hidden_bytes;
                         meta.sequence_id = static_cast<uint64_t>(base_start + offset);
+                        st.backend->mark_sycl_dirty();
                         pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
                                             st.backend->StageHiddenData(), hidden_bytes,
                                             nullptr, 0, meta);
-                        mark_sycl_dirty(*peer_sess);
                     }
                 }
             } catch (...) {
@@ -2286,9 +2284,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
             meta.start_pos = base_start + offset;
             meta.hidden_bytes = hidden_bytes;
             meta.sequence_id = static_cast<uint64_t>(base_start + offset);
+            mark_sycl_dirty();
             pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
                                 nullptr, 0, meta);
-            mark_sycl_dirty(session);
         }
     } catch (...) {
         first_error = std::current_exception();
@@ -2316,10 +2314,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     const std::size_t logit_bytes =
         static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
     ctx.clear_precomputed_argmax();
+    tail.backend->mark_sycl_dirty();
+    mark_sycl_dirty();
     pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
                                       ctx, buf_.logits.data(), logit_bytes);
-    mark_sycl_dirty(*session.peer_sessions_.back());
-    mark_sycl_dirty(session);
     // Commit point: every stage moves its KV length together.
     session.advance(count);
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
@@ -2413,6 +2411,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     }
 
     ensure_runtime_buffers(ctx, batchSize);
+    // Mark SYCL dirty before enqueuing batch kernels so any subsequent L0
+    // replay on another Session drains ctx.queue() even if a throw occurs.
+    mark_sycl_dirty();
 
     auto row_view = [&](Tensor& tensor, int row, int width) {
         auto* pointer = tensor.data_as<bf16>() + static_cast<size_t>(row) * width;
@@ -2538,10 +2539,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     // startPos[row] of every layer before reading it, so a later forward
     // overwrites that slot before any attention sees it and the caches stay
     // consistent without a rollback.
-    for (auto* session : sessions) {
-        mark_sycl_dirty(*session);
-        session->advance(1);
-    }
+    for (auto* session : sessions) session->advance(1);
     logitsView_ = Tensor::view(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);

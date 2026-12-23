@@ -1558,6 +1558,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                     Tensor& logits_next = backend_->forward(*ctx_, current_token_device, 1, decode_opts);
                     if (has_forced_token()) {
+                        ctx_->clear_precomputed_argmax();
                         next_token = pop_forced_token();
                     } else {
                         next_token = ops::sample_with_config(*ctx_, logits_next, config_.vocab_size,
