@@ -4656,7 +4656,7 @@ void decode_prepare_qkv_partial_ring(
 
 namespace {
 
-template <int DPerLane>
+template <int DPerLane, bool Pow2Ring>
 void launch_attention_decode_ring_bf16(
     Context& ctx, const bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,
     bf16* o_ptr, const bf16* gate_ptr,
@@ -4708,35 +4708,46 @@ void launch_attention_decode_ring_bf16(
           // Zero inner-loop work-group barriers: each SG16 owns an interleaved
           // stream of keys (16 lanes * DPerLane bf16 = 256 B burst at D=128)
           // and reduces Q*K via pinned SG16 hardware shuffle.
-          for (int t = slice_id; t < vis; t += kSlices) {
-            const int slot = (first_pos + t) % ring_rows;
-            const bf16* k_row = k_head + static_cast<size_t>(slot) * kHeadDim + d_base;
-            float partial = 0.0f;
-            #pragma unroll
-            for (int off = 0; off < DPerLane; off += kChunk) {
-              const vec_t kv = *reinterpret_cast<const vec_t*>(k_row + off);
+          if (slice_id < vis) {
+            const int mask = ring_rows - 1;
+            const int stride_mod = Pow2Ring ? (kSlices & mask) : (kSlices % ring_rows);
+            int slot = Pow2Ring ? ((first_pos + slice_id) & mask)
+                                : ((first_pos + slice_id) % ring_rows);
+            for (int t = slice_id; t < vis; t += kSlices) {
+              const bf16* k_row = k_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+              float partial = 0.0f;
               #pragma unroll
-              for (int j = 0; j < kChunk; ++j) {
-                partial = sycl::fma(q_reg[off + j], static_cast<float>(kv[j]), partial);
+              for (int off = 0; off < DPerLane; off += kChunk) {
+                const vec_t kv = *reinterpret_cast<const vec_t*>(k_row + off);
+                #pragma unroll
+                for (int j = 0; j < kChunk; ++j) {
+                  partial = sycl::fma(q_reg[off + j], static_cast<float>(kv[j]), partial);
+                }
               }
-            }
-            const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
-            const float score = dot * scale;
-            const float new_m = sycl::fmax(m_s, score);
-            const float alpha = (m_s <= -1.0e29f)
-                                    ? 0.0f
-                                    : sycl::native::exp2((m_s - new_m) * kLog2e);
-            const float p = sycl::native::exp2((score - new_m) * kLog2e);
-            l_s = sycl::fma(l_s, alpha, p);
-            m_s = new_m;
+              const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
+              const float score = dot * scale;
+              const float new_m = sycl::fmax(m_s, score);
+              const float alpha = (m_s <= -1.0e29f)
+                                      ? 0.0f
+                                      : sycl::native::exp2((m_s - new_m) * kLog2e);
+              const float p = sycl::native::exp2((score - new_m) * kLog2e);
+              l_s = sycl::fma(l_s, alpha, p);
+              m_s = new_m;
 
-            const bf16* v_row = v_head + static_cast<size_t>(slot) * kHeadDim + d_base;
-            #pragma unroll
-            for (int off = 0; off < DPerLane; off += kChunk) {
-              const vec_t vv = *reinterpret_cast<const vec_t*>(v_row + off);
+              const bf16* v_row = v_head + static_cast<size_t>(slot) * kHeadDim + d_base;
               #pragma unroll
-              for (int j = 0; j < kChunk; ++j) {
-                acc[off + j] = sycl::fma(p, static_cast<float>(vv[j]), acc[off + j] * alpha);
+              for (int off = 0; off < DPerLane; off += kChunk) {
+                const vec_t vv = *reinterpret_cast<const vec_t*>(v_row + off);
+                #pragma unroll
+                for (int j = 0; j < kChunk; ++j) {
+                  acc[off + j] = sycl::fma(p, static_cast<float>(vv[j]), acc[off + j] * alpha);
+                }
+              }
+              if constexpr (Pow2Ring) {
+                slot = (slot + stride_mod) & mask;
+              } else {
+                const int ns = slot + stride_mod;
+                slot = (ns >= ring_rows) ? (ns - ring_rows) : ns;
               }
             }
           }
@@ -4797,30 +4808,59 @@ void attention_decode_ring_bf16(
     throw std::invalid_argument("attention_decode_ring_bf16: requires BF16 tensors");
   }
   const bf16* gate_ptr = (gate_buf && gate_buf->valid()) ? gate_buf->data_as<bf16>() : nullptr;
+  const bool pow2 = (ring_rows & (ring_rows - 1)) == 0;
   switch (head_dim) {
     case 32:
-      launch_attention_decode_ring_bf16<2>(
-          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
-          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
-          first_pos, vis, ring_rows);
+      if (pow2) {
+        launch_attention_decode_ring_bf16<2, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<2, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
       break;
     case 64:
-      launch_attention_decode_ring_bf16<4>(
-          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
-          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
-          first_pos, vis, ring_rows);
+      if (pow2) {
+        launch_attention_decode_ring_bf16<4, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<4, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
       break;
     case 128:
-      launch_attention_decode_ring_bf16<8>(
-          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
-          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
-          first_pos, vis, ring_rows);
+      if (pow2) {
+        launch_attention_decode_ring_bf16<8, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<8, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
       break;
     case 256:
-      launch_attention_decode_ring_bf16<16>(
-          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
-          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
-          first_pos, vis, ring_rows);
+      if (pow2) {
+        launch_attention_decode_ring_bf16<16, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<16, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
       break;
     default:
       throw std::invalid_argument(

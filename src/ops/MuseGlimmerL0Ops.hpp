@@ -54,10 +54,18 @@ void append_muse_decode_prepare_qkv_ctrl_l0(
 // Barrier-free 32xSG16 direct ring/linear decode SDPA with fused sigmoid gate.
 // Reads `pos = d_ctrl->step`; computes vis = (window > 0) ? min(pos + 1, window) : (pos + 1)
 // and first_pos = pos + 1 - vis on GPU. Handles head_dim in {32, 64, 128, 256}.
+// When `attn_partials != nullptr` and `head_dim == 128` with GQA 16:1, uses the
+// grouped GQA-16 split-K kernel (2 kv x 16 splits = 32 WGs) + reduce kernel.
+inline constexpr int kMuseAttnGqaSplitK = 16;
+inline size_t muse_attn_ring_split_partials_bytes(int num_heads, int head_dim) {
+    return static_cast<size_t>(num_heads) * kMuseAttnGqaSplitK *
+           (static_cast<size_t>(head_dim) + 2) * sizeof(float);
+}
 void append_muse_attention_decode_ring_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* q, const bf16* k_cache, const bf16* v_cache,
     bf16* out, const bf16* gate,
+    float* attn_partials,
     const aurex::GraphControl* d_ctrl,
     int num_heads, int num_kv_heads, int head_dim,
     int ring_rows, int window);

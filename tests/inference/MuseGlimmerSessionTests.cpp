@@ -12,6 +12,7 @@
 #include "../../src/models/MuseGlimmerBnb4Backend.hpp"
 #include "../../src/memory/SessionMemory.hpp"
 #include "../../src/ops/AttentionOps.hpp"
+#include "../../src/ops/MuseGlimmerL0Ops.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1957,23 +1958,17 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         ringCtx.memcpy_h2d(kDev.data(), kHost.data(), kHost.size() * 2);
         ringCtx.memcpy_h2d(vDev.data(), vHost.data(), vHost.size() * 2);
 
-        for (int pos : {2047, 2048, 4096, 8192}) {
+        auto computeRef = [&](int pos, int ringRows) {
             const int vis = std::min(pos + 1, kWindow);
             const int firstPos = pos + 1 - vis;
-            ops::attention_decode_ring_bf16(
-                ringCtx, qDev, kDev, vDev, oDev, &gDev,
-                kHeads, kKvHeads, kHeadDim, firstPos, vis, kRingRows);
-            std::vector<uint16_t> outBits(static_cast<size_t>(kHeads) * kHeadDim);
-            ringCtx.memcpy_d2h(outBits.data(), oDev.data(), outBits.size() * 2);
-
-            float maxAbs = 0.0f;
+            std::vector<float> ref(static_cast<size_t>(kHeads) * kHeadDim, 0.0f);
             for (int h = 0; h < kHeads; ++h) {
                 const int kv = h / kHeadsPerKv;
                 std::vector<float> scores(static_cast<size_t>(vis));
                 float maxScore = -1e30f;
                 for (int t = 0; t < vis; ++t) {
-                    const int slot = (firstPos + t) % kRingRows;
-                    const size_t kBase = (static_cast<size_t>(kv) * kRingRows + slot) * kHeadDim;
+                    const int slot = (firstPos + t) % ringRows;
+                    const size_t kBase = (static_cast<size_t>(kv) * ringRows + slot) * kHeadDim;
                     float dot = 0.0f;
                     for (int d = 0; d < kHeadDim; ++d) {
                         dot += from_bf16_bits(qHost[h * kHeadDim + d]) *
@@ -1991,19 +1986,114 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
                 for (int d = 0; d < kHeadDim; ++d) {
                     float acc = 0.0f;
                     for (int t = 0; t < vis; ++t) {
-                        const int slot = (firstPos + t) % kRingRows;
-                        const size_t vBase = (static_cast<size_t>(kv) * kRingRows + slot) * kHeadDim;
+                        const int slot = (firstPos + t) % ringRows;
+                        const size_t vBase = (static_cast<size_t>(kv) * ringRows + slot) * kHeadDim;
                         acc += (scores[t] / sumExp) * from_bf16_bits(vHost[vBase + d]);
                     }
                     const float g = from_bf16_bits(gateHost[h * kHeadDim + d]);
-                    const float ref = acc * (1.0f / (1.0f + std::exp(-g)));
-                    const float got = from_bf16_bits(outBits[h * kHeadDim + d]);
-                    maxAbs = std::max(maxAbs, std::fabs(got - ref));
+                    ref[h * kHeadDim + d] = acc * (1.0f / (1.0f + std::exp(-g)));
                 }
             }
-            std::cout << "[INFO] Ring SDPA D=128 pos=" << pos << " (first=" << firstPos
-                      << ", vis=" << vis << "): max_abs_diff=" << maxAbs << std::endl;
-            expect(maxAbs <= 0.01f, "Ring SDPA D=128 mismatch at pos=" + std::to_string(pos));
+            return ref;
+        };
+
+        auto maxDiffBits = [&](const std::vector<uint16_t>& bits, const std::vector<float>& ref) {
+            float maxAbs = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                maxAbs = std::max(maxAbs, std::fabs(from_bf16_bits(bits[i]) - ref[i]));
+            }
+            return maxAbs;
+        };
+
+        for (int ringRows : {kRingRows, 3000}) {
+            for (int pos : {2047, 2048, 4096, 8192}) {
+                const int vis = std::min(pos + 1, kWindow);
+                const int firstPos = pos + 1 - vis;
+                ops::attention_decode_ring_bf16(
+                    ringCtx, qDev, kDev, vDev, oDev, &gDev,
+                    kHeads, kKvHeads, kHeadDim, firstPos, vis, ringRows);
+                std::vector<uint16_t> outBits(static_cast<size_t>(kHeads) * kHeadDim);
+                ringCtx.memcpy_d2h(outBits.data(), oDev.data(), outBits.size() * 2);
+                const auto ref = computeRef(pos, ringRows);
+                const float maxAbs = maxDiffBits(outBits, ref);
+                std::cout << "[INFO] Ring SDPA D=128 generic ring=" << ringRows
+                          << " pos=" << pos << " (first=" << firstPos
+                          << ", vis=" << vis << "): max_abs_diff=" << maxAbs << std::endl;
+                expect(maxAbs <= 0.01f,
+                       "Ring SDPA D=128 generic mismatch ring=" + std::to_string(ringRows) +
+                           " pos=" + std::to_string(pos));
+            }
+        }
+
+        // L0 GQA-16 split-K ring SDPA parity (and legacy D=128 Pow2Ring=true/false fallback).
+        std::cout << "[RUN] L0 GQA-16 split-K ring SDPA parity (pos=5/2047/2048/4096/8192, ring=4096/3000)"
+                  << std::endl;
+        {
+            auto& actx = ringCtx.aurex();
+            auto zctx = actx.ze_context();
+            auto zdev = actx.ze_device();
+            ze_device_mem_alloc_desc_t ddesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+            float* partialsDev = nullptr;
+            aurex::GraphControl* ctrlDev = nullptr;
+            const size_t partBytes = ops::muse_attn_ring_split_partials_bytes(kHeads, kHeadDim);
+            expect(zeMemAllocDevice(zctx, &ddesc, partBytes, 64, zdev,
+                                    reinterpret_cast<void**>(&partialsDev)) == ZE_RESULT_SUCCESS,
+                   "zeMemAllocDevice partials failed");
+            expect(zeMemAllocDevice(zctx, &ddesc, sizeof(aurex::GraphControl), 64, zdev,
+                                    reinterpret_cast<void**>(&ctrlDev)) == ZE_RESULT_SUCCESS,
+                   "zeMemAllocDevice ctrl failed");
+            struct L0Guard {
+                ze_context_handle_t zctx;
+                float* p;
+                aurex::GraphControl* c;
+                ~L0Guard() {
+                    if (p) zeMemFree(zctx, p);
+                    if (c) zeMemFree(zctx, c);
+                }
+            } memGuard{zctx, partialsDev, ctrlDev};
+
+            for (bool useSplit : {true, false}) {
+                for (int ringRows : {kRingRows, 3000}) {
+                    ze_command_list_desc_t cld{
+                        ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+                    ze_command_list_handle_t cl = nullptr;
+                    expect(zeCommandListCreate(zctx, zdev, &cld, &cl) == ZE_RESULT_SUCCESS,
+                           "zeCommandListCreate failed");
+                    ops::append_muse_attention_decode_ring_ctrl_l0(
+                        actx, cl,
+                        qDev.data_as<sycl::ext::oneapi::bfloat16>(),
+                        kDev.data_as<sycl::ext::oneapi::bfloat16>(),
+                        vDev.data_as<sycl::ext::oneapi::bfloat16>(),
+                        oDev.data_as<sycl::ext::oneapi::bfloat16>(),
+                        gDev.data_as<sycl::ext::oneapi::bfloat16>(),
+                        useSplit ? partialsDev : nullptr,
+                        ctrlDev, kHeads, kKvHeads, kHeadDim, ringRows, kWindow);
+                    expect(zeCommandListClose(cl) == ZE_RESULT_SUCCESS, "zeCommandListClose failed");
+                    for (int pos : {5, 2047, 2048, 4096, 8192}) {
+                        aurex::GraphControl ctrlHost{};
+                        ctrlHost.step = static_cast<uint32_t>(pos);
+                        ringCtx.memcpy_h2d(ctrlDev, &ctrlHost, sizeof(ctrlHost));
+                        expect(zeCommandQueueExecuteCommandLists(
+                                   actx.ze_compute_queue(), 1, &cl, nullptr) == ZE_RESULT_SUCCESS,
+                               "zeCommandQueueExecuteCommandLists failed");
+                        expect(zeCommandQueueSynchronize(
+                                   actx.ze_compute_queue(), UINT64_MAX) == ZE_RESULT_SUCCESS,
+                               "zeCommandQueueSynchronize failed");
+                        std::vector<uint16_t> outBits(static_cast<size_t>(kHeads) * kHeadDim);
+                        ringCtx.memcpy_d2h(outBits.data(), oDev.data(), outBits.size() * 2);
+                        const auto ref = computeRef(pos, ringRows);
+                        const float maxAbs = maxDiffBits(outBits, ref);
+                        std::cout << "[INFO] L0 SDPA D=128 " << (useSplit ? "split" : "legacy")
+                                  << " ring=" << ringRows << " pos=" << pos
+                                  << ": max_abs_diff=" << maxAbs << std::endl;
+                        expect(maxAbs <= 0.01f,
+                               std::string("L0 SDPA D=128 ") + (useSplit ? "split" : "legacy") +
+                                   " mismatch ring=" + std::to_string(ringRows) +
+                                   " pos=" + std::to_string(pos));
+                    }
+                    zeCommandListDestroy(cl);
+                }
+            }
         }
 
         // Fused BF16 logits epilogue parity check (output_multiplier=1/sqrt(26), cap=20).

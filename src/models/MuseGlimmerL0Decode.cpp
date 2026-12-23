@@ -148,6 +148,7 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
     bf16* h_embed_row = nullptr;
     int32_t* d_token_id = nullptr;
     int32_t* h_token_id = nullptr;
+    float* attn_partials = nullptr;
 
     bool input_is_hidden = false;
     bool emit_logits = false;
@@ -186,6 +187,7 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
             if (h_embed_row) { zeMemFree(zctx, h_embed_row); h_embed_row = nullptr; }
             if (d_token_id) { zeMemFree(zctx, d_token_id); d_token_id = nullptr; }
             if (h_token_id) { zeMemFree(zctx, h_token_id); h_token_id = nullptr; }
+            if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
         }
     }
 };
@@ -320,6 +322,12 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
     const int l_begin = stage_layer_begin();
     const int l_end = stage_layer_end();
     const bool want_head = stage_cfg_.is_last_stage() && emit_logits;
+    const bool attn_split = aila::env::read_flag("AILA_MUSE_ATTN_GQA_SPLIT", true);
+    if (attn_split && headDim == 128 && nKv > 0 && (nHeads % nKv) == 0 &&
+        (nHeads / nKv) == ops::kMuseAttnGqaSplitK) {
+        plan->attn_partials = static_cast<float*>(
+            alloc_dev(ops::muse_attn_ring_split_partials_bytes(nHeads, headDim)));
+    }
 
     bf16* hidden_ptr = buf_.hidden.data_as<bf16>();
     bf16* normed_ptr = buf_.normed.data_as<bf16>();
@@ -409,7 +417,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         // Barrier-free 32xSG16 direct ring/linear SDPA with fused sigmoid gate.
         ops::append_muse_attention_decode_ring_ctrl_l0(
             actx, cl, q_ptr, k_cache, v_cache, attn_out_ptr, attn_gate_ptr,
-            plan->d_ctrl, nHeads, nKv, headDim, ring_rows, window);
+            plan->attn_partials, plan->d_ctrl, nHeads, nKv, headDim, ring_rows, window);
         l0_barrier(cl);
 
         // o_proj + fused (post-attention norm residual + pre-FFN RMSNorm).
