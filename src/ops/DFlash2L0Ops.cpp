@@ -32,15 +32,19 @@ struct CachedL0Kernel {
 
 struct KernelCacheKey {
     ze_context_handle_t zctx = nullptr;
+    ze_device_handle_t zdev = nullptr;
     std::string name;
     bool operator==(const KernelCacheKey& o) const {
-        return zctx == o.zctx && name == o.name;
+        return zctx == o.zctx && zdev == o.zdev && name == o.name;
     }
 };
 
 struct KernelCacheHash {
     size_t operator()(const KernelCacheKey& k) const {
-        return std::hash<void*>{}(k.zctx) ^ (std::hash<std::string>{}(k.name) << 1);
+        size_t h = std::hash<void*>{}(k.zctx);
+        h ^= std::hash<void*>{}(k.zdev) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.name) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
     }
 };
 
@@ -48,7 +52,7 @@ template <typename KernelT>
 ze_kernel_handle_t get_or_load_l0_kernel(aurex::Context& actx, const char* name, uint32_t expected_args) {
     static std::mutex s_mu;
     static std::unordered_map<KernelCacheKey, std::unique_ptr<CachedL0Kernel>, KernelCacheHash> s_cache;
-    KernelCacheKey key{actx.ze_context(), name};
+    KernelCacheKey key{actx.ze_context(), actx.ze_device(), name};
     std::lock_guard<std::mutex> lock(s_mu);
     auto it = s_cache.find(key);
     if (it != s_cache.end()) return it->second->zk;
