@@ -644,6 +644,39 @@ void TestModelSpecBackendInference() {
     Expect(InferServerBackendFromModelDir(tts) == std::optional<std::string>("qwen3_tts"),
            "Qwen3-TTS should infer qwen3_tts");
 
+    const std::string museTextConfig = R"(
+        "text_config": {"hidden_size": 6656, "num_hidden_layers": 52, "num_attention_heads": 32,
+                        "num_key_value_heads": 2, "head_dim": 128, "intermediate_size": 19968,
+                        "vocab_size": 202048, "max_position_embeddings": 1048576},
+        "vision_config": {"hidden_size": 1536, "num_hidden_layers": 50})";
+    const auto museNf4 = writeJson("muse_nf4", "config.json",
+        std::string(R"({"model_type": "muse_glimmer",)") + museTextConfig +
+        R"(, "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4"}})");
+    std::string museNf4Detail;
+    Expect(InferServerBackendFromModelDir(museNf4, &museNf4Detail) == std::optional<std::string>("muse_glimmer_nf4"),
+           "Muse Glimmer NF4 should infer muse_glimmer_nf4");
+    Expect(museNf4Detail.find("bnb_nf4") != std::string::npos &&
+           museNf4Detail.find("vision") != std::string::npos,
+           "Muse Glimmer NF4 detail must report bnb_nf4 and vision");
+
+    // Aurex INT4Sym exports declare quant_method=aila_int4sym and carry no bitsandbytes fields.
+    const auto museInt4sym = writeJson("muse_int4sym", "config.json",
+        std::string(R"({"model_type": "muse_glimmer",)") + museTextConfig +
+        R"(, "quantization_config": {"quant_method": "aila_int4sym", "bits": 4, "group_size": 64, "symmetric": true}})");
+    std::string museInt4symDetail;
+    Expect(InferServerBackendFromModelDir(museInt4sym, &museInt4symDetail) ==
+               std::optional<std::string>("muse_glimmer_nf4"),
+           "Muse Glimmer aila_int4sym should infer muse_glimmer_nf4");
+    Expect(museInt4symDetail.find("aila_int4sym") != std::string::npos &&
+           museInt4symDetail.find("vision") != std::string::npos,
+           "Muse Glimmer aila_int4sym detail must report aila_int4sym and vision");
+
+    const auto museOtherQuant = writeJson("muse_gptq", "config.json",
+        std::string(R"({"model_type": "muse_glimmer",)") + museTextConfig +
+        R"(, "quantization_config": {"quant_method": "gptq"}})");
+    Expect(!InferServerBackendFromModelDir(museOtherQuant).has_value(),
+           "Muse Glimmer with an unsupported quant method must be rejected");
+
     std::filesystem::remove_all(base, ec);
 }
 

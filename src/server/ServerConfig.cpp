@@ -311,15 +311,21 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             if (detail) *detail = "DiffusionGemma server backend requires bitsandbytes 4-bit NF4 weights";
             return std::nullopt;
         case ModelFamily::MuseGlimmer:
-            if (spec.is_bitsandbytes_4bit()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
-                              (spec.has_vision() ? ", vision (text-only backend, vision not loaded)" : "");
+            {
+                // Aurex INT4Sym exports (quant_method=aila_int4sym) are served by the
+                // same Muse Glimmer backend as bitsandbytes NF4 checkpoints.
+                const bool int4sym = spec.quantization.quant_method == "aila_int4sym";
+                if (spec.is_bitsandbytes_4bit() || int4sym) {
+                    if (detail) {
+                        *detail = "model_type=" + spec.model_type +
+                                  (int4sym ? ", aila_int4sym" : ", bnb_nf4") +
+                                  (spec.has_vision() ? ", vision (text-only backend, vision not loaded)" : "");
+                    }
+                    return std::string("muse_glimmer_nf4");
                 }
-                return std::string("muse_glimmer_nf4");
+                if (detail) *detail = "Muse Glimmer server backend requires bitsandbytes 4-bit NF4 or aila_int4sym weights";
+                return std::nullopt;
             }
-            if (detail) *detail = "Muse Glimmer server backend requires bitsandbytes 4-bit NF4 weights";
-            return std::nullopt;
         case ModelFamily::Qwen3ASR:
             if (detail) *detail = "model_type=" + spec.model_type;
             return std::string("qwen3_asr");

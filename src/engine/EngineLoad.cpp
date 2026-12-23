@@ -136,9 +136,25 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             const auto& quant = spec.quantization;
+            auto muse_dimensions_ok = [&](std::string* muse_error) -> bool {
+                const auto& muse = spec.muse_glimmer_text;
+                if (muse.hidden_size <= 0 || muse.num_hidden_layers <= 0 ||
+                    muse.num_attention_heads <= 0 || muse.num_key_value_heads <= 0 ||
+                    muse.head_dim <= 0 || muse.vocab_size <= 0 ||
+                    muse.num_attention_heads % muse.num_key_value_heads != 0 ||
+                    muse.max_position_embeddings <= 0) {
+                    if (muse_error) {
+                        *muse_error = "Unsupported Muse Glimmer text dimensions";
+                    }
+                    return false;
+                }
+                return true;
+            };
+            // aila_int4sym checkpoints carry no bitsandbytes metadata, so they skip the
+            // NF4 quant-parameter checks - but not the Muse Glimmer dimension validation.
             if (spec.family == ModelFamily::MuseGlimmer &&
                 quant.quant_method == "aila_int4sym") {
-                return true;
+                return muse_dimensions_ok(error_message);
             }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
@@ -202,18 +218,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             if (spec.family == ModelFamily::MuseGlimmer) {
-                const auto& muse = spec.muse_glimmer_text;
-                if (muse.hidden_size <= 0 || muse.num_hidden_layers <= 0 ||
-                    muse.num_attention_heads <= 0 || muse.num_key_value_heads <= 0 ||
-                    muse.head_dim <= 0 || muse.vocab_size <= 0 ||
-                    muse.num_attention_heads % muse.num_key_value_heads != 0 ||
-                    muse.max_position_embeddings <= 0) {
-                    if (error_message) {
-                        *error_message = "Unsupported Muse Glimmer text dimensions";
-                    }
-                    return false;
-                }
-                return true;
+                return muse_dimensions_ok(error_message);
             }
             if (error_message) {
                 *error_message = "bitsandbytes quantized inference is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, DiffusionGemma and Muse Glimmer text models";
