@@ -1471,6 +1471,25 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             : aurex::TensorView::make_2d(buf_.gate.data(), rows, FF, aurex::DType::BF16);
         aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size);
         swiglu_done = true;
+    } else if (layer.int4_gate_up_proj.valid() && rows <= kMaxPrefillRowsPerChunk &&
+               layer.int4_gate_up_proj.group_size == 64 &&
+               (layer.int4_gate_up_proj.out_features % 256) == 0 &&
+               (layer.int4_gate_up_proj.in_features % 64) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(buf_.normed.data()) & 63u) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(layer.int4_gate_up_proj.packed.data()) & 31u) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(buf_.gate.data()) & 31u) == 0) {
+        const auto& gu = layer.int4_gate_up_proj;
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(gu.packed.data()), gu.out_features, gu.in_features / 2, aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<void*>(gu.scales.data()), gu.out_features, gu.in_features / gu.group_size,
+            gu.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto x_v = aurex::TensorView::make_2d(
+            buf_.normed.data(), rows, gu.in_features, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_2d(
+            buf_.gate.data(), rows, FF, aurex::DType::BF16);
+        aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size);
+        swiglu_done = true;
     } else if (!layer.int4_gate_up_proj.valid()) {
         swiglu_done = layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows);
     }
