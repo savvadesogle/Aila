@@ -524,8 +524,8 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_PP_DEVICES` | string | unset | Comma-separated GPU indices for pipeline parallelism on `Qwen4Exp` (e.g. `0,1`); CLI equivalent `--pp-devices`. |
-| `AILA_PP_SPLIT` | string | auto (even) | Comma-separated per-stage layer counts for PP (e.g. `20,20`); CLI equivalent `--pp-split`. |
+| `AILA_PP_DEVICES` | string | unset | Comma-separated GPU indices for pipeline parallelism on `Qwen4Exp` and `MuseGlimmer` (e.g. `0,1`; needs a comma: a single index does not enable PP); CLI equivalent `--pp-devices`. Muse Glimmer PP=2 splits layers per-stage and keeps only that stage's layers (+ `embed_tokens` on stage 0, `norm` + `lm_head` on the tail) in VRAM. |
+| `AILA_PP_SPLIT` | string | auto (even on equal VRAM) | Comma-separated per-stage layer counts for PP (e.g. `26,26` for 52-layer Muse Glimmer 30B); CLI equivalent `--pp-split`. Muse Glimmer auto split is even per layer on equal-VRAM devices (52 -> `26,26`, 8 -> `4,4`) and VRAM-weighted (`ComputeVramWeightedPpSplit`) otherwise; it does not account for the fixed embed/lm_head weights, so explicit `26,26` remains recommended for PP=2 on 52-layer models. |
 | `AILA_PP_PREFILL_MICRO_CHUNK` | int | `-1` (auto) | Prefill micro-chunk size for PP double-buffered pipelining (`0` disables); CLI equivalent `--pp-prefill-micro-chunk`. Auto schedule: `0` when any stage holds host-resident cold experts (avoids re-staging cold experts per chunk), or `<=3072 -> 0`, `<=4096 -> 2048`, `<=12288 -> 3072`, `>12288 -> 4096` for fully VRAM-resident models. |
 | `AILA_PP_CPU_PARTITION` | bool | `1` | Automatically assign disjoint physical CPU core partitions across PP stages when host physical cores `>= stage_count * 4` (e.g. `[0,8)` and `[8,16)` with 1 coordinator core + 7 compute threads per stage on a 16-core host), eliminating cross-stage `CpuTilePool` spin contention during PP ping-pong. |
 | `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |

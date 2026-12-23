@@ -55,9 +55,15 @@ inline SessionMemoryReservation qwen3_session_memory(const Qwen3Config& config, 
 // G4-7 note: the parameter is intentionally unused until host KV mirroring
 // exists for Muse (marked [[maybe_unused]] below instead of silently ignoring it).
 inline SessionMemoryReservation muse_glimmer_session_memory(
-    const MuseGlimmerTextConfig& config, int capacity, [[maybe_unused]] bool kvOffload = false) {
+    const MuseGlimmerTextConfig& config, int capacity, [[maybe_unused]] bool kvOffload = false,
+    int stage_layer_count = 0) {
+    // stage_layer_count is the number of decoder layers this pipeline stage owns
+    // (0 keeps the single-device case: every layer's full-context BF16 K/V cache).
+    const int layer_count = (stage_layer_count > 0 && stage_layer_count < config.num_hidden_layers)
+        ? stage_layer_count
+        : config.num_hidden_layers;
     size_t bytes = 4; // K and V, each BF16.
-    for (int dimension : {config.num_hidden_layers, config.num_key_value_heads,
+    for (int dimension : {layer_count, config.num_key_value_heads,
                           config.head_dim, capacity}) {
         bytes = checked_memory_product(bytes, positive_memory_dimension(dimension));
     }

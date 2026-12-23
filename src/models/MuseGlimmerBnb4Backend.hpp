@@ -2,15 +2,19 @@
 
 #include "IModelBackend.hpp"
 #include "../core/ExecutionPolicy.hpp"
+#include "../core/InterGpuTransport.hpp"
 #include "../core/Tensor.hpp"
 #include "../memory/KVCache.hpp"
 #include "../ops/Ops.hpp"
 #include "../ops/Projection.hpp"
 #include "engine/Types.hpp"
+#include "PipelineParallel.hpp"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -80,6 +84,10 @@ class MuseGlimmerBnb4Backend : public IModelBackend {
     struct SessionOwner {};
 
 public:
+    // Shared pipeline-parallel primitives (src/models/PipelineParallel.hpp).
+    using PipelineStageConfig = aila::pp::PipelineStageConfig;
+    using StageWorker = aila::pp::StageWorker;
+
     // Full-context BF16 KV costs 2 (K+V) * 2 kv_heads * 128 head_dim * 2 bytes
     // = 1024 B per layer per token; 52 layers => 53 248 B per token, i.e. a
     // 32768-token context reserves ~1.74 GB of KV per Session before any
@@ -102,17 +110,23 @@ public:
 
         int CurrentLength() const { return cache_.current_length(); }
         int Capacity() const { return cache_.max_length(); }
+        // KV bytes owned by this stage (used by the per-stage memory reservation).
         std::size_t CacheBytes() const { return cacheBytes_; }
+        // Own + follower-stage cache bytes (head sessions only).
+        std::size_t TotalCacheBytes() const;
 
     private:
         friend class MuseGlimmerBnb4Backend;
         Session(Context& ctx, const MuseGlimmerTextConfig& config, int capacity,
-                std::shared_ptr<const SessionOwner> owner);
+                int cacheLayerCount, std::shared_ptr<const SessionOwner> owner);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         KVCache cache_;
+        int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
+        // Follower-stage sessions created by the pipeline head (one per peer).
+        std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
 
     MuseGlimmerBnb4Backend() = default;
@@ -129,6 +143,44 @@ public:
     int max_seq_len() const override { return max_seq_len_; }
     int vocab_size() const override { return cfg_.vocab_size; }
     ModelFamily family() const override { return ModelFamily::MuseGlimmer; }
+
+    // --- Pipeline parallelism (PP) ---
+    void SetPipelineStageConfig(const PipelineStageConfig& cfg) noexcept { stage_cfg_ = cfg; }
+    const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
+    bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
+    int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
+    int stage_layer_begin() const noexcept {
+        return std::clamp(stage_cfg_.layer_begin, 0,
+                          (stage_cfg_.layer_end >= 0 && stage_cfg_.layer_end < cfg_.num_hidden_layers)
+                              ? stage_cfg_.layer_end
+                              : cfg_.num_hidden_layers);
+    }
+    int stage_layer_end() const noexcept {
+        return stage_cfg_.layer_end < 0
+            ? cfg_.num_hidden_layers
+            : std::clamp(stage_cfg_.layer_end, stage_layer_begin(), cfg_.num_hidden_layers);
+    }
+    int stage_layer_count() const noexcept { return stage_layer_end() - stage_layer_begin(); }
+    bool owns_layer(int layer_index) const noexcept {
+        return layer_index >= stage_layer_begin() && layer_index < stage_layer_end();
+    }
+    bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
+    // TODO(PP ping-pong): concurrent two-stage decode overlap is not wired for
+    // Muse yet; the engine falls back to the serialized head-relay path.
+    // Ping-pong is opt-in and requires exactly two stages.
+    bool SupportsPipelinePingPong() const noexcept { return false; }
+    Context& PipelineTailContext() { return *pp_peers_.back().ctx; }
+    void SubmitPipelineTailTask(std::function<void()> fn) {
+        pp_peers_.back().worker->Submit(std::move(fn));
+    }
+    std::exception_ptr WaitPipelineTailTask() { return pp_peers_.back().worker->Wait(); }
+    // Writable hidden input of a follower stage (populated by transport Recv).
+    void EnsureStageHiddenCapacity(Context& ctx, int rows) { ensure_runtime_buffers(ctx, rows); }
+    void* StageHiddenData() { return buf_.hidden.data(); }
+    std::size_t StageHiddenBytes(int rows) const {
+        return static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden_size_) * sizeof(sycl::ext::oneapi::bfloat16);
+    }
+    void* StageLogitsData() { return buf_.logits.data(); }
 
     // Explicit sessions require BF16 KV (AILA_KV_QUANT=0), like every other
     // shared-model backend.
@@ -198,6 +250,16 @@ private:
     void ValidateSession(const Session& session) const;
     void execute_layer(Context& ctx, MuseGlimmerLayer& layer, int layerIndex,
                        Session& session, int start_pos, int rows, bool decode);
+    // Runs this stage's owned layers (optionally starting from an incoming
+    // hidden state instead of the embedding) and the tail epilogue when this is
+    // the last stage. Advances this stage's KV cache.
+    void ForwardStage(Context& ctx, Session& session, const int* token_ids_device,
+                      int rows, bool input_is_hidden, bool emit_logits);
+    Tensor& ForwardPipelineHead(Context& ctx, Session& session,
+                                const int* tokenIdsDevice, int count);
+    Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
+                                        const int* tokenIdsDevice, int count,
+                                        int micro_chunk);
     void apply_logits_epilogue(Context& ctx, int rows);
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
@@ -238,4 +300,18 @@ private:
 
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;
+
+    // Pipeline parallelism (PP). Declaration order keeps pp_transport_ after
+    // pp_peers_ so the destructor can abort and drop the transport before the
+    // follower stages (worker -> backend -> weights -> ctx).
+    PipelineStageConfig stage_cfg_{};
+    struct PeerStage {
+        std::unique_ptr<Context> ctx;
+        ModelWeights weights;
+        std::unique_ptr<MuseGlimmerBnb4Backend> backend;
+        std::unique_ptr<StageWorker> worker;
+        int device_index = 0;
+    };
+    std::vector<PeerStage> pp_peers_;
+    std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
 };

@@ -1598,7 +1598,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--pd-min-prefill-tokens", {}, CliArgKind::Required, "--pd-min-prefill-tokens N",
      "Smart hybrid routing threshold for PD disaggregation: uncached prompt tokens >= N offload to P-worker (256)"},
     {"--pp-devices", {}, CliArgKind::Required, "--pp-devices IDS",
-     "Multi-GPU pipeline parallelism device list for Qwen4Exp (e.g. 0,1)"},
+     "Multi-GPU pipeline parallelism device list for Qwen4Exp and Muse Glimmer (e.g. 0,1)"},
     {"--pp-split", {}, CliArgKind::Required, "--pp-split LAYERS",
      "Optional per-stage layer split for --pp-devices (e.g. 20,20)"},
     {"--pp-prefill-micro-chunk", {}, CliArgKind::Required, "--pp-prefill-micro-chunk N",
@@ -2574,10 +2574,6 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     const bool hasPpMultiGpu = ppDevicesOpt.has_value() && ppDevicesOpt->find(',') != std::string::npos;
     if (options.backend == "muse_glimmer_nf4") {
-        if (ppDevicesOpt.has_value()) {
-            throw std::invalid_argument(
-                "Muse Glimmer: pipeline parallel (--pp-devices / AILA_PP_DEVICES) is not supported yet");
-        }
         if (options.IsPdMode()) {
             throw std::invalid_argument(
                 "Muse Glimmer: PD disaggregation (--pd-prefill-devices / --pd-decode-devices) is not supported yet");

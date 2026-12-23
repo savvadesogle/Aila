@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <stdexcept>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -18,6 +19,8 @@ namespace {
 // supported (see the header comment).
 MuseGlimmerBnb4Backend::DebugHiddenCallback g_debug_hidden_callback = nullptr;
 void* g_debug_hidden_user = nullptr;
+// Serializes PP debug captures if a callback is installed while stages run.
+std::mutex g_debug_hidden_mutex;
 
 int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
@@ -83,25 +86,37 @@ void MuseGlimmerBnb4Backend::capture_debug_hidden(Context& ctx, const char* labe
     }
     // The callback reads the buffer on the host, so drain first.
     ctx.synchronize();
+    std::lock_guard<std::mutex> lock(g_debug_hidden_mutex);
     g_debug_hidden_callback(g_debug_hidden_user, ctx, name, data, count);
 }
 
 MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
                                          const MuseGlimmerTextConfig& config,
                                          int capacity,
+                                         int cacheLayerCount,
                                          std::shared_ptr<const SessionOwner> owner)
-    : context_(&ctx), owner_(std::move(owner)) {
+    : context_(&ctx), owner_(std::move(owner)),
+      cacheLayerCount_(std::max(1, cacheLayerCount)) {
     // KVCache is typed on Qwen3Config; only the three KV geometry fields are
     // read by init_with_quantized. Muse Glimmer sessions always use BF16 KV.
     Qwen3Config kv_config{};
-    kv_config.num_hidden_layers = config.num_hidden_layers;
+    // Each pipeline stage owns KV only for its layers (local indices).
+    kv_config.num_hidden_layers = cacheLayerCount_;
     kv_config.num_key_value_heads = config.num_key_value_heads;
     kv_config.head_dim = config.head_dim;
     cache_.init_with_quantized(ctx, kv_config, capacity, /*quantized=*/false);
-    for (int i = 0; i < config.num_hidden_layers; ++i) {
+    for (int i = 0; i < cacheLayerCount_; ++i) {
         cacheBytes_ += cache_.k_cache(i).size_bytes();
         cacheBytes_ += cache_.v_cache(i).size_bytes();
     }
+}
+
+std::size_t MuseGlimmerBnb4Backend::Session::TotalCacheBytes() const {
+    std::size_t total = cacheBytes_;
+    for (const auto& peer : peer_sessions_) {
+        if (peer) total += peer->TotalCacheBytes();
+    }
+    return total;
 }
 
 MuseGlimmerBnb4Backend::Session::~Session() {
@@ -111,6 +126,13 @@ MuseGlimmerBnb4Backend::Session::~Session() {
 }
 
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
+    // Tear down the transport first so follower workers never block on a
+    // boundary whose peer is already being released.
+    if (pp_transport_) {
+        pp_transport_->Abort("MuseGlimmerBnb4Backend shutting down");
+        pp_transport_.reset();
+    }
+    pp_peers_.clear();
     defaultSession_.reset();
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
@@ -141,7 +163,14 @@ MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
             "KV cache is planned for W5)");
     }
     auto session = std::unique_ptr<Session>(
-        new Session(ctx, cfg_, max_seq_len_, sessionOwner_));
+        new Session(ctx, cfg_, max_seq_len_, stage_layer_count(), sessionOwner_));
+    if (is_pipeline_head()) {
+        session->peer_sessions_.reserve(pp_peers_.size());
+        for (auto& peer : pp_peers_) {
+            auto peer_session = peer.backend->CreateSession(*peer.ctx);
+            session->peer_sessions_.push_back(std::move(peer_session));
+        }
+    }
     explicitSessionsCreated_ = true;
     return session;
 }
@@ -274,10 +303,37 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     fused_qkv_dim_ = q_dim_ + 2 * kv_dim_;
     ff_dim_ = cfg.intermediate_size;
 
+    // Pipeline Parallelism (PP) stage discovery happens once on the head stage
+    // (default config: stage_count == 1). A follower stage receives its
+    // PipelineStageConfig from the head before this load() runs.
+    std::vector<int> pp_device_indices;
+    std::vector<int> pp_layer_splits;
+    // PP needs the lazy safetensors index so follower stages can borrow host
+    // rows and each stage uploads only its own layers; eager legacy weights
+    // (no host index) stay on the single-device path.
+    if (!stage_cfg_.is_pipeline() && weights.host_size() > 0) {
+        std::string plan_error;
+        if (!aila::pp::DiscoverStagePlan(cfg.num_hidden_layers, /*heavy_spec_tail=*/false,
+                                         "MuseGlimmer PP", &pp_device_indices, &pp_layer_splits,
+                                         &stage_cfg_, &plan_error)) {
+            set_error(plan_error);
+            return false;
+        }
+    }
+    const int stage_l_begin = stage_layer_begin();
+    const int stage_l_end = stage_layer_end();
+
     const std::string text_prefix = "model.language_model.";
 
     // --- Tensor validation / transformation helpers ---
+    // Lazy safetensors index: materialize each owned tensor on this stage's
+    // context on first use (a no-op for eagerly loaded legacy weights). This is
+    // what keeps unowned pipeline layers out of this GPU's VRAM entirely.
+    auto ensure_uploaded = [&](const std::string& name) {
+        if (!weights.has(name) && weights.has_host(name)) weights.upload(name, ctx);
+    };
     auto require_bf16 = [&](const std::string& name, int64_t rows, int64_t cols) -> Tensor* {
+        ensure_uploaded(name);
         if (!weights.has(name)) {
             set_error("Muse Glimmer: missing tensor " + name);
             return nullptr;
@@ -345,6 +401,15 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     };
     auto init_quant_proj = [&](const std::string& name, Projection& proj,
                                int64_t expected_in, int64_t expected_out) -> bool {
+        static const char* const kHostSuffixes[] = {
+            "", ".absmax", ".quant_map", ".nested_absmax",
+            ".nested_quant_map", ".quant_state.bitsandbytes__nf4"};
+        for (const char* suffix : kHostSuffixes) {
+            const std::string tensor_name = name + suffix;
+            if (!weights.has(tensor_name) && weights.has_host(tensor_name)) {
+                weights.upload(tensor_name, ctx);
+            }
+        }
         Bnb4BitWeightRef ref;
         std::string local_error;
         if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
@@ -365,15 +430,19 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         }
         return true;
     };
-    // --- Embedding (BF16, [vocab, hidden]) ---
-    embed_weight_ = require_bf16(text_prefix + "embed_tokens.weight",
-                                 cfg.vocab_size, hidden_size_);
-    if (!embed_weight_) return false;
-    AILA_LOG_INFO("[MuseGlimmer] embed_tokens loaded (bf16)");
+    // --- Embedding (BF16, [vocab, hidden]), first stage only ---
+    if (stage_cfg_.is_first_stage()) {
+        embed_weight_ = require_bf16(text_prefix + "embed_tokens.weight",
+                                     cfg.vocab_size, hidden_size_);
+        if (!embed_weight_) return false;
+        AILA_LOG_INFO("[MuseGlimmer] embed_tokens loaded (bf16)");
+    } else {
+        embed_weight_ = nullptr;
+    }
 
-    // --- Decoder layers ---
+    // --- Decoder layers owned by this stage only ---
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
-    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+    for (int i = stage_l_begin; i < stage_l_end; ++i) {
         auto& layer = layers_[static_cast<size_t>(i)];
         const std::string prefix = text_prefix + "layers." + std::to_string(i) + ".";
 
@@ -439,50 +508,59 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         erase_bnb_weight(prefix + "mlp.gate_proj.weight");
         erase_bnb_weight(prefix + "mlp.up_proj.weight");
     }
-    AILA_LOG_INFO("[MuseGlimmer] %d decoder layers loaded (nf4, %d sliding)",
-                  cfg.num_hidden_layers,
+    AILA_LOG_INFO("[MuseGlimmer] Stage %d/%d: %d decoder layers loaded [%d,%d) (nf4, %d sliding)",
+                  stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_end - stage_l_begin,
+                  stage_l_begin, stage_l_end,
                   [&] {
                       int sliding = 0;
-                      for (const auto& layer : layers_) sliding += layer.sliding ? 1 : 0;
+                      for (int i = stage_l_begin; i < stage_l_end; ++i) {
+                          sliding += layers_[static_cast<size_t>(i)].sliding ? 1 : 0;
+                      }
                       return sliding;
                   }());
 
-    // --- Final weighted RMSNorm (plain w, eps = rms_norm_eps) ---
-    final_norm_weight_ = require_bf16(text_prefix + "norm.weight", 0, 0);
-    if (!final_norm_weight_) return false;
-    if (final_norm_weight_->ndim() != 1 || final_norm_weight_->shape(0) != hidden_size_) {
-        set_error("Muse Glimmer: final norm weight must have shape [" +
-                  std::to_string(hidden_size_) + "]");
-        return false;
-    }
-
-    // --- LM head (untied BF16 [vocab, hidden]) ---
-    std::string lm_head_name;
-    if (weights.has("lm_head.weight")) {
-        lm_head_name = "lm_head.weight";
-    } else if (weights.has(text_prefix + "lm_head.weight")) {
-        lm_head_name = text_prefix + "lm_head.weight";
-    }
-    // The checkpoint stores the head in the NT layout [vocab, hidden] that
-    // Linear::gemv_bf16 / gemm_bf16_nt consume directly. Handing that tensor to
-    // Linear with preprocessed=false, prepare_gemv=false avoids both the
-    // transpose copy into a [hidden, vocab] matrix and the eager GEMV weight
-    // copy (2 x 2.69 GB at the real 151k vocab) - see Qwen35HybridBackend.
-    if (!lm_head_name.empty()) {
-        Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
-        if (!lm_w) return false;
-        lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/false,
-                      /*prepare_gemv=*/false);
-        AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16, zero-copy NT)");
-    } else {
-        // Tied fallback: reuse the BF16 embedding table [vocab, hidden] as-is.
-        if (require_bf16(text_prefix + "embed_tokens.weight",
-                        cfg.vocab_size, hidden_size_) == nullptr) {
+    // --- Final weighted RMSNorm + LM head, last stage only ---
+    if (stage_cfg_.is_last_stage()) {
+        final_norm_weight_ = require_bf16(text_prefix + "norm.weight", 0, 0);
+        if (!final_norm_weight_) return false;
+        if (final_norm_weight_->ndim() != 1 || final_norm_weight_->shape(0) != hidden_size_) {
+            set_error("Muse Glimmer: final norm weight must have shape [" +
+                      std::to_string(hidden_size_) + "]");
             return false;
         }
-        lm_head_.init(ctx, *embed_weight_, hidden_size_, cfg.vocab_size,
-                      /*preprocessed=*/false, /*prepare_gemv=*/false);
-        AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens, zero-copy NT)");
+
+        // --- LM head (untied BF16 [vocab, hidden]) ---
+        ensure_uploaded("lm_head.weight");
+        ensure_uploaded(text_prefix + "lm_head.weight");
+        std::string lm_head_name;
+        if (weights.has("lm_head.weight")) {
+            lm_head_name = "lm_head.weight";
+        } else if (weights.has(text_prefix + "lm_head.weight")) {
+            lm_head_name = text_prefix + "lm_head.weight";
+        }
+        // The checkpoint stores the head in the NT layout [vocab, hidden] that
+        // Linear::gemv_bf16 / gemm_bf16_nt consume directly. Handing that tensor to
+        // Linear with preprocessed=false, prepare_gemv=false avoids both the
+        // transpose copy into a [hidden, vocab] matrix and the eager GEMV weight
+        // copy (2 x 2.69 GB at the real 151k vocab) - see Qwen35HybridBackend.
+        if (!lm_head_name.empty()) {
+            Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
+            if (!lm_w) return false;
+            lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/false,
+                          /*prepare_gemv=*/false);
+            AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16, zero-copy NT)");
+        } else {
+            // Tied fallback: reuse the BF16 embedding table [vocab, hidden] as-is.
+            if (require_bf16(text_prefix + "embed_tokens.weight",
+                            cfg.vocab_size, hidden_size_) == nullptr) {
+                return false;
+            }
+            lm_head_.init(ctx, *embed_weight_, hidden_size_, cfg.vocab_size,
+                          /*preprocessed=*/false, /*prepare_gemv=*/false);
+            AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens, zero-copy NT)");
+        }
+    } else {
+        final_norm_weight_ = nullptr;
     }
 
     // --- Persistent buffers ---
@@ -495,7 +573,8 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     runtime_seq_capacity_ = 0;
     ensure_runtime_buffers(ctx, 1);
 
-    for (auto& layer : layers_) {
+    for (int i = stage_l_begin; i < stage_l_end; ++i) {
+        auto& layer = layers_[static_cast<size_t>(i)];
         layer.qkv_proj.ApplyPolicy(policy_);
         layer.attn_gate_proj.ApplyPolicy(policy_);
         layer.o_proj.ApplyPolicy(policy_);
@@ -503,6 +582,88 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+
+    // If this is the pipeline head, initialize follower stages (1..S-1) and
+    // the host-pinned boundary transport.
+    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (gpus.empty()) {
+            set_error("MuseGlimmer PP: no Level Zero GPU devices found");
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                set_error("MuseGlimmer PP: requested device index " + std::to_string(dev_idx) +
+                          " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))");
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+        // Reuse Stage 0's sycl::context when the peer device is already a
+        // member of it (virtual PP on one card, or same-driver dual GPU).
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+#ifdef _WIN32
+            constexpr bool kDefaultSharedCtx = false;
+#else
+            constexpr bool kDefaultSharedCtx = true;
+#endif
+            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+            const bool in_stage0_ctx = allow_shared_ctx &&
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) !=
+                    stage0_ctx_devs.end();
+            const sycl::context& target_sycl_ctx =
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<MuseGlimmerBnb4Backend>();
+            peer.worker = std::make_unique<StageWorker>();
+
+            int share_div = 0;
+            for (size_t k = s; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+
+            AILA_LOG_INFO("[MuseGlimmer PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s)",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str());
+            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+                pp_peers_.clear();
+                return false;
+            }
+            pp_peers_.push_back(std::move(peer));
+        }
+
+        std::vector<Context*> all_ctxs;
+        all_ctxs.reserve(1 + pp_peers_.size());
+        all_ctxs.push_back(&ctx);
+        for (auto& p : pp_peers_) all_ctxs.push_back(p.ctx.get());
+        // 256 KiB covers decode hidden [1, hidden] bf16; grows on demand for prefill.
+        pp_transport_ = aila::multigpu::CreateHostPinnedTransport(all_ctxs, 256ull * 1024ull);
+        AILA_LOG_INFO("[MuseGlimmer PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
+                      1 + pp_peers_.size(), pp_transport_->Name(),
+                      pp_transport_->UsesSharedContext(0) ? 1 : 0);
+    }
     sessionOwner_ = std::make_shared<const SessionOwner>();
     AILA_LOG_INFO("[MuseGlimmer] Model fully loaded and initialized (nf4)");
     return true;
@@ -511,7 +672,8 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
 void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
     policy_ = policy;
     has_explicit_policy_ = true;
-    for (auto& layer : layers_) {
+    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+        auto& layer = layers_[static_cast<size_t>(i)];
         layer.qkv_proj.ApplyPolicy(policy_);
         layer.attn_gate_proj.ApplyPolicy(policy_);
         layer.o_proj.ApplyPolicy(policy_);
@@ -581,8 +743,10 @@ void MuseGlimmerBnb4Backend::ensure_prefill_workspace(Context& ctx, int q_len,
 void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer,
                                            int layerIndex, Session& session,
                                            int start_pos, int rows, bool decode) {
-    Tensor& k_cache = session.cache_.k_cache(layerIndex);
-    Tensor& v_cache = session.cache_.v_cache(layerIndex);
+    // KV tensors are indexed by the stage-local layer order.
+    const int cacheIndex = layerIndex - stage_layer_begin();
+    Tensor& k_cache = session.cache_.k_cache(cacheIndex);
+    Tensor& v_cache = session.cache_.v_cache(cacheIndex);
     const int cacheCapacity = session.cache_.max_length();
     const int H = hidden_size_;
     const int headDim = cfg_.head_dim;
@@ -725,18 +889,46 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
     if (!token_ids_device) {
         throw std::invalid_argument("MuseGlimmerBnb4Backend::Forward: token IDs must be non-null");
     }
+    if (is_pipeline_head()) {
+        return ForwardPipelineHead(ctx, session, token_ids_device, seq_len);
+    }
+    ForwardStage(ctx, session, token_ids_device, seq_len, /*input_is_hidden=*/false,
+                 /*emit_logits=*/stage_cfg_.is_last_stage());
+    logitsView_ = Tensor::view(ctx, buf_.logits.data(),
+                               {1, static_cast<int64_t>(cfg_.vocab_size)});
+    return logitsView_;
+}
+
+// Executes this stage's owned decoder layers for `rows` tokens. The first
+// stage starts from embed_tokens + the weightless input RMSNorm; later stages
+// read hidden rows already placed in buf_.hidden by the boundary transport.
+// The last stage finalizes the last row (final RMSNorm -> lm_head -> epilogue)
+// when `emit_logits` is set. Always advances this stage's KV cache length.
+void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
+                                          const int* token_ids_device, int rows,
+                                          bool input_is_hidden, bool emit_logits) {
+    ValidateSession(session);
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardStage: context does not match this stage");
+    }
+    if (rows <= 0) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ForwardStage: rows must be positive");
+    }
+    if (!input_is_hidden && !token_ids_device) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ForwardStage: token IDs must be non-null");
+    }
 
     auto& kvCache = session.cache_;
     const int start_pos = kvCache.current_length();
     // Subtract before adding to reject oversized counts without signed overflow.
-    if (seq_len > session.Capacity() - start_pos) {
+    if (rows > session.Capacity() - start_pos) {
         throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::Forward: context window exceeded (start_pos=" +
-            std::to_string(start_pos) + ", seq_len=" + std::to_string(seq_len) +
+            "MuseGlimmerBnb4Backend::ForwardStage: context window exceeded (start_pos=" +
+            std::to_string(start_pos) + ", rows=" + std::to_string(rows) +
             ", capacity=" + std::to_string(session.Capacity()) + ")");
     }
 
-    const int rows = seq_len;
     const bool decode = (rows == 1);
     const int kv_len = start_pos + rows;
     const int H = hidden_size_;
@@ -751,26 +943,37 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
         ensure_prefill_workspace(ctx, rows, kv_slice_len);
     }
 
-    // Embedding lookup followed by the weightless RMSNorm that becomes the
-    // residual stream the first layer reads.
-    ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, rows, buf_.normed, H);
-    ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, rows, H);
+    if (!input_is_hidden) {
+        if (!stage_cfg_.is_first_stage() || !embed_weight_) {
+            throw std::logic_error(
+                "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
+        }
+        // Embedding lookup followed by the weightless RMSNorm that becomes the
+        // residual stream the first layer reads.
+        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, rows, buf_.normed, H);
+        ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, rows, H);
+    }
 
     const bf16* hidden_rows = buf_.hidden.data_as<bf16>();
     const size_t lastRowOffset = static_cast<size_t>(rows - 1) * static_cast<size_t>(H);
-    if (g_debug_hidden_callback) {
+    if (g_debug_hidden_callback && !input_is_hidden) {
         capture_debug_hidden(ctx, "embed", -1, hidden_rows + lastRowOffset,
                              static_cast<size_t>(H));
     }
 
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        execute_layer(ctx, layers_[i], static_cast<int>(i), session, start_pos, rows, decode);
+    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+        execute_layer(ctx, layers_[static_cast<size_t>(i)], i, session, start_pos, rows, decode);
         if (g_debug_hidden_callback) {
             capture_debug_hidden(ctx, "layer", static_cast<int>(i),
                                  buf_.hidden.data_as<bf16>() + lastRowOffset,
                                  static_cast<size_t>(H));
         }
     }
+
+    if (stage_cfg_.is_last_stage() && emit_logits) {
+        if (!final_norm_weight_) {
+            throw std::logic_error("MuseGlimmerBnb4Backend::ForwardStage: missing final norm");
+        }
 
     // The LM head only consumes the last row: normalize just that row.
     Tensor last_hidden = Tensor::view(
@@ -789,8 +992,174 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
                                      {1, static_cast<int64_t>(cfg_.vocab_size)});
     lm_head_.forward(ctx, last_normed, logits_row, 1);
     apply_logits_epilogue(ctx, 1);
+    }
 
     kvCache.advance(rows);
+}
+
+// Head-stage orchestration: run local layers, relay dense hidden
+// [rows, hidden] BF16 across each stage boundary and pull the tail logits back
+// to the head context (the shape the engine/session API consumes).
+Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& session,
+                                                    const int* tokenIdsDevice, int count) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
+    }
+    int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+    if (micro_chunk < 0) {
+        // Auto schedule for fully VRAM-resident stages (same defaults as Qwen4Exp).
+        if (count <= 3072) micro_chunk = 0;
+        else if (count <= 4096) micro_chunk = 2048;
+        else if (count <= 12288) micro_chunk = 3072;
+        else micro_chunk = 4096;
+    }
+    // The debug hidden capture uses a process-global callback; keep stages
+    // serialized on the caller thread while it is installed.
+    if (g_debug_hidden_callback) micro_chunk = 0;
+    if (micro_chunk > 0 && count > micro_chunk) {
+        return ForwardPrefillPipelinedHead(ctx, session, tokenIdsDevice, count, micro_chunk);
+    }
+
+    const int head_start = session.cache_.current_length();
+    ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
+                 /*emit_logits=*/false);
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    Context* cur_ctx = &ctx;
+    void* cur_hidden = buf_.hidden.data();
+    try {
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            auto& peer_sess = *session.peer_sessions_[p];
+            if (peer_sess.CurrentLength() != head_start) {
+                throw std::runtime_error(
+                    "MuseGlimmer PP: follower stage KV length out of sync (stage=" +
+                    std::to_string(p + 1) + ", expected=" + std::to_string(head_start) +
+                    ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
+            }
+            peer.backend->ensure_runtime_buffers(*peer.ctx, count);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = count;
+            meta.start_pos = head_start;
+            meta.hidden_bytes = hidden_bytes;
+            meta.sequence_id = static_cast<uint64_t>(head_start);
+            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx, cur_hidden,
+                                hidden_bytes, nullptr, 0, meta);
+            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                      peer.backend->StageHiddenData(), hidden_bytes,
+                                      nullptr, 0);
+            peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
+                                       /*input_is_hidden=*/true,
+                                       /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage());
+            cur_ctx = peer.ctx.get();
+            cur_hidden = peer.backend->StageHiddenData();
+        }
+    } catch (...) {
+        pp_transport_->Abort("MuseGlimmer PP forward error");
+        pp_transport_->ResetAbort();
+        throw;
+    }
+
+    auto& tail = pp_peers_.back();
+    const std::size_t logit_bytes =
+        static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
+    pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
+                                      ctx, buf_.logits.data(), logit_bytes);
+    logitsView_ = Tensor::view(ctx, buf_.logits.data(),
+                               {1, static_cast<int64_t>(cfg_.vocab_size)});
+    return logitsView_;
+}
+
+// Double-buffered micro-chunk prefill: stage 0 on the caller thread overlaps
+// chunk c+1 with follower stages consuming chunk c (two transport slots).
+Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
+    Context& ctx, Session& session, const int* tokenIdsDevice, int count, int micro_chunk) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
+    }
+    const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    const int base_start = session.cache_.current_length();
+    const int H = hidden_size_;
+    ensure_runtime_buffers(ctx, micro_chunk);
+    for (auto& peer : pp_peers_) {
+        peer.backend->ensure_runtime_buffers(*peer.ctx, micro_chunk);
+    }
+    pp_transport_->ResetAbort();
+
+    for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+        auto* peer_sess = session.peer_sessions_[p].get();
+        pp_peers_[p].worker->Submit([this, p, peer_sess, num_chunks, count, micro_chunk,
+                                     base_start, H]() {
+            auto& st = pp_peers_[p];
+            try {
+                for (int c = 0; c < num_chunks; ++c) {
+                    const int offset = c * micro_chunk;
+                    const int chunk_len = std::min(micro_chunk, count - offset);
+                    const uint32_t slot = static_cast<uint32_t>(c & 1);
+                    const std::size_t hidden_bytes =
+                        static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
+                    (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
+                                              st.backend->StageHiddenData(), hidden_bytes,
+                                              nullptr, 0);
+                    const bool last_chunk = (c == num_chunks - 1);
+                    st.backend->ForwardStage(*st.ctx, *peer_sess, nullptr, chunk_len,
+                                             /*input_is_hidden=*/true,
+                                             /*emit_logits=*/st.backend->pipeline_stage_config().is_last_stage() && last_chunk);
+                    if (p + 1 < pp_peers_.size()) {
+                        aila::multigpu::TransferMeta meta{};
+                        meta.rows = chunk_len;
+                        meta.start_pos = base_start + offset;
+                        meta.hidden_bytes = hidden_bytes;
+                        meta.sequence_id = static_cast<uint64_t>(base_start + offset);
+                        pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
+                                            st.backend->StageHiddenData(), hidden_bytes,
+                                            nullptr, 0, meta);
+                    }
+                }
+            } catch (...) {
+                pp_transport_->Abort("MuseGlimmer PP prefill error");
+                throw;
+            }
+        });
+    }
+
+    std::exception_ptr first_error;
+    try {
+        for (int c = 0; c < num_chunks; ++c) {
+            const int offset = c * micro_chunk;
+            const int chunk_len = std::min(micro_chunk, count - offset);
+            const uint32_t slot = static_cast<uint32_t>(c & 1);
+            const std::size_t hidden_bytes =
+                static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
+            const int* chunk_ids = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
+            ForwardStage(ctx, session, chunk_ids, chunk_len, /*input_is_hidden=*/false,
+                         /*emit_logits=*/false);
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = chunk_len;
+            meta.start_pos = base_start + offset;
+            meta.hidden_bytes = hidden_bytes;
+            meta.sequence_id = static_cast<uint64_t>(base_start + offset);
+            pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
+                                nullptr, 0, meta);
+        }
+    } catch (...) {
+        first_error = std::current_exception();
+        pp_transport_->Abort("MuseGlimmer PP prefill error");
+    }
+    for (auto& peer : pp_peers_) {
+        std::exception_ptr perr = peer.worker->Wait();
+        if (!first_error && perr) first_error = perr;
+    }
+    if (first_error) {
+        pp_transport_->ResetAbort();
+        std::rethrow_exception(first_error);
+    }
+
+    auto& tail = pp_peers_.back();
+    const std::size_t logit_bytes =
+        static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
+    pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
+                                      ctx, buf_.logits.data(), logit_bytes);
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});
     return logitsView_;
@@ -807,7 +1176,9 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
 }
 
 bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
-    return sessionOwner_ != nullptr;
+    // Cross-session decode batching would need per-stage batched relay; the
+    // pipeline head declines it so the engine keeps issuing single-row steps.
+    return sessionOwner_ != nullptr && !is_pipeline_head();
 }
 
 Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
@@ -823,6 +1194,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     if (&ctx != context_) {
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
+    }
+    if (is_pipeline_head() && sessions.size() > 1) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: pipeline-parallel decode batching is "
+            "not supported (SupportsDecodeBatch() == false)");
     }
 
     const int batchSize = static_cast<int>(sessions.size());
@@ -966,6 +1342,12 @@ bool MuseGlimmerBnb4Backend::truncate_kv_cache(int new_len) {
 void MuseGlimmerBnb4Backend::Reset(Session& session) {
     ValidateSession(session);
     session.cache_.reset();
+    // Keep every follower stage's KV cache length in lockstep with the head.
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            pp_peers_[p].backend->Reset(*session.peer_sessions_[p]);
+        }
+    }
 }
 
 int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
@@ -975,5 +1357,12 @@ int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
             "MuseGlimmerBnb4Backend::Truncate: length must be between zero and the current length");
     }
     session.cache_.truncate(newLength);
+    // Mirror the truncation on each follower stage so the next relay starts at
+    // the same position on every device.
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            pp_peers_[p].backend->Truncate(*session.peer_sessions_[p], newLength);
+        }
+    }
     return session.CurrentLength();
 }

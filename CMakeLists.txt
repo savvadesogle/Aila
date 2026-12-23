@@ -986,6 +986,14 @@ set_tests_properties(AilaQwen4ExpPpTests PROPERTIES
     LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+add_executable(AilaMuseGlimmerPpTests tests/models/MuseGlimmerPpTests.cpp)
+target_compile_definitions(AilaMuseGlimmerPpTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaMuseGlimmerPpTests PRIVATE AilaLib)
+add_test(NAME AilaMuseGlimmerPpTests COMMAND AilaMuseGlimmerPpTests)
+set_tests_properties(AilaMuseGlimmerPpTests PROPERTIES
+    LABELS "gpu;inference;muse_glimmer" RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
 target_compile_definitions(AilaQwen35GroupedBf16Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 if(MSVC)

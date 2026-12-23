@@ -2524,7 +2524,10 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         const bool includeVisual =
             (hybrid && spec.vision.enabled && !skipQ35Vision) ||
             (qwen4exp && spec.vision.enabled && !skipQ4eVision);
-        loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid)
+        // Muse Glimmer also uses the lazy mmap index: each pipeline stage (and
+        // the single-device case) uploads only the tensors its backend owns, so
+        // unowned decoder layers never touch VRAM.
+        loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid || muse)
             ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
         // Muse Glimmer is a text-only backend: release the ~3.7 GB vision
@@ -2678,6 +2681,23 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 1, static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend).ReservedResidentSessions());
             loaded->q4eIdleOffloadEnabled =
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
+        }
+        if (muse) {
+            // PP: each stage keeps KV only for its own layers, so the per-session
+            // reservation must follow the head stage's layer count.
+            const auto& museBackend = static_cast<const MuseGlimmerBnb4Backend&>(*loaded->backend);
+            auto updatedRes = aila::memory::muse_glimmer_session_memory(
+                spec.muse_glimmer_text, options.maxSequenceLength, /*kvOffload=*/false,
+                museBackend.stage_layer_count());
+            loaded->sessionReservationBytes = updatedRes.deviceBytes;
+            loaded->sessionHostReservationBytes = updatedRes.hostBytes;
+            if (museBackend.is_pipeline_stage()) {
+                AILA_LOG_INFO("[MuseGlimmer PP] Session reservation: stage %d/%d layers=%d (~%.1f MB KV)",
+                              museBackend.pipeline_stage_config().stage_id,
+                              museBackend.pipeline_stage_count(),
+                              museBackend.stage_layer_count(),
+                              updatedRes.deviceBytes / (1024.0 * 1024.0));
+            }
         }
         if (enableMtp) loaded->mtp = std::make_unique<Qwen4ExpMtpRuntime>(context,
             static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend), *loaded->weights, mtpCapacity);

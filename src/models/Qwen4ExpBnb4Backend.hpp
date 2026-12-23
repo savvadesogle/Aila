@@ -12,6 +12,7 @@
 #include "../core/Tensor.hpp"
 #include "../core/InterGpuTransport.hpp"
 #include "../utils/SafeTensors.hpp"
+#include "PipelineParallel.hpp"
 #include "Qwen4ExpExpertExecutor.hpp"
 #include "Qwen4ExpHostArena.hpp"
 #include "Qwen4ExpAdaptiveCache.hpp"
@@ -276,6 +277,10 @@ class Qwen4ExpBnb4Backend : public IModelBackend {
     };
 
 public:
+    // Shared pipeline-parallel primitives (src/models/PipelineParallel.hpp).
+    using PipelineStageConfig = aila::pp::PipelineStageConfig;
+    using StageWorker = aila::pp::StageWorker;
+
     class Session {
     public:
         ~Session();
@@ -392,17 +397,6 @@ public:
         std::array<int, 4> l0_decode_plan_next_evict_{};
         // Follower stage sessions when this backend is a pipeline head (size == pp_peers_.size()).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
-    };
-
-    struct PipelineStageConfig {
-        int stage_id = 0;
-        int stage_count = 1;
-        int layer_begin = 0;
-        int layer_end = -1; // -1 => cfg_.num_hidden_layers
-        int vram_share_divisor = 1; // >1 when multiple virtual stages share 1 physical GPU
-        bool is_first_stage() const noexcept { return stage_id == 0; }
-        bool is_last_stage() const noexcept { return stage_id + 1 >= stage_count; }
-        bool is_pipeline() const noexcept { return stage_count > 1; }
     };
 
     void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
@@ -913,70 +907,6 @@ private:
     // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
     // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (worker -> backend -> weights -> ctx).
     PipelineStageConfig stage_cfg_{};
-    struct StageWorker {
-        std::mutex mu;
-        std::condition_variable cv_work;
-        std::condition_variable cv_done;
-        std::function<void()> task;
-        std::exception_ptr error;
-        bool busy = false;
-        bool stop = false;
-        std::thread th;
-
-        StageWorker() : th([this] { RunLoop(); }) {}
-        StageWorker(const StageWorker&) = delete;
-        StageWorker& operator=(const StageWorker&) = delete;
-        ~StageWorker() {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                stop = true;
-            }
-            cv_work.notify_one();
-            if (th.joinable()) th.join();
-        }
-
-        void RunLoop() {
-            for (;;) {
-                std::function<void()> fn;
-                {
-                    std::unique_lock<std::mutex> lock(mu);
-                    cv_work.wait(lock, [this] { return stop || busy; });
-                    if (stop && !busy) return;
-                    fn = std::move(task);
-                }
-                std::exception_ptr caught;
-                try {
-                    if (fn) fn();
-                } catch (...) {
-                    caught = std::current_exception();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mu);
-                    error = caught;
-                    busy = false;
-                }
-                cv_done.notify_one();
-            }
-        }
-
-        void Submit(std::function<void()> fn) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                task = std::move(fn);
-                error = nullptr;
-                busy = true;
-            }
-            cv_work.notify_one();
-        }
-
-        std::exception_ptr Wait() {
-            std::unique_lock<std::mutex> lock(mu);
-            cv_done.wait(lock, [this] { return !busy; });
-            std::exception_ptr out = error;
-            error = nullptr;
-            return out;
-        }
-    };
     struct PeerStage {
         std::unique_ptr<Context> ctx;
         ModelWeights weights;

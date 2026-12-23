@@ -1,0 +1,473 @@
+#include "engine/Types.hpp"
+#include "inference/Model.hpp"
+#include "inference/Request.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace aila::inference;
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) throw std::runtime_error("PP PARITY FAIL: " + msg);
+}
+
+int argmax_logits(const std::vector<float>& logits) {
+    int best = 0;
+    float best_val = logits.empty() ? 0.0f : logits[0];
+    for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    require(a.size() == b.size(), "Logits vector size mismatch");
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+std::optional<int> json_int_at(const std::string& text, const std::string& key) {
+    const size_t pos = text.find("\"" + key + "\"");
+    if (pos == std::string::npos) return std::nullopt;
+    const size_t colon = text.find(':', pos + key.size() + 2);
+    if (colon == std::string::npos) return std::nullopt;
+    size_t i = colon + 1;
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) ++i;
+    if (i >= text.size()) return std::nullopt;
+    const char* begin = text.c_str() + i;
+    char* end = nullptr;
+    const long value = std::strtol(begin, &end, 10);
+    if (end == begin) return std::nullopt;
+    return static_cast<int>(value);
+}
+
+std::vector<int> json_int_array(const std::string& text, const std::string& key) {
+    std::vector<int> out;
+    const size_t pos = text.find("\"" + key + "\"");
+    if (pos == std::string::npos) return out;
+    const size_t bracket = text.find('[', pos + key.size() + 2);
+    if (bracket == std::string::npos) return out;
+    const size_t close = text.find(']', bracket);
+    if (close == std::string::npos) return out;
+    const std::string body = text.substr(bracket + 1, close - bracket - 1);
+    std::stringstream ss(body);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        try {
+            out.push_back(std::stoi(tok));
+        } catch (...) {
+            // Skip malformed entries; the golden fixture only holds integers.
+        }
+    }
+    return out;
+}
+
+struct Golden {
+    std::vector<int> promptIds;
+    std::vector<int> greedyGenerated;
+    int vocabSize = 0;
+    int numLayers = 0;
+    int kvHeads = 0;
+    int headDim = 0;
+    int hiddenSize = 0;
+};
+
+Golden load_golden(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    require(static_cast<bool>(in), "Failed to open golden file: " + path);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    Golden g;
+    g.promptIds = json_int_array(text, "prompt_token_ids");
+    g.greedyGenerated = json_int_array(text, "greedy_generated_token_ids");
+    if (auto v = json_int_at(text, "vocab_size")) g.vocabSize = *v;
+    if (auto v = json_int_at(text, "num_hidden_layers")) g.numLayers = *v;
+    if (auto v = json_int_at(text, "num_key_value_heads")) g.kvHeads = *v;
+    if (auto v = json_int_at(text, "head_dim")) g.headDim = *v;
+    if (auto v = json_int_at(text, "hidden_size")) g.hiddenSize = *v;
+    require(!g.promptIds.empty(), "golden.json has no prompt_token_ids");
+    return g;
+}
+
+void set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+std::string get_env(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr;
+    size_t size = 0;
+    const auto error = _dupenv_s(&value, &size, name);
+    const std::unique_ptr<char, decltype(&std::free)> owned(value, &std::free);
+    if (error != 0 || !owned) return "";
+    return owned.get();
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+
+std::optional<std::filesystem::path> discover_default_model_directory() {
+    std::error_code error;
+    auto current = std::filesystem::current_path(error);
+    if (error) return std::nullopt;
+    for (int level = 0; level < 6; ++level) {
+        for (const auto& root : {current, current.parent_path()}) {
+            if (root.empty()) continue;
+            const auto candidate = root / "_research" / "mg15_fixture" / "bnb_nf4";
+            if (std::filesystem::is_directory(candidate, error) && !error) return candidate;
+            error.clear();
+        }
+        const auto parent = current.parent_path();
+        if (parent.empty() || parent == current) break;
+        current = parent;
+    }
+    return std::nullopt;
+}
+
+struct RunResult {
+    std::vector<float> prefillLogits;
+    std::vector<float> decodeLogits;
+    std::vector<int> greedyTokens;
+    std::size_t reservationBytes = 0;
+    std::size_t sessionCacheBytes = 0;
+    int maxSequenceLength = 0;
+    int vocabSize = 0;
+};
+
+// Single-process workload shared by the single-device reference and the PP
+// configuration: prompt prefill, 8 greedy decode tokens and the last decode
+// step logits (used by the chunked and truncate sub-checks).
+RunResult run_workload(const std::string& modelDir, const std::vector<int>& prompt,
+                       const std::vector<int>& goldenGreedy, int greedySteps,
+                       bool exerciseChunksAndState) {
+    auto runtime = DeviceRuntime::Create();
+    ModelOptions options;
+    options.maxSequenceLength = 1024;
+    options.maxSessions = 2;
+    options.maxRecurrentSnapshots = 0;
+    auto model = LoadedModel::LoadMuseGlimmerNf4(runtime, modelDir, options);
+
+    RunResult r;
+    r.maxSequenceLength = model->MaxSequenceLength();
+    r.vocabSize = model->VocabSize();
+    r.reservationBytes = model->SessionReservationBytes();
+
+    auto session = model->CreateSession();
+    require(session != nullptr, "CreateSession returned null");
+    r.sessionCacheBytes = session->CacheBytes();
+
+    r.prefillLogits = session->ForwardLogits(prompt);
+    require(static_cast<int>(r.prefillLogits.size()) == r.vocabSize, "prefill logits size mismatch");
+    int tok = argmax_logits(r.prefillLogits);
+    r.greedyTokens.push_back(tok);
+    for (int step = 1; step < greedySteps; ++step) {
+        auto logits = session->ForwardLogits({tok});
+        if (step == 1) r.decodeLogits = logits;
+        tok = argmax_logits(logits);
+        r.greedyTokens.push_back(tok);
+    }
+    for (size_t i = 0; i < r.greedyTokens.size() && i < goldenGreedy.size(); ++i) {
+        if (r.greedyTokens[i] != goldenGreedy[i]) {
+            std::cerr << "[PPTest] note: greedy step " << i << " got " << r.greedyTokens[i]
+                      << " golden " << goldenGreedy[i] << "\n";
+        }
+    }
+
+    if (exerciseChunksAndState) {
+        // Decode step logits for the state checks.
+        const int nextToken = r.greedyTokens.empty() ? 0 : r.greedyTokens[0];
+        session->Reset();
+        require(session->ContextLength() == 0, "Reset did not empty the session");
+        const auto replay = session->ForwardLogits(prompt);
+        require(max_abs_diff(replay, r.prefillLogits) <= 0.05f,
+                "Reset replay prompt logits diverged");
+        const auto step1 = session->ForwardLogits({nextToken});
+
+        // Truncate back to the prompt and replay the same token.
+        const int promptLen = static_cast<int>(prompt.size());
+        const int restored = session->Truncate(promptLen);
+        require(restored == promptLen && session->ContextLength() == promptLen,
+                "Truncate did not restore the per-stage KV length");
+        const auto step2 = session->ForwardLogits({nextToken});
+        require(max_abs_diff(step1, step2) <= 0.05f,
+                "Truncate replay decode logits diverged");
+        require(argmax_logits(step1) == argmax_logits(step2),
+                "Truncate replay changed the argmax token");
+        session->Reset();
+    }
+    session.reset();
+    return r;
+}
+
+std::vector<int> parse_int_list(const std::string& raw) {
+    std::vector<int> out;
+    std::stringstream ss(raw);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        try {
+            out.push_back(std::stoi(tok));
+        } catch (...) {
+        }
+    }
+    return out;
+}
+
+void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& golden,
+                                  const RunResult& reference) {
+    // Chunked prefill: force small micro-chunks through the existing env knob.
+    std::cout << "[PPTest] PP workload (prefill + " << 8 << " decode, chunk micro=7)...\n";
+    auto runtime = DeviceRuntime::Create();
+    ModelOptions options;
+    options.maxSequenceLength = 1024;
+    options.maxSessions = 2;
+    options.maxRecurrentSnapshots = 0;
+    auto model = LoadedModel::LoadMuseGlimmerNf4(runtime, modelDir, options);
+
+    auto session = model->CreateSession();
+    require(session != nullptr, "PP CreateSession returned null");
+
+    const auto ppPrefill = session->ForwardLogits(golden.promptIds);
+    require(ppPrefill.size() == reference.prefillLogits.size(), "PP prefill logits size mismatch");
+    const float prefillDiff = max_abs_diff(ppPrefill, reference.prefillLogits);
+    std::cout << "[PPTest] PP prefill logits max_abs_diff=" << std::fixed << std::setprecision(6)
+              << prefillDiff << "\n";
+    require(prefillDiff <= 0.05f, "PP prefill logits diverged from single-device > 0.05");
+    require(argmax_logits(ppPrefill) == argmax_logits(reference.prefillLogits),
+            "PP prefill argmax differs from single-device");
+
+    std::vector<int> ppTokens;
+    int tok = argmax_logits(ppPrefill);
+    ppTokens.push_back(tok);
+    std::vector<float> ppDecode1;
+    for (int step = 1; step < 8; ++step) {
+        auto logits = session->ForwardLogits({tok});
+        if (step == 1) ppDecode1 = logits;
+        tok = argmax_logits(logits);
+        ppTokens.push_back(tok);
+    }
+    require(ppTokens.size() == reference.greedyTokens.size(), "greedy token count mismatch");
+    for (size_t i = 0; i < ppTokens.size(); ++i) {
+        require(ppTokens[i] == reference.greedyTokens[i],
+                "PP greedy token mismatch at step " + std::to_string(i));
+    }
+    const float decodeDiff = max_abs_diff(ppDecode1, reference.decodeLogits);
+    std::cout << "[PPTest] PP decode1 logits max_abs_diff=" << decodeDiff << "\n";
+    require(decodeDiff <= 0.05f, "PP decode logits diverged from single-device > 0.05");
+    std::cout << "[PPTest] greedy tokens match single-device reference (8/8)\n";
+
+    // Chunked prefill via AILA_PP_PREFILL_MICRO_CHUNK (micro-chunk >= 2 so the
+    // double-buffered transport path is exercised with the 20-token prompt).
+    session->Reset();
+    const std::string saved_chunk = get_env("AILA_PP_PREFILL_MICRO_CHUNK");
+    set_env("AILA_PP_PREFILL_MICRO_CHUNK", "7");
+    const auto chunked = session->ForwardLogits(golden.promptIds);
+    set_env("AILA_PP_PREFILL_MICRO_CHUNK", saved_chunk);
+    const float chunkDiff = max_abs_diff(chunked, ppPrefill);
+    std::cout << "[PPTest] chunked (micro=7) prefill logits max_abs_diff=" << chunkDiff << "\n";
+    require(chunkDiff <= 0.05f, "Chunked PP prefill logits diverged from unchunked PP");
+    require(argmax_logits(chunked) == argmax_logits(ppPrefill),
+            "Chunked PP prefill changed the argmax token");
+
+    // Reset + Truncate keep every stage's KV length synchronized.
+    session->Reset();
+    require(session->ContextLength() == 0, "PP Reset did not empty the session");
+    const auto replay = session->ForwardLogits(golden.promptIds);
+    require(max_abs_diff(replay, ppPrefill) <= 0.05f, "PP Reset replay logits diverged");
+    const int nextToken = ppTokens[0];
+    const auto step1 = session->ForwardLogits({nextToken});
+    const int promptLen = static_cast<int>(golden.promptIds.size());
+    const int restored = session->Truncate(promptLen);
+    require(restored == promptLen && session->ContextLength() == promptLen,
+            "PP Truncate did not restore the prompt length");
+    const auto step2 = session->ForwardLogits({nextToken});
+    require(max_abs_diff(step1, step2) <= 0.05f, "PP Truncate replay logits diverged");
+    require(argmax_logits(step1) == argmax_logits(step2),
+            "PP Truncate replay changed the argmax token");
+    std::cout << "[PPTest] PP Reset/Truncate state operations consistent across stages\n";
+    session->Reset();
+
+    // Per-stage session accounting: stage 0 owns 4 of the 8 layers.
+    const std::size_t capacity = static_cast<std::size_t>(model->MaxSequenceLength());
+    // muse_glimmer_session_memory starts from 4 (K and V, each BF16).
+    const std::size_t expectedStageBytes =
+        4ull * static_cast<std::size_t>(golden.numLayers / 2) *
+        static_cast<std::size_t>(golden.kvHeads) * static_cast<std::size_t>(golden.headDim) *
+        capacity;
+    std::cout << "[PPTest] PP reservation=" << model->SessionReservationBytes()
+              << " expected per-stage=" << expectedStageBytes
+              << " session cache=" << session->CacheBytes()
+              << " reference full reservation=" << reference.reservationBytes << "\n";
+    require(model->SessionReservationBytes() == expectedStageBytes,
+            "PP session reservation is not sized for the stage layer count");
+    require(session->CacheBytes() == expectedStageBytes,
+            "PP Session::CacheBytes is not the head stage cache size");
+    require(reference.reservationBytes == 2 * expectedStageBytes,
+            "Single-device reservation is not for all layers");
+    require(session->CacheBytes() <= model->SessionReservationBytes(),
+            "Session cache exceeds the per-stage reservation");
+    std::cout << "[PPTest] session accounting by stage OK\n";
+    session.reset();
+    require(model->ActiveSessions() == 0, "Releasing the session did not reset ActiveSessions");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::string modelDirectory;
+        std::string goldenPath;
+        bool wantReal = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string argument = argv[i];
+            if (argument == "--help") {
+                std::cout << "Usage: MuseGlimmerPpTests [--model <dir>] [--golden <golden.json>] [--real-pp]\n"
+                             "Environment: AILA_MUSEGLIMMER_TEST_MODEL, AILA_MUSEGLIMMER_GOLDEN\n"
+                             "Virtual PP defaults to AILA_ALLOW_VIRTUAL_PP=1 AILA_PP_DEVICES=0,0 AILA_PP_SPLIT=4,4.\n"
+                             "AILA_PP_DEVICES with distinct devices (e.g. 0,1) runs a real PP=2 pass instead.\n";
+                return 0;
+            }
+            if (argument == "--model") {
+                require(i + 1 < argc && modelDirectory.empty(), "Expected --model <directory>");
+                modelDirectory = argv[++i];
+                continue;
+            }
+            if (argument == "--golden") {
+                require(i + 1 < argc && goldenPath.empty(), "Expected --golden <file>");
+                goldenPath = argv[++i];
+                continue;
+            }
+            if (argument == "--real-pp") {
+                wantReal = true;
+                continue;
+            }
+            throw std::runtime_error("Unexpected argument: " + argument);
+        }
+        if (modelDirectory.empty()) modelDirectory = get_env("AILA_MUSEGLIMMER_TEST_MODEL");
+        if (goldenPath.empty()) goldenPath = get_env("AILA_MUSEGLIMMER_GOLDEN");
+        if (modelDirectory.empty()) {
+            if (const auto discovered = discover_default_model_directory()) {
+                modelDirectory = discovered->string();
+            }
+        }
+        if (modelDirectory.empty()) {
+            std::cout << "[SKIP] Specify --model <directory> or AILA_MUSEGLIMMER_TEST_MODEL\n";
+            return 77;
+        }
+        if (goldenPath.empty()) {
+            const auto sibling = std::filesystem::path(modelDirectory).parent_path() / "golden.json";
+            std::error_code error;
+            if (std::filesystem::is_regular_file(sibling, error) && !error) goldenPath = sibling.string();
+        }
+        if (goldenPath.empty()) {
+            std::cout << "[SKIP] Specify --golden <golden.json> or AILA_MUSEGLIMMER_GOLDEN\n";
+            return 77;
+        }
+        const Golden golden = load_golden(goldenPath);
+        std::filesystem::create_directories("tmp");
+        {
+            std::ofstream meta("tmp/muse_glimmer_pp_test_model.txt");
+            (void)meta;
+        }
+
+    // Scenario selection: an explicit distinct AILA_PP_DEVICES from the caller
+    // selects a real PP pass; --real-pp requests devices 0,1; otherwise a
+    // single-card virtual PP (0,0) with a 4/4 split is used.
+    const std::string callerPpDevices = get_env("AILA_PP_DEVICES");
+    bool callerRequestsReal = false;
+    if (!callerPpDevices.empty()) {
+        const auto parsed = parse_int_list(callerPpDevices);
+        for (size_t i = 1; i < parsed.size(); ++i) {
+            for (size_t j = 0; j < i; ++j) {
+                if (parsed[i] != parsed[j]) callerRequestsReal = true;
+            }
+        }
+    }
+
+        // 1. Single-device reference (PP disabled).
+        set_env("AILA_PP_DEVICES", "");
+        set_env("AILA_ALLOW_VIRTUAL_PP", "");
+        set_env("AILA_PP_SPLIT", "");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "");
+        std::cout << "[PPTest] Single-device reference load + workload...\n";
+        const RunResult reference =
+            run_workload(modelDirectory, golden.promptIds, golden.greedyGenerated, 8,
+                         /*exerciseChunksAndState=*/false);
+        std::cout << "[PPTest] reference reservation=" << reference.reservationBytes
+                  << " vocab=" << reference.vocabSize
+                  << " max_seq=" << reference.maxSequenceLength << "\n";
+        require(reference.maxSequenceLength > 0, "Model reported a zero sequence capacity");
+        if (!golden.greedyGenerated.empty()) {
+            // Golden fixture greedy tokens are a sanity record; log mismatches
+            // (small fixture tolerances may flip a low-margin step).
+            bool all = reference.greedyTokens.size() <= golden.greedyGenerated.size();
+            for (size_t i = 0; all && i < reference.greedyTokens.size(); ++i) {
+                all = reference.greedyTokens[i] == golden.greedyGenerated[i];
+            }
+            std::cout << "[PPTest] single-device greedy vs golden: " << (all ? "match" : "differs")
+                      << "\n";
+        }
+
+        // 2. PP pass (virtual PP=2 on one card by default, or a real device
+        // list). A real pass that cannot find >= 2 GPU devices returns 77.
+        const bool realPass = callerRequestsReal || wantReal;
+        set_env("AILA_PP_DEVICES", callerRequestsReal ? callerPpDevices : (wantReal ? "0,1" : "0,0"));
+        set_env("AILA_ALLOW_VIRTUAL_PP", realPass ? "0" : "1");
+        set_env("AILA_PP_SPLIT", "4,4");
+        std::cout << "[PPTest] PP workload on AILA_PP_DEVICES=" << get_env("AILA_PP_DEVICES")
+                  << " AILA_ALLOW_VIRTUAL_PP=" << get_env("AILA_ALLOW_VIRTUAL_PP")
+                  << " AILA_PP_SPLIT=" << get_env("AILA_PP_SPLIT") << "\n";
+        try {
+            run_virtual_or_env_pp_checks(modelDirectory, golden, reference);
+        } catch (const std::exception& error) {
+            const std::string what = error.what();
+            if (realPass &&
+                (what.find("out of range") != std::string::npos ||
+                 what.find("no Level Zero GPU devices") != std::string::npos ||
+                 what.find("requires at least 2") != std::string::npos ||
+                 what.find("detected ") != std::string::npos)) {
+                std::cout << "[SKIP] Real PP=2 requires >= 2 GPU devices: " << what << "\n";
+                return 77;
+            }
+            throw;
+        }
+
+        set_env("AILA_PP_DEVICES", "");
+        set_env("AILA_ALLOW_VIRTUAL_PP", "");
+        set_env("AILA_PP_SPLIT", "");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "");
+        std::cout << "\nALL MuseGlimmerPpTests CHECKS PASSED!\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "MuseGlimmerPpTests failed: " << error.what() << std::endl;
+        return 1;
+    }
+}
