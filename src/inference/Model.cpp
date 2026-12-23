@@ -418,7 +418,8 @@ public:
                                                     const SamplingInput* sampling = nullptr) override {
         if (model->dflash2) {
             if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
-                          !std::is_same_v<Backend, Qwen35HybridBackend>) {
+                          !std::is_same_v<Backend, Qwen35HybridBackend> &&
+                          !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                 (void)pending; (void)selector; (void)maxWidth; (void)sampling;
                 return std::nullopt;
             } else {
@@ -480,8 +481,12 @@ public:
                         step = model->dflash2->StepQwen4Exp(
                             device.context, ModelBackend(), *cache, *dflash2State,
                             pending, effWidth, isStop, dfSamplePtr);
-                    } else {
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         step = model->dflash2->StepQwen35(
+                            device.context, ModelBackend(), *cache, *dflash2State,
+                            pending, effWidth, isStop, dfSamplePtr);
+                    } else {
+                        step = model->dflash2->StepMuse(
                             device.context, ModelBackend(), *cache, *dflash2State,
                             pending, effWidth, isStop, dfSamplePtr);
                     }
@@ -1170,20 +1175,22 @@ private:
                 ~DFlash2CaptureGuard() {
                     if (rt && b) {
                         if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
-                                      std::is_same_v<Backend, Qwen35HybridBackend>) {
+                                      std::is_same_v<Backend, Qwen35HybridBackend> ||
+                                      std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                             rt->EndAuxCapture(*b);
                         }
                     }
                 }
             } dflash2Guard{};
             if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
-                          std::is_same_v<Backend, Qwen35HybridBackend>) {
+                          std::is_same_v<Backend, Qwen35HybridBackend> ||
+                          std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                 SyncPendingAuxL0();
                 if (model->dflash2 && dflash2State) {
                     bool visionActive = false;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                         visionActive = cache->HasVisionOrMrope();
-                    } else {
+                    } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         visionActive = !appliedVisionSpans.empty();
                     }
                     const bool contiguous = (dflash2StartPos == 0) ||
@@ -2393,7 +2400,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
     const bool muse = family == ModelFamily::MuseGlimmer;
     const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-    bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
+    bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid || muse);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
     bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
@@ -2717,6 +2724,10 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             } else if (hybrid) {
                 dfOk = dfRt->InitQwen35(
                     context, static_cast<Qwen35HybridBackend&>(*loaded->backend),
+                    dflash2Dir, dfOpts, &dfErr);
+            } else if (muse) {
+                dfOk = dfRt->InitMuse(
+                    context, static_cast<MuseGlimmerBnb4Backend&>(*loaded->backend),
                     dflash2Dir, dfOpts, &dfErr);
             }
             if (!dfOk) {

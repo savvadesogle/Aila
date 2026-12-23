@@ -1,6 +1,7 @@
 #include "MuseGlimmerBnb4Backend.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/AttentionOps.hpp"
+#include "../ops/DFlash2Ops.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
@@ -1102,23 +1103,108 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
 }
 
 void MuseGlimmerBnb4Backend::apply_logits_epilogue(Context& ctx, int rows) {
+    apply_logits_epilogue_tensors(ctx, buf_.logits, buf_.logits_f32, rows);
+}
+
+void MuseGlimmerBnb4Backend::apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16_t,
+                                                           Tensor& logits_f32_t, int rows) {
     const int64_t n = static_cast<int64_t>(rows) * cfg_.vocab_size;
-    const auto logits_bf16 = aurex::TensorView::make_1d(
-        buf_.logits.data(), n, aurex::DType::BF16);
-    const auto logits_f32 = aurex::TensorView::make_1d(
-        buf_.logits_f32.data(), n, aurex::DType::F32);
+    const auto logits_bf16_view = aurex::TensorView::make_1d(
+        logits_bf16_t.data(), n, aurex::DType::BF16);
+    const auto logits_f32_view = aurex::TensorView::make_1d(
+        logits_f32_t.data(), n, aurex::DType::F32);
     // Reference order: bf16 lm_head output -> f32 -> * output_multiplier ->
     // softcap -> bf16. Both prefill and decode (single and batched) use it.
-    aurex::cast_tensor(ctx.aurex(), logits_bf16, logits_f32);
+    aurex::cast_tensor(ctx.aurex(), logits_bf16_view, logits_f32_view);
     if (cfg_.final_logit_softcapping > 0.0f) {
-        ops::logits_scale_softcap_inplace(ctx, buf_.logits_f32,
+        ops::logits_scale_softcap_inplace(ctx, logits_f32_t,
                                           cfg_.output_multiplier,
                                           cfg_.final_logit_softcapping,
                                           static_cast<int>(n));
     } else {
-        aurex::scale_f32(ctx.aurex(), logits_f32, cfg_.output_multiplier, 0.0f, logits_f32);
+        aurex::scale_f32(ctx.aurex(), logits_f32_view, cfg_.output_multiplier, 0.0f,
+                         logits_f32_view);
     }
-    aurex::cast_tensor(ctx.aurex(), logits_f32, logits_bf16);
+    aurex::cast_tensor(ctx.aurex(), logits_f32_view, logits_bf16_view);
+}
+
+void MuseGlimmerBnb4Backend::ensure_verify_logits(Context& ctx, int rows) {
+    if (rows <= verify_logits_rows_) return;
+    // Growth replaces USM allocations, so drain any in-flight forward first.
+    if (verify_logits_bf16_.valid()) ctx.synchronize();
+    const int cap = std::max(rows, 16);
+    verify_logits_bf16_ = Tensor::allocate(
+        ctx, {cap, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    verify_logits_f32_ = Tensor::allocate(
+        ctx, {cap, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::f32);
+    verify_logits_rows_ = cap;
+}
+
+MuseGlimmerBnb4Backend::Session& MuseGlimmerBnb4Backend::DefaultSession(Context& ctx) {
+    if (!defaultSession_) defaultSession_ = CreateSession(ctx);
+    return *defaultSession_;
+}
+
+void MuseGlimmerBnb4Backend::EmbedTokens(Context& ctx, const int* token_ids_device,
+                                         int count, Tensor& dst) {
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::EmbedTokens: context does not match the loaded model");
+    }
+    if (!embed_weight_) {
+        throw std::logic_error("MuseGlimmerBnb4Backend::EmbedTokens: embedding is not resident");
+    }
+    if (count <= 0 || !token_ids_device) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::EmbedTokens: token IDs must be non-null and count positive");
+    }
+    if (!dst.valid() || dst.shape(0) < static_cast<int64_t>(count) ||
+        dst.shape(1) != static_cast<int64_t>(hidden_size_)) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::EmbedTokens: dst must be [>=count, hidden] bf16");
+    }
+    // Raw embed_tokens rows: no post-embedding RMSNorm (the DFlash 2 draft
+    // conditions on the untransformed target embeddings, like Qwen3.5).
+    ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
+}
+
+void MuseGlimmerBnb4Backend::ForwardLmHead(Context& ctx, Tensor& input, Tensor& output,
+                                           int rows) {
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardLmHead: context does not match the loaded model");
+    }
+    if (rows <= 0 || !input.valid() || !output.valid()) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardLmHead: rows must be positive and tensors valid");
+    }
+    // Raw BF16 lm_head logits without the target epilogue: the draft selector
+    // applies the draft config's own output_multiplier / final_logit_softcapping.
+    lm_head_.forward(ctx, input, output, rows);
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& session,
+                                                    const int* token_ids_device, int count) {
+    ValidateSession(session);
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardLegacyLogits: context does not match the loaded model");
+    }
+    if (count <= 0 || !token_ids_device) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardLegacyLogits: token IDs must be non-null and count positive");
+    }
+    if (!stage_cfg_.is_first_stage() || !stage_cfg_.is_last_stage()) {
+        throw std::logic_error(
+            "MuseGlimmerBnb4Backend::ForwardLegacyLogits: multi-row logits require a single-stage model");
+    }
+    const int V = cfg_.vocab_size;
+    ensure_verify_logits(ctx, count);
+    ForwardStage(ctx, session, token_ids_device, count, /*input_is_hidden=*/false,
+                 /*emit_logits=*/true, /*emit_all_rows_logits=*/true);
+    verifyLogitsView_ = Tensor::view(ctx, verify_logits_bf16_.data_as<bf16>(),
+                                     {count, static_cast<int64_t>(V)});
+    return verifyLogitsView_;
 }
 
 Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
@@ -1151,7 +1237,8 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
 // when `emit_logits` is set. Always advances this stage's KV cache length.
 void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                                           const int* token_ids_device, int rows,
-                                          bool input_is_hidden, bool emit_logits) {
+                                          bool input_is_hidden, bool emit_logits,
+                                          bool emit_all_rows_logits) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -1207,6 +1294,23 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
 
     for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
         execute_layer(ctx, layers_[static_cast<size_t>(i)], i, session, start_pos, rows, decode);
+        if (dflash2_capture_.aux_hidden_concat_dev &&
+            dflash2_capture_.capture_layer_indices &&
+            rows <= dflash2_capture_.aux_max_rows) {
+            // Tap semantics mirror Qwen: capture_layer_indices holds 1-based
+            // layer entries, so entry i + 1 is the residual stream at the
+            // input of layer i + 1 (after executing layer i).
+            const auto& caps = *dflash2_capture_.capture_layer_indices;
+            for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
+                if (caps[static_cast<size_t>(tap)] == i + 1) {
+                    ops::dflash2_scatter_tap_bf16(
+                        ctx, buf_.hidden.data_as<bf16>(),
+                        dflash2_capture_.aux_hidden_concat_dev, rows, H,
+                        static_cast<int>(caps.size()), tap);
+                    break;
+                }
+            }
+        }
         if (g_debug_hidden_callback) {
             capture_debug_hidden(ctx, "layer", static_cast<int>(i),
                                  buf_.hidden.data_as<bf16>() + lastRowOffset,
@@ -1218,6 +1322,17 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         if (!final_norm_weight_) {
             throw std::logic_error("MuseGlimmerBnb4Backend::ForwardStage: missing final norm");
         }
+        if (emit_all_rows_logits) {
+            // DFlash 2 verify: normalize every row, project all rows through
+            // the BF16 lm_head and apply the epilogue to each row.
+            ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
+                          buf_.normed, rows, H);
+            Tensor all_logits = Tensor::view(
+                ctx, verify_logits_bf16_.data_as<bf16>(),
+                {rows, static_cast<int64_t>(cfg_.vocab_size)});
+            lm_head_.forward(ctx, buf_.normed, all_logits, rows);
+            apply_logits_epilogue_tensors(ctx, verify_logits_bf16_, verify_logits_f32_, rows);
+        } else {
 
     // The LM head only consumes the last row: normalize just that row.
     Tensor last_hidden = Tensor::view(
@@ -1236,6 +1351,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                                      {1, static_cast<int64_t>(cfg_.vocab_size)});
     lm_head_.forward(ctx, last_normed, logits_row, 1);
     apply_logits_epilogue(ctx, 1);
+        }
     }
 
     session.advance(rows);

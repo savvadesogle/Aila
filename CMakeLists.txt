@@ -1004,6 +1004,20 @@ set_tests_properties(AilaMuseGlimmerPpTests PROPERTIES
     LABELS "gpu;inference;muse_glimmer" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+# Muse Glimmer 1.5 DFlash 2 single-stage speculative decode: lossless greedy
+# parity, forced-reject rollback, server/shared-model decode-window parity,
+# explicit DFlash 2 + Muse PP rejection.
+add_executable(AilaMuseGlimmerDflash2E2ETests tests/models/MuseGlimmerDflash2E2ETests.cpp)
+target_compile_definitions(AilaMuseGlimmerDflash2E2ETests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMuseGlimmerDflash2E2ETests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AilaMuseGlimmerDflash2E2ETests PRIVATE AilaLib)
+add_test(NAME AilaMuseGlimmerDflash2E2ETests COMMAND AilaMuseGlimmerDflash2E2ETests)
+set_tests_properties(AilaMuseGlimmerDflash2E2ETests PROPERTIES
+    LABELS "gpu;inference;muse_glimmer;dflash2" RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 600)
+
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
 target_compile_definitions(AilaQwen35GroupedBf16Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 if(MSVC)

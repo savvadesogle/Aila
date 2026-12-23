@@ -350,7 +350,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 ## DFlash 2 Speculative Decoding (`AILA_DFLASH2_*`)
 
-Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) for architecture and A770 benchmark details.
+Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`), `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`) and `MuseGlimmer` (`Muse Glimmer 1.5-30B`, `B=16`, **single-stage only**: DFlash 2 + Muse pipeline parallelism is rejected at load with an explicit error). See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) and [`docs/MuseGlimmer_A770.md`](MuseGlimmer_A770.md) for architecture and A770 benchmark details.
 
 > **Mutual Exclusion with Built-In MTP**: Whenever `AILA_DFLASH2_MODEL` is non-empty, built-in `Qwen4Exp` MTP (`AILA_Q4E_MTP_DRAFT` / `AILA_Q4E_SERVER_MTP`) is strictly disabled in both VRAM admission (`MTP = 0.0 MB`) and runtime loading so DFlash 2 owns the speculative VRAM budget.
 
@@ -374,6 +374,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_DFLASH2_SAMPLE_CHUNK2_Q01` | float | `0.30` (`0.45` if GPU residency `<55%`) | Speculative-sampling joint two-token draft probability threshold for shrinking to `2` rows when `q0 * q1 < Q01`. Auto-tightens to `0.45` at `< 55%` residency. |
 | `AILA_DFLASH2_SAMPLE_CHUNK3_Q012` | float | `0.25` (`0.40` if GPU residency `<55%`) | Speculative-sampling joint three-token draft probability threshold for shrinking a `4`-row chunk to `3` rows when `q0 * q1 * q2 < Q012`. Auto-tightens to `0.40` at `< 55%` residency. |
 | `AILA_DFLASH2_LOG_MARGINS` | bool | `0` | Diagnostic flag: log per-step `accept_len` and proposal Top-1/Top-2 draft margins/probabilities (`[DF2Margin]`). |
+| `AILA_MUSEGLIMMER_DFLASH2_PREFILL_CHUNK` | int | `256` | Maximum prompt chunk (tokens, `1..512`) forwarded per `PrefillMuse` capture step when DFlash 2 is enabled on a Muse Glimmer target. Captured target hidden states (`capture_layer_indices`) are appended to the draft context per chunk. `AILA_DFLASH2_MODEL` activates DFlash 2 on Muse Glimmer single-stage only; `--pp-devices` / `AILA_PP_DEVICES` with DFlash 2 on Muse fails at load (`DFlash 2 with Muse Glimmer pipeline parallelism is not supported yet`). |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MIN_M` | int | `192` | Minimum padded band height `M` for prefill expert XMX batched GEMMs. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_MAX_M` | int | `256` | Maximum band height for `count >= 1024` prefills: hot experts are split into `<= MAX_M` bands and the resulting `M` is rounded up to a 64-row multiple, so every full chunk hits one of the pre-warmed `(B=16, M in {64,128,192,256})` oneDNN primitives instead of compiling mid-prefill. Requires the bucketed route (`AILA_Q4E_XMX_BUCKET_ROUTE`). |
 | `AILA_Q4E_VERIFY_CPU_COLD` | bool | `true` | Serve a 2..4-row verification window's cold experts through the same arena CPU batch path as `count == 1` decode, one row at a time and capped by `AILA_Q4E_CPU_MAX_EXPERTS`. |

@@ -646,8 +646,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 df_ok = df_rt->InitQwen4Exp(*ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
             } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
                 df_ok = df_rt->InitQwen35(*ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
+            } else if (auto* muse_b = dynamic_cast<MuseGlimmerBnb4Backend*>(backend_.get())) {
+                df_ok = df_rt->InitMuse(*ctx_, *muse_b, dflash2_dir, df_opts, &df_err);
             } else {
-                df_err = "DFlash 2 is only supported for Qwen4Exp and Qwen35Hybrid target models";
+                df_err = "DFlash 2 is only supported for Qwen4Exp, Qwen35Hybrid and MuseGlimmer target models";
             }
             if (!df_ok) {
                 throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);

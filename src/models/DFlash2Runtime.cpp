@@ -579,6 +579,42 @@ bool DFlash2Runtime::InitQwen4Exp(Context& ctx,
     return true;
 }
 
+bool DFlash2Runtime::InitMuse(Context& ctx,
+                              MuseGlimmerBnb4Backend& target,
+                              const std::string& draft_model_dir,
+                              const DFlash2LoadOptions& options,
+                              std::string* error_message) {
+    // DFlash 2 + Muse pipeline parallelism would need cross-stage tap relay
+    // (layers 2/14/26 live on stage 0, 38/50 on the tail) and a tail-resident
+    // drafter fed by head-stage embeddings; reject explicitly instead of
+    // silently falling back or mis-capturing taps.
+    if (target.is_pipeline_stage() || target.is_pipeline_head()) {
+        if (error_message) {
+            *error_message =
+                "DFlash 2 with Muse Glimmer pipeline parallelism is not supported yet: "
+                "run the Muse target without pipeline stages (single GPU)";
+        }
+        return false;
+    }
+    if (!draft_.Load(ctx, draft_model_dir, options, error_message)) {
+        return false;
+    }
+    if (!ValidateDFlash2AgainstTarget(
+            draft_.Config(), target.hidden_size(), target.vocab_size(),
+            target.num_hidden_layers(), error_message)) {
+        return false;
+    }
+    ctx_ = &ctx;
+    head_ctx_ = &ctx;
+    EnsureCommonBuffers(ctx);
+    stats_.Reset(draft_.Config().num_proposals());
+    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Muse Glimmer target: runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+                  static_cast<double>(runtime_device_bytes_) / (1024.0 * 1024.0),
+                  static_cast<double>(draft_.WeightDeviceBytes()) / (1024.0 * 1024.0),
+                  static_cast<double>(draft_.WeightHostBytes()) / (1024.0 * 1024.0));
+    return true;
+}
+
 void DFlash2Runtime::GreedyRows(Context& ctx,
                                 const bf16* logits_dev,
                                 int rows,
@@ -906,6 +942,289 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     const auto t6 = Clock::now();
     if (res.commit_len < B) {
         RestoreAndReplayQwen35Gdn(ctx, target, session, res.commit_len);
+    }
+    const auto t7 = Clock::now();
+
+    if (res.commit_len > 0) {
+        draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
+                                   start_pos, res.commit_len);
+    }
+    const auto t8 = Clock::now();
+
+    stats_.verify_steps += 1;
+    stats_.total_emitted += static_cast<uint64_t>(res.commit_len);
+    stats_.total_accepted_draft += static_cast<uint64_t>(res.accept_len);
+    for (int j = 0; j < res.accept_len && j < static_cast<int>(stats_.pos_accepts.size()); ++j) {
+        stats_.pos_accepts[static_cast<size_t>(j)] += 1;
+    }
+    stats_.draft_embed_ms += elapsed_ms(t0, t1);
+    stats_.draft_forward_ms += elapsed_ms(t1, t2);
+    stats_.draft_lmhead_ms += elapsed_ms(t2, t3);
+    stats_.selector_ms += elapsed_ms(t3, t4);
+    stats_.verify_ms += elapsed_ms(t4, t5);
+    stats_.rollback_ms += elapsed_ms(t6, t7);
+    stats_.ctx_append_ms += elapsed_ms(t7, t8);
+
+    return res;
+}
+
+// ============================================================================
+// Muse Glimmer 1.5 Target Implementation (single-stage, lossless greedy)
+// ============================================================================
+
+namespace {
+
+// Greedy verify acceptance for DFlash 2 blocks (shared shape with the Qwen
+// evaluate_linear_block_verify above): emit the target top-1 walk until the
+// first proposal mismatch, or the bonus token when every proposal matched.
+void evaluate_sampled_block_verify(
+    const std::vector<int32_t>& proposals,
+    const DFlash2DraftDist& draft_dist,
+    const int32_t* target_topk_ids,
+    const float* target_topk_probs,
+    const int32_t* sampled_ids,
+    int block_size,
+    int eff_k,
+    int max_emit_tokens,
+    const DFlash2DraftSamplingParams* sampling,
+    const std::function<bool(int32_t)>& is_eos,
+    DFlash2StepResult& res) {
+    const int K = draft_dist.top_k;
+    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    res.emitted_tokens.clear();
+    res.emitted_tokens.reserve(static_cast<size_t>(std::min(block_size, max_emit_tokens)));
+    int accept_len = 0;
+    bool terminated = false;
+    for (int j = 0; j < block_size - 1; ++j) {
+        const int32_t x = proposals[static_cast<size_t>(j)];
+        const int32_t* t_ids = target_topk_ids + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
+        const float* t_probs = target_topk_probs + static_cast<size_t>(j) * static_cast<size_t>(eff_k);
+        const int d_cnt = (j < static_cast<int>(draft_dist.counts.size())) ? draft_dist.counts[static_cast<size_t>(j)] : 0;
+        const int32_t* d_ids = draft_dist.ids.data() + static_cast<size_t>(j) * static_cast<size_t>(K);
+        const float* d_probs = draft_dist.probs.data() + static_cast<size_t>(j) * static_cast<size_t>(K);
+        float p_x = 0.0f;
+        for (int t = 0; t < eff_k; ++t) { if (t_ids[t] == x) { p_x = t_probs[t]; break; } }
+        float q_x = 0.0f;
+        for (int t = 0; t < d_cnt; ++t) { if (d_ids[t] == x) { q_x = d_probs[t]; break; } }
+        const float alpha = (q_x > 0.0f) ? std::min(1.0f, p_x / q_x) : 0.0f;
+        if (uniform(*sampling->rng) <= alpha) {
+            res.emitted_tokens.push_back(x);
+            res.next_anchor = x;
+            accept_len = j + 1;
+            if (is_eos && is_eos(x)) { res.stopped_eos = true; terminated = true; break; }
+            if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) { res.stopped_budget = true; terminated = true; break; }
+        } else {
+            std::vector<float> res_probs(static_cast<size_t>(std::max(1, eff_k)), 0.0f);
+            float res_sum = 0.0f;
+            for (int t = 0; t < eff_k; ++t) {
+                const int id = t_ids[t];
+                const float pv = (id >= 0) ? t_probs[t] : 0.0f;
+                float qv = 0.0f;
+                if (id >= 0 && pv > 0.0f) {
+                    for (int u = 0; u < d_cnt; ++u) { if (d_ids[u] == id) { qv = d_probs[u]; break; } }
+                }
+                const float rv = std::max(0.0f, pv - qv);
+                res_probs[t] = rv;
+                res_sum += rv;
+            }
+            int32_t chosen = sampled_ids[j];
+            if (res_sum > 1e-12f) {
+                const float u_res = uniform(*sampling->rng) * res_sum;
+                float cdf = 0.0f;
+                for (int t = 0; t < eff_k; ++t) {
+                    if (res_probs[t] <= 0.0f) continue;
+                    cdf += res_probs[t];
+                    chosen = t_ids[t];
+                    if (u_res <= cdf) break;
+                }
+            }
+            res.emitted_tokens.push_back(chosen);
+            res.next_anchor = chosen;
+            if (is_eos && is_eos(chosen)) res.stopped_eos = true;
+            else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+            terminated = true;
+            break;
+        }
+    }
+    if (!terminated) {
+        const int32_t bonus = sampled_ids[block_size - 1];
+        res.emitted_tokens.push_back(bonus);
+        res.next_anchor = bonus;
+        if (is_eos && is_eos(bonus)) res.stopped_eos = true;
+        else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+    }
+    res.accept_len = accept_len;
+    res.commit_len = static_cast<int>(res.emitted_tokens.size());
+}
+
+} // namespace
+
+int32_t DFlash2Runtime::PrefillMuse(Context& ctx,
+                                    MuseGlimmerBnb4Backend& target,
+                                    MuseGlimmerBnb4Backend::Session& session,
+                                    DFlash2DraftModel::State& state,
+                                    const std::vector<int32_t>& prompt_tokens,
+                                    const DFlash2DraftSamplingParams* sampling) {
+    if (prompt_tokens.empty()) {
+        throw std::invalid_argument("DFlash2Runtime::PrefillMuse: empty prompt_tokens");
+    }
+    state.Reset();
+    const auto& cfg = draft_.Config();
+    const int total = static_cast<int>(prompt_tokens.size());
+    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
+    const int chunk_cap = std::max(
+        1, std::min(aux_cap, aila::env::read_int("AILA_MUSEGLIMMER_DFLASH2_PREFILL_CHUNK", 256)));
+
+    struct CaptureGuard {
+        MuseGlimmerBnb4Backend& b;
+        ~CaptureGuard() { b.dflash2_capture_ = {}; }
+    } guard{target};
+
+    Tensor* last_logits = nullptr;
+    bf16* aux_ptr = aux_capture_buf_.data_as<bf16>();
+    int32_t* ids_ptr = block_ids_dev_.data_as<int32_t>();
+    for (int off = 0; off < total; off += chunk_cap) {
+        const int chunk = std::min(chunk_cap, total - off);
+        const int start_pos = session.CurrentLength();
+        ctx.memcpy_h2d(ids_ptr, prompt_tokens.data() + off,
+                       static_cast<size_t>(chunk) * sizeof(int32_t));
+        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        target.dflash2_capture_.aux_hidden_concat_dev = aux_ptr;
+        target.dflash2_capture_.aux_max_rows = aux_cap;
+        last_logits = &target.Forward(ctx, session, ids_ptr, chunk);
+        const auto tc0 = Clock::now();
+        draft_.AppendTargetContext(ctx, state, aux_ptr, start_pos, chunk);
+        stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
+    }
+    draft_.WaitPendingContextSync();
+
+    const int V = target.vocab_size();
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+    }
+    if (sampling && sampling->do_sample && sampling->rng) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        const float u0 = uniform(*sampling->rng);
+        aurex::sample_topk_topp_bf16(
+            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u0,
+            sample_ids_host_).wait_and_throw();
+        return sample_ids_host_[0];
+    }
+    std::vector<int32_t> first_tok;
+    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
+    return first_tok[0];
+}
+
+DFlash2StepResult DFlash2Runtime::StepMuse(
+    Context& ctx,
+    MuseGlimmerBnb4Backend& target,
+    MuseGlimmerBnb4Backend::Session& session,
+    DFlash2DraftModel::State& state,
+    int32_t anchor_token,
+    int max_emit_tokens,
+    const std::function<bool(int32_t)>& is_eos,
+    const DFlash2DraftSamplingParams* sampling) {
+    DFlash2StepResult res{};
+    if (max_emit_tokens <= 0) {
+        res.stopped_budget = true;
+        return res;
+    }
+
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int start_pos = session.CurrentLength();
+    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
+
+    const auto t0 = Clock::now();
+    std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+    block_ids_host[0] = anchor_token;
+    ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+    target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_);
+    const auto t1 = Clock::now();
+
+    Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+    const auto t2 = Clock::now();
+
+    bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
+    Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+    target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
+    const auto t3 = Clock::now();
+
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    std::vector<int32_t> proposals;
+    DFlash2DraftDist draft_dist{};
+    draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+                                  anchor_token, proposals,
+                                  (do_sample || banned) ? sampling : nullptr,
+                                  do_sample ? &draft_dist : nullptr);
+    const auto t4 = Clock::now();
+
+    std::vector<int32_t> verify_ids_host(static_cast<size_t>(B));
+    verify_ids_host[0] = anchor_token;
+    for (int j = 0; j < B - 1; ++j) {
+        verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
+    }
+    ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+
+    Tensor* verify_logits = nullptr;
+    {
+        struct CaptureGuard {
+            MuseGlimmerBnb4Backend& b;
+            ~CaptureGuard() { b.dflash2_capture_ = {}; }
+        } guard{target};
+        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+        target.dflash2_capture_.aux_max_rows = aux_cap;
+        verify_logits = &target.ForwardLegacyLogits(ctx, session, block_ids_dev_.data_as<int>(), B);
+    }
+
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, B, V, *banned);
+    }
+    if (do_sample) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
+        for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        aurex::sample_topk_topp_rows_bf16(
+            ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+        evaluate_sampled_block_verify(
+            proposals, draft_dist, target_topk_ids_host_, target_topk_probs_host_,
+            sample_ids_host_, B, eff_k, max_emit_tokens, sampling, is_eos, res);
+    } else {
+        std::vector<int32_t> target_top1;
+        GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
+        evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
+        if (force_reject_all_ && res.commit_len > 1 && !res.emitted_tokens.empty()) {
+            // Fault injection: keep only the first verified target token and
+            // roll the rest back so the KV rewind path is exercised.
+            res.emitted_tokens.resize(1);
+            res.accept_len = 0;
+            res.commit_len = 1;
+            res.next_anchor = res.emitted_tokens[0];
+            res.stopped_eos = is_eos && is_eos(res.next_anchor);
+            res.stopped_budget = false;
+        }
+    }
+    const auto t5 = Clock::now();
+
+    const auto t6 = Clock::now();
+    if (res.commit_len < B) {
+        // Muse KV is pure attention cache with a windowed ring per layer;
+        // Truncate rewinds within one sliding window (block_size <= window),
+        // so the rejected verify rows can be dropped without a replay.
+        const int restored = target.Truncate(session, start_pos + res.commit_len);
+        (void)restored;
     }
     const auto t7 = Clock::now();
 
@@ -2584,6 +2903,30 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, 
 }
 
 void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
+    target.dflash2_capture_ = {};
+}
+
+void DFlash2Runtime::BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& target, int count) {
+    if (!IsReady() || count <= 0) return;
+    const auto& cfg = draft_.Config();
+    bf16* dst = aux_capture_buf_.data_as<bf16>();
+    int cap = std::max(kPrefillChunkCap, cfg.block_size);
+    if (count > cap) {
+        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        dst = aux_capture_tmp_.data_as<bf16>();
+        cap = count;
+    } else {
+        aux_capture_tmp_ = Tensor{};
+    }
+    aux_capture_active_rows_ = count;
+    aux_capture_row_offset_ = 0;
+    // Single-stage Muse: every capture layer is owned by this backend.
+    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+    target.dflash2_capture_.aux_hidden_concat_dev = dst;
+    target.dflash2_capture_.aux_max_rows = cap;
+}
+
+void DFlash2Runtime::EndAuxCapture(MuseGlimmerBnb4Backend& target) noexcept {
     target.dflash2_capture_ = {};
 }
 

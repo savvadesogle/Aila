@@ -92,7 +92,238 @@ void axial_rope_inplace(Context& ctx,
 }
 
 // Non-causal multi-head attention over per-token segments (window or full image).
-// One work item per (token, head); three passes over the segment keep registers only.
+// One 16-lane subgroup per (token, head); online softmax (running max/sum) tiles over
+// keys in registers, so work is O(L * head_dim) per (token, head) and no [L, L] score
+// matrix is ever materialized. Deterministic: fixed tile order and subgroup reductions.
+template <int HeadDim>
+struct SegmentAttentionKernel {
+    static constexpr int kLanes = 16;
+    static constexpr int kWG = 128;
+    static constexpr int kSGPerWG = kWG / kLanes;
+    static constexpr int kPerLane = (HeadDim + kLanes - 1) / kLanes;
+    static constexpr int kTile = 16;
+    // Finite sentinel instead of -inf: fast-math flags make INFINITY UB on device.
+    static constexpr float kNegMax = 3.402823466e38f;
+
+    const bf16* q;
+    const bf16* k;
+    const bf16* v;
+    bf16* out;
+    int rows;
+    int heads;
+    int hidden;
+    const int* seg_start;
+    const int* seg_end;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(it.get_group(0)) * kSGPerWG +
+                       static_cast<int>(sg.get_group_linear_id());
+        if (qh >= rows * heads) return;
+        const int row = qh / heads;
+        const int head = qh % heads;
+        const int begin = seg_start[row];
+        const int end = seg_end[row];
+        bf16* o_row = out + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * HeadDim;
+        if (end <= begin) {
+#pragma unroll
+            for (int i = 0; i < kPerLane; ++i) {
+                const int d = lane + i * kLanes;
+                if (d < HeadDim) o_row[d] = bf16(0.0f);
+            }
+            return;
+        }
+        const bf16* q_row = q + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * HeadDim;
+        float q_reg[kPerLane];
+        float acc[kPerLane];
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int d = lane + i * kLanes;
+            q_reg[i] = (d < HeadDim) ? static_cast<float>(q_row[d]) : 0.0f;
+            acc[i] = 0.0f;
+        }
+        float m = -kNegMax;
+        float l = 0.0f;
+        for (int kb = begin; kb < end; kb += kTile) {
+            const int kend = sycl::min(kb + kTile, end);
+            float scores[kTile];
+            float tile_max = -kNegMax;
+#pragma unroll
+            for (int u = 0; u < kTile; ++u) {
+                const int kp = kb + u;
+                if (kp < kend) {
+                    const bf16* k_row =
+                        k + static_cast<size_t>(kp) * hidden + static_cast<size_t>(head) * HeadDim;
+                    float partial = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < kPerLane; ++i) {
+                        const int d = lane + i * kLanes;
+                        if (d < HeadDim) {
+                            partial = sycl::fma(q_reg[i], static_cast<float>(k_row[d]), partial);
+                        }
+                    }
+                    const float dot =
+                        sycl::reduce_over_group(sg, partial, sycl::plus<float>{}) * scale;
+                    scores[u] = dot;
+                    tile_max = sycl::fmax(tile_max, dot);
+                } else {
+                    scores[u] = -kNegMax;
+                }
+            }
+            const float m_new = sycl::fmax(m, tile_max);
+            const float alpha =
+                (m > -kNegMax) ? sycl::exp(m - m_new) : 0.0f;
+            l *= alpha;
+#pragma unroll
+            for (int i = 0; i < kPerLane; ++i) acc[i] *= alpha;
+#pragma unroll
+            for (int u = 0; u < kTile; ++u) {
+                const int kp = kb + u;
+                if (kp < kend) {
+                    const float p = sycl::exp(scores[u] - m_new);
+                    l += p;
+                    const bf16* v_row =
+                        v + static_cast<size_t>(kp) * hidden + static_cast<size_t>(head) * HeadDim;
+#pragma unroll
+                    for (int i = 0; i < kPerLane; ++i) {
+                        const int d = lane + i * kLanes;
+                        if (d < HeadDim) {
+                            acc[i] = sycl::fma(p, static_cast<float>(v_row[d]), acc[i]);
+                        }
+                    }
+                }
+            }
+            m = m_new;
+        }
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int d = lane + i * kLanes;
+            if (d < HeadDim) o_row[d] = bf16(acc[i] * inv_l);
+        }
+    }
+};
+
+// Runtime head_dim fallback (supports head_dim <= 256; dispatch specializes common sizes).
+struct SegmentAttentionGenericKernel {
+    static constexpr int kLanes = 16;
+    static constexpr int kWG = 128;
+    static constexpr int kSGPerWG = kWG / kLanes;
+    static constexpr int kTile = 32;
+    static constexpr int kMaxPerLane = 16;
+    static constexpr float kNegMax = 3.402823466e38f;
+
+    const bf16* q;
+    const bf16* k;
+    const bf16* v;
+    bf16* out;
+    int rows;
+    int heads;
+    int head_dim;
+    int hidden;
+    const int* seg_start;
+    const int* seg_end;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(it.get_group(0)) * kSGPerWG +
+                       static_cast<int>(sg.get_group_linear_id());
+        if (qh >= rows * heads) return;
+        const int row = qh / heads;
+        const int head = qh % heads;
+        const int begin = seg_start[row];
+        const int end = seg_end[row];
+        bf16* o_row = out + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
+        const int per_lane = (head_dim + kLanes - 1) / kLanes;
+        if (end <= begin) {
+            for (int d = lane; d < head_dim; d += kLanes) o_row[d] = bf16(0.0f);
+            return;
+        }
+        const bf16* q_row = q + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
+        float q_reg[kMaxPerLane];
+        float acc[kMaxPerLane];
+        for (int i = 0; i < per_lane; ++i) {
+            const int d = lane + i * kLanes;
+            q_reg[i] = (d < head_dim) ? static_cast<float>(q_row[d]) : 0.0f;
+            acc[i] = 0.0f;
+        }
+        float m = -kNegMax;
+        float l = 0.0f;
+        for (int kb = begin; kb < end; kb += kTile) {
+            const int kend = sycl::min(kb + kTile, end);
+            float scores[kTile];
+            float tile_max = -kNegMax;
+            for (int u = 0; u < kTile; ++u) {
+                const int kp = kb + u;
+                if (kp < kend) {
+                    const bf16* k_row =
+                        k + static_cast<size_t>(kp) * hidden + static_cast<size_t>(head) * head_dim;
+                    float partial = 0.0f;
+                    for (int i = 0; i < per_lane; ++i) {
+                        const int d = lane + i * kLanes;
+                        if (d < head_dim) {
+                            partial = sycl::fma(q_reg[i], static_cast<float>(k_row[d]), partial);
+                        }
+                    }
+                    const float dot =
+                        sycl::reduce_over_group(sg, partial, sycl::plus<float>{}) * scale;
+                    scores[u] = dot;
+                    tile_max = sycl::fmax(tile_max, dot);
+                } else {
+                    scores[u] = -kNegMax;
+                }
+            }
+            const float m_new = sycl::fmax(m, tile_max);
+            const float alpha =
+                (m > -kNegMax) ? sycl::exp(m - m_new) : 0.0f;
+            l *= alpha;
+            for (int i = 0; i < per_lane; ++i) acc[i] *= alpha;
+            for (int u = 0; u < kTile; ++u) {
+                const int kp = kb + u;
+                if (kp < kend) {
+                    const float p = sycl::exp(scores[u] - m_new);
+                    l += p;
+                    const bf16* v_row =
+                        v + static_cast<size_t>(kp) * hidden + static_cast<size_t>(head) * head_dim;
+                    for (int i = 0; i < per_lane; ++i) {
+                        const int d = lane + i * kLanes;
+                        if (d < head_dim) {
+                            acc[i] = sycl::fma(p, static_cast<float>(v_row[d]), acc[i]);
+                        }
+                    }
+                }
+            }
+            m = m_new;
+        }
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int d = lane; d < head_dim; d += kLanes) o_row[d] = bf16(acc[(d - lane) / kLanes] * inv_l);
+    }
+};
+
+template <int HeadDim>
+void launch_segment_attention(Context& ctx,
+                              const bf16* q,
+                              const bf16* k,
+                              const bf16* v,
+                              bf16* out,
+                              int rows,
+                              int heads,
+                              int hidden,
+                              const int* seg_start,
+                              const int* seg_end,
+                              float scale) {
+    using K = SegmentAttentionKernel<HeadDim>;
+    const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(heads);
+    const size_t groups = (total_qh + K::kSGPerWG - 1) / K::kSGPerWG;
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(groups * K::kWG, K::kWG),
+        K{q, k, v, out, rows, heads, hidden, seg_start, seg_end, scale});
+}
+
 void segment_attention(Context& ctx,
                        Tensor& q,
                        Tensor& k,
@@ -110,53 +341,29 @@ void segment_attention(Context& ctx,
     const bf16* v_ptr = v.data_as<bf16>();
     bf16* o_ptr = out.data_as<bf16>();
     const int hidden = heads * head_dim;
-    ctx.queue().parallel_for(
-        sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(heads)),
-        [=](sycl::id<1> id) {
-            const int row = static_cast<int>(id[0] / static_cast<size_t>(heads));
-            const int head = static_cast<int>(id[0] % static_cast<size_t>(heads));
-            const int begin = seg_start_device[row];
-            const int end = seg_end_device[row];
-            const bf16* q_row = q_ptr + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
-            if (end <= begin) {
-                bf16* o_row = o_ptr + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
-                for (int d = 0; d < head_dim; ++d) o_row[d] = bf16(0.0f);
-                return;
-            }
-            float max_score = -3.402823466e38f;
-            for (int s = begin; s < end; ++s) {
-                const bf16* k_row = k_ptr + static_cast<size_t>(s) * hidden + static_cast<size_t>(head) * head_dim;
-                float dot = 0.0f;
-                for (int d = 0; d < head_dim; ++d) {
-                    dot += static_cast<float>(q_row[d]) * static_cast<float>(k_row[d]);
-                }
-                const float scaled = dot * scale;
-                if (scaled > max_score) max_score = scaled;
-            }
-            float denom = 0.0f;
-            for (int s = begin; s < end; ++s) {
-                const bf16* k_row = k_ptr + static_cast<size_t>(s) * hidden + static_cast<size_t>(head) * head_dim;
-                float dot = 0.0f;
-                for (int d = 0; d < head_dim; ++d) {
-                    dot += static_cast<float>(q_row[d]) * static_cast<float>(k_row[d]);
-                }
-                denom += sycl::exp(dot * scale - max_score);
-            }
-            bf16* o_row = o_ptr + static_cast<size_t>(row) * hidden + static_cast<size_t>(head) * head_dim;
-            for (int d = 0; d < head_dim; ++d) {
-                float acc = 0.0f;
-                for (int s = begin; s < end; ++s) {
-                    const bf16* k_row = k_ptr + static_cast<size_t>(s) * hidden + static_cast<size_t>(head) * head_dim;
-                    const bf16* v_row = v_ptr + static_cast<size_t>(s) * hidden + static_cast<size_t>(head) * head_dim;
-                    float dot = 0.0f;
-                    for (int dd = 0; dd < head_dim; ++dd) {
-                        dot += static_cast<float>(q_row[dd]) * static_cast<float>(k_row[dd]);
-                    }
-                    acc += sycl::exp(dot * scale - max_score) * static_cast<float>(v_row[d]);
-                }
-                o_row[d] = bf16(denom > 0.0f ? acc / denom : 0.0f);
-            }
-        });
+    auto dispatch = [&](auto tag) {
+        launch_segment_attention<decltype(tag)::value>(ctx, q_ptr, k_ptr, v_ptr, o_ptr, rows, heads,
+                                                       hidden, seg_start_device, seg_end_device,
+                                                       scale);
+    };
+    switch (head_dim) {
+        case 16: dispatch(std::integral_constant<int, 16>{}); break;
+        case 32: dispatch(std::integral_constant<int, 32>{}); break;
+        case 64: dispatch(std::integral_constant<int, 64>{}); break;
+        case 96: dispatch(std::integral_constant<int, 96>{}); break;
+        case 128: dispatch(std::integral_constant<int, 128>{}); break;
+        case 256: dispatch(std::integral_constant<int, 256>{}); break;
+        default: {
+            using K = SegmentAttentionGenericKernel;
+            const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(heads);
+            const size_t groups = (total_qh + K::kSGPerWG - 1) / K::kSGPerWG;
+            ctx.queue().parallel_for(
+                sycl::nd_range<1>(groups * K::kWG, K::kWG),
+                K{q_ptr, k_ptr, v_ptr, o_ptr, rows, heads, head_dim, hidden,
+                  seg_start_device, seg_end_device, scale});
+            break;
+        }
+    }
 }
 
 void gather_rows(Context& ctx,
@@ -211,111 +418,166 @@ void cast_f32_to_bf16(Context& ctx, const float* src, bf16* dst, int64_t n) {
 // Host helpers: resize / normalize / patchify / plan
 // ---------------------------------------------------------------------------
 
-inline float cubic_weight(float x) {
-    // Catmull-Rom bicubic (a = -0.5); the processor uses PIL LANCZOS, so only
-    // images that actually need resampling see a (small) filter difference.
-    const float a = -0.5f;
-    x = std::fabs(x);
-    if (x <= 1.0f) return ((a + 2.0f) * x - (a + 3.0f)) * x * x + 1.0f;
-    if (x < 2.0f) return ((a * x - 5.0f * a) * x + 8.0f * a) * x - 4.0f * a;
-    return 0.0f;
+// Lanczos-3 (a = 3) kernel, PIL filter semantics.
+inline double lanczos3_kernel(double x) {
+    if (x <= -3.0 || x >= 3.0) return 0.0;
+    if (x == 0.0) return 1.0;
+    const double pix = 3.14159265358979323846 * x;
+    return (std::sin(pix) / pix) * (std::sin(pix / 3.0) / (pix / 3.0));
 }
 
-void resize_rgb_bicubic(const std::vector<uint8_t>& src,
-                        int src_w,
-                        int src_h,
-                        int dst_w,
-                        int dst_h,
-                        std::vector<uint8_t>& dst) {
-    dst.assign(static_cast<size_t>(dst_w) * dst_h * 3, 0);
-    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
-    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
-    for (int y = 0; y < dst_h; ++y) {
-        const float sy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
-        const int y0 = static_cast<int>(std::floor(sy));
-        for (int x = 0; x < dst_w; ++x) {
-            const float sx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
-            const int x0 = static_cast<int>(std::floor(sx));
-            float acc[3] = {0.0f, 0.0f, 0.0f};
-            float wsum = 0.0f;
-            for (int ky = -1; ky <= 2; ++ky) {
-                const float wy = cubic_weight(sy - static_cast<float>(y0 + ky));
-                if (wy == 0.0f) continue;
-                int yy = y0 + ky;
-                yy = std::min(std::max(yy, 0), src_h - 1);
-                for (int kx = -1; kx <= 2; ++kx) {
-                    const float wx = cubic_weight(sx - static_cast<float>(x0 + kx));
-                    if (wx == 0.0f) continue;
-                    int xx = x0 + kx;
-                    xx = std::min(std::max(xx, 0), src_w - 1);
-                    const float w = wx * wy;
-                    const uint8_t* p = &src[(static_cast<size_t>(yy) * src_w + xx) * 3];
-                    acc[0] += w * p[0];
-                    acc[1] += w * p[1];
-                    acc[2] += w * p[2];
-                    wsum += w;
-                }
-            }
-            uint8_t* o = &dst[(static_cast<size_t>(y) * dst_w + x) * 3];
-            for (int c = 0; c < 3; ++c) {
-                const float v = wsum > 0.0f ? acc[c] / wsum : 0.0f;
-                o[c] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, std::round(v))));
-            }
+struct ResampleTaps {
+    int start = 0;
+    std::vector<double> weights;
+};
+
+// PIL-style normalized taps: downscale widens the filter by src/dst (antialias),
+// upscale keeps filterscale = 1; support is clipped to the valid source range and
+// the weights renormalized over the surviving taps.
+void build_lanczos_taps(int src_len, int dst_len, std::vector<ResampleTaps>& taps) {
+    const double scale = static_cast<double>(src_len) / static_cast<double>(dst_len);
+    const double filter_scale = scale < 1.0 ? 1.0 : scale;
+    const double support = 3.0 * filter_scale;
+    taps.assign(static_cast<size_t>(dst_len), ResampleTaps{});
+    for (int i = 0; i < dst_len; ++i) {
+        const double center = (static_cast<double>(i) + 0.5) * scale;
+        int xmin = static_cast<int>(std::floor(center - support + 0.5));
+        int xmax = static_cast<int>(std::floor(center + support + 0.5)) + 1;
+        xmin = std::max(xmin, 0);
+        xmax = std::min(xmax, src_len);
+        ResampleTaps& t = taps[static_cast<size_t>(i)];
+        t.start = xmin;
+        if (xmax <= xmin) continue;
+        t.weights.resize(static_cast<size_t>(xmax - xmin), 0.0);
+        double wsum = 0.0;
+        for (int x = xmin; x < xmax; ++x) {
+            const double w = lanczos3_kernel((static_cast<double>(x) - center + 0.5) / filter_scale);
+            t.weights[static_cast<size_t>(x - xmin)] = w;
+            wsum += w;
+        }
+        if (wsum != 0.0) {
+            for (double& w : t.weights) w /= wsum;
         }
     }
 }
 
-// MuseGlimmerImageProcessor.smart_resize (patch_size fed as patch * merge).
-void smart_resize(int height,
-                  int width,
-                  int align,
-                  int max_tokens,
-                  int& target_h,
-                  int& target_w) {
-    const double ideal_h = static_cast<double>(height) / align;
-    const double ideal_w = static_cast<double>(width) / align;
-    double ih = ideal_h;
-    double iw = ideal_w;
-    const double ratio = (ih > 0.0) ? (iw / ih) : 1.0;
-    if (ih * iw > max_tokens) {
-        ih = std::sqrt(static_cast<double>(max_tokens) / ratio);
-        iw = ih * ratio;
-    }
-    const int hf = static_cast<int>(std::floor(ih));
-    const int hc = static_cast<int>(std::ceil(ih));
-    const int wf = static_cast<int>(std::floor(iw));
-    const int wc = static_cast<int>(std::ceil(iw));
-    const int hs[2] = {hf, hc};
-    const int ws[2] = {wf, wc};
+// Aspect-preserving smart_resize adapted to the square-canvas policy: pick the
+// integer block grid closest to the image aspect ratio, shrinking both axes to fit
+// the square block budget S_max = floor(sqrt(max_tokens)) (so the padded canvas
+// never exceeds max_tokens merged tokens). Tie-break prefers the first candidate
+// (floor h, floor w), matching the previous rectangular smart_resize on square inputs.
+bool compute_letterbox(int width,
+                       int height,
+                       int align,
+                       int max_tokens,
+                       MuseGlimmerImageGrid& grid) {
+    if (width <= 0 || height <= 0 || align <= 0 || max_tokens <= 0) return false;
+    const int s_max = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(max_tokens)))));
+    const double ideal_w = static_cast<double>(width) / static_cast<double>(align);
+    const double ideal_h = static_cast<double>(height) / static_cast<double>(align);
+    const double max_dim = std::max(ideal_w, ideal_h);
+    const double scale = max_dim > static_cast<double>(s_max)
+                             ? static_cast<double>(s_max) / max_dim
+                             : 1.0;
+    const double iw = std::max(1e-6, ideal_w * scale);
+    const double ih = std::max(1e-6, ideal_h * scale);
+    const int ws[2] = {static_cast<int>(std::floor(iw)), static_cast<int>(std::ceil(iw))};
+    const int hs[2] = {static_cast<int>(std::floor(ih)), static_cast<int>(std::ceil(ih))};
     double best_diff = 1e300;
-    int best_h = std::max(1, static_cast<int>(std::lround(ih)));
-    int best_w = std::max(1, static_cast<int>(std::lround(iw)));
-    bool found = false;
-    for (int ai = 0; ai < 2; ++ai) {
-        for (int bi = 0; bi < 2; ++bi) {
-            const int ph = hs[ai];
-            const int pw = ws[bi];
-            if (ph < 1 || pw < 1) continue;
-            if (static_cast<int64_t>(ph) * pw > max_tokens) continue;
-            const double diff = std::fabs(static_cast<double>(ph) / pw -
+    int best_w = 0;
+    int best_h = 0;
+    for (int a = 0; a < 2; ++a) {
+        for (int b = 0; b < 2; ++b) {
+            const int bw = ws[b];
+            const int bh = hs[a];
+            if (bw < 1 || bh < 1 || bw > s_max || bh > s_max) continue;
+            const double diff = std::fabs(static_cast<double>(bh) / bw -
                                           static_cast<double>(height) / width);
             if (diff < best_diff) {
                 best_diff = diff;
-                best_h = ph;
-                best_w = pw;
-                found = true;
+                best_w = bw;
+                best_h = bh;
             }
         }
     }
-    if (!found) {
-        best_h = std::max(1, best_h);
-        best_w = std::max(1, best_w);
+    if (best_w == 0) {
+        best_w = std::min(s_max, std::max(1, static_cast<int>(std::lround(iw))));
+        best_h = std::min(s_max, std::max(1, static_cast<int>(std::lround(ih))));
     }
-    target_h = best_h * align;
-    target_w = best_w * align;
+    const int canvas_blocks = std::max(best_w, best_h);
+    grid.canvas_w = canvas_blocks * align;
+    grid.canvas_h = grid.canvas_w;
+    grid.content_w = best_w * align;
+    grid.content_h = best_h * align;
+    grid.offset_x = ((canvas_blocks - best_w) / 2) * align;
+    grid.offset_y = ((canvas_blocks - best_h) / 2) * align;
+    grid.grid = canvas_blocks;
+    grid.tokens = canvas_blocks * canvas_blocks;
+    return true;
 }
 
 } // namespace
+
+void resize_rgb_lanczos3(const uint8_t* src,
+                         int src_w,
+                         int src_h,
+                         int dst_w,
+                         int dst_h,
+                         std::vector<uint8_t>& dst) {
+    if (!src || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+        dst.clear();
+        return;
+    }
+    dst.assign(static_cast<size_t>(dst_w) * dst_h * 3, 0);
+    if (src_w == dst_w && src_h == dst_h) {
+        std::memcpy(dst.data(), src, dst.size());
+        return;
+    }
+    std::vector<ResampleTaps> xtaps;
+    std::vector<ResampleTaps> ytaps;
+    build_lanczos_taps(src_w, dst_w, xtaps);
+    build_lanczos_taps(src_h, dst_h, ytaps);
+    // Horizontal pass into float RGB, then vertical pass + round/clamp to uint8.
+    std::vector<double> tmp(static_cast<size_t>(src_h) * dst_w * 3, 0.0);
+    for (int y = 0; y < src_h; ++y) {
+        const uint8_t* srow = src + static_cast<size_t>(y) * src_w * 3;
+        double* drow = &tmp[static_cast<size_t>(y) * dst_w * 3];
+        for (int x = 0; x < dst_w; ++x) {
+            const ResampleTaps& t = xtaps[static_cast<size_t>(x)];
+            double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+            for (size_t k = 0; k < t.weights.size(); ++k) {
+                const double w = t.weights[k];
+                const uint8_t* p = srow + (static_cast<size_t>(t.start) + k) * 3;
+                acc0 += w * p[0];
+                acc1 += w * p[1];
+                acc2 += w * p[2];
+            }
+            drow[static_cast<size_t>(x) * 3 + 0] = acc0;
+            drow[static_cast<size_t>(x) * 3 + 1] = acc1;
+            drow[static_cast<size_t>(x) * 3 + 2] = acc2;
+        }
+    }
+    for (int y = 0; y < dst_h; ++y) {
+        const ResampleTaps& t = ytaps[static_cast<size_t>(y)];
+        uint8_t* drow = &dst[static_cast<size_t>(y) * dst_w * 3];
+        for (int x = 0; x < dst_w; ++x) {
+            double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+            for (size_t k = 0; k < t.weights.size(); ++k) {
+                const double w = t.weights[k];
+                const double* p =
+                    &tmp[(static_cast<size_t>(t.start) + k) * dst_w * 3 + static_cast<size_t>(x) * 3];
+                acc0 += w * p[0];
+                acc1 += w * p[1];
+                acc2 += w * p[2];
+            }
+            const double out[3] = {acc0, acc1, acc2};
+            for (int c = 0; c < 3; ++c) {
+                const double v = std::min(255.0, std::max(0.0, std::round(out[c])));
+                drow[static_cast<size_t>(x) * 3 + c] = static_cast<uint8_t>(v);
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -328,6 +590,16 @@ MuseGlimmerVisionEncoder::~MuseGlimmerVisionEncoder() {
 }
 
 void MuseGlimmerVisionEncoder::release() {
+    // Drain submitted GPU work before releasing USM allocations and cached plan state.
+    if (ctx_) {
+        try {
+            ctx_->synchronize();
+        } catch (...) {
+        }
+    }
+    cached_plan_ = Plan{};
+    cached_w_ = -1;
+    cached_h_ = -1;
     loaded_ = false;
     layers_.clear();
     pos_table_host_.clear();
@@ -349,14 +621,15 @@ bool MuseGlimmerVisionEncoder::is_window_layer(int layer_idx) const {
 }
 
 int MuseGlimmerVisionEncoder::num_image_tokens(int width, int height) const {
-    if (width <= 0 || height <= 0 || patch_size_ <= 0 || merge_size_ <= 0) return 0;
+    MuseGlimmerImageGrid grid;
+    if (!image_grid(width, height, &grid)) return 0;
+    return grid.tokens;
+}
+
+bool MuseGlimmerVisionEncoder::image_grid(int width, int height, MuseGlimmerImageGrid* out) const {
+    if (!out || width <= 0 || height <= 0 || patch_size_ <= 0 || merge_size_ <= 0) return false;
     const int align = patch_size_ * merge_size_;
-    int th = 0;
-    int tw = 0;
-    smart_resize(height, width, align, max_image_tokens_, th, tw);
-    const int gh = std::max(1, th / patch_size_);
-    const int gw = std::max(1, tw / patch_size_);
-    return (gh / merge_size_) * (gw / merge_size_);
+    return compute_letterbox(width, height, align, max_image_tokens_, *out);
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +765,70 @@ bool MuseGlimmerVisionEncoder::read_preprocessor(const std::string& model_dir) {
     }
 }
 
+// Fail early when the checkpoint config asks for an activation or resampler this
+// encoder does not implement (GELU is hardwired; preprocessing is Lanczos-3).
+bool MuseGlimmerVisionEncoder::validate_model_config(const std::string& model_dir,
+                                                     std::string* error_message) const {
+    const std::string cfg_text = read_text_file(model_dir + "/config.json");
+    if (cfg_text.empty()) {
+        set_error(error_message, "MuseGlimmerVisionEncoder: cannot read config.json in " + model_dir);
+        return false;
+    }
+    try {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root = parser.parse(cfg_text);
+        simdjson::dom::element vc;
+        if (root.at_key("vision_config").get(vc) != simdjson::SUCCESS) {
+            set_error(error_message, "MuseGlimmerVisionEncoder: config.json has no vision_config");
+            return false;
+        }
+        std::string_view hidden_act;
+        if (vc.at_key("hidden_act").get_string().get(hidden_act) != simdjson::SUCCESS) {
+            set_error(error_message, "MuseGlimmerVisionEncoder: vision_config.hidden_act is missing (only gelu supported)");
+            return false;
+        }
+        if (hidden_act != "gelu") {
+            set_error(error_message, "MuseGlimmerVisionEncoder: unsupported vision_config.hidden_act '" +
+                                         std::string(hidden_act) + "' (only exact gelu is implemented)");
+            return false;
+        }
+        std::string_view projector_act;
+        if (root.at_key("projector_hidden_act").get_string().get(projector_act) != simdjson::SUCCESS) {
+            set_error(error_message, "MuseGlimmerVisionEncoder: projector_hidden_act is missing (only gelu supported)");
+            return false;
+        }
+        if (projector_act != "gelu") {
+            set_error(error_message, "MuseGlimmerVisionEncoder: unsupported projector_hidden_act '" +
+                                         std::string(projector_act) + "' (only exact gelu is implemented)");
+            return false;
+        }
+    } catch (const std::exception&) {
+        set_error(error_message, "MuseGlimmerVisionEncoder: invalid config.json");
+        return false;
+    }
+    const std::string proc_text = read_text_file(model_dir + "/processor_config.json");
+    if (!proc_text.empty()) {
+        try {
+            simdjson::dom::parser parser;
+            simdjson::dom::element root = parser.parse(proc_text);
+            simdjson::dom::element ip;
+            if (root.at_key("image_processor").get(ip) == simdjson::SUCCESS) {
+                int64_t resample = 0;
+                if (ip.at_key("resample").get_int64().get(resample) == simdjson::SUCCESS && resample != 1) {
+                    set_error(error_message, "MuseGlimmerVisionEncoder: processor_config.json resample=" +
+                                                 std::to_string(resample) +
+                                                 " is unsupported (only 1 = PIL LANCZOS)");
+                    return false;
+                }
+            }
+        } catch (const std::exception&) {
+            set_error(error_message, "MuseGlimmerVisionEncoder: invalid processor_config.json");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool MuseGlimmerVisionEncoder::load(Context& ctx,
                                     ModelWeights& weights,
                                     const ModelSpec& spec,
@@ -504,6 +841,7 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
         set_error(error_message, "MuseGlimmerVisionEncoder: vision_config is missing");
         return false;
     }
+    if (!validate_model_config(model_dir, error_message)) return false;
     const VisionConfig& vc = spec.vision;
     depth_ = vc.depth;
     hidden_size_ = vc.hidden_size;
@@ -623,9 +961,17 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
 
 bool MuseGlimmerVisionEncoder::build_plan(int width, int height, Plan& plan, std::string* error_message) const {
     const int align = patch_size_ * merge_size_;
-    smart_resize(height, width, align, max_image_tokens_, plan.target_h, plan.target_w);
-    plan.target_h = std::max(align, (plan.target_h / align) * align);
-    plan.target_w = std::max(align, (plan.target_w / align) * align);
+    MuseGlimmerImageGrid grid;
+    if (!compute_letterbox(width, height, align, max_image_tokens_, grid)) {
+        set_error(error_message, "invalid letterbox geometry for image");
+        return false;
+    }
+    plan.target_w = grid.canvas_w;
+    plan.target_h = grid.canvas_h;
+    plan.content_w = grid.content_w;
+    plan.content_h = grid.content_h;
+    plan.offset_x = grid.offset_x;
+    plan.offset_y = grid.offset_y;
     plan.grid_h = plan.target_h / patch_size_;
     plan.grid_w = plan.target_w / patch_size_;
     if (plan.grid_h <= 0 || plan.grid_w <= 0) {
@@ -705,7 +1051,8 @@ bool MuseGlimmerVisionEncoder::build_plan(int width, int height, Plan& plan, std
     const int side = pos_emb_height_;
     const int heights = plan.grid_w;
     const int widths = plan.grid_h;
-    plan.pos_embed.assign(static_cast<size_t>(plan.patch_tokens) * hidden_size_, 0.0f);
+    plan.pos_embed.assign(static_cast<size_t>(plan.patch_tokens) * hidden_size_, bf16(0.0f));
+    std::vector<float> pos_acc(static_cast<size_t>(hidden_size_), 0.0f);
     auto axis_taps = [side](int index, int size, int taps[2], float wts[2]) {
         const float src = (static_cast<float>(index) + 0.5f) * static_cast<float>(side) /
                               static_cast<float>(size) - 0.5f;
@@ -727,18 +1074,39 @@ bool MuseGlimmerVisionEncoder::build_plan(int width, int height, Plan& plan, std
         float r_w[2], c_w[2];
         axis_taps(row, heights, r_taps, r_w);
         axis_taps(col, widths, c_taps, c_w);
-        float* dst = &plan.pos_embed[static_cast<size_t>(p) * hidden_size_];
+        std::fill(pos_acc.begin(), pos_acc.end(), 0.0f);
         for (int i = 0; i < 2; ++i) {
             for (int j = 0; j < 2; ++j) {
                 const float w = r_w[i] * c_w[j];
                 if (w == 0.0f) continue;
                 const int table_row = r_taps[i] * side + c_taps[j];
                 const float* src = &pos_table_host_[static_cast<size_t>(table_row) * hidden_size_];
-                for (int d = 0; d < hidden_size_; ++d) dst[d] += w * src[d];
+                for (int d = 0; d < hidden_size_; ++d) pos_acc[static_cast<size_t>(d)] += w * src[d];
             }
         }
+        bf16* dst = &plan.pos_embed[static_cast<size_t>(p) * hidden_size_];
+        for (int d = 0; d < hidden_size_; ++d) dst[d] = bf16(pos_acc[static_cast<size_t>(d)]);
     }
     return true;
+}
+
+const MuseGlimmerVisionEncoder::Plan* MuseGlimmerVisionEncoder::plan_for(int width,
+                                                                          int height,
+                                                                          std::string* error_message) {
+    if (cached_plan_.out_tokens > 0 && cached_w_ == width && cached_h_ == height) {
+        return &cached_plan_;
+    }
+    Plan plan;
+    if (!build_plan(width, height, plan, error_message)) {
+        cached_plan_ = Plan{};
+        cached_w_ = -1;
+        cached_h_ = -1;
+        return nullptr;
+    }
+    cached_plan_ = std::move(plan);
+    cached_w_ = width;
+    cached_h_ = height;
+    return &cached_plan_;
 }
 
 // ---------------------------------------------------------------------------
@@ -797,16 +1165,18 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
     }
     Context& ctx = *ctx_;
 
-    Plan plan;
-    if (!build_plan(width, height, plan, error_message)) return false;
+    const Plan* plan_ptr = plan_for(width, height, error_message);
+    if (!plan_ptr) return false;
+    const Plan& plan = *plan_ptr;
     const int n = plan.patch_tokens;
 
-    // ---- host preprocessing: resize (if needed), normalize, patchify (temporal duplicated) ----
+    // ---- host preprocessing: Lanczos-3 resize, square letterbox padding, normalize, patchify ----
     std::vector<uint8_t> resized;
     const uint8_t* pixels = rgb;
-    if (plan.target_w != width || plan.target_h != height) {
-        resize_rgb_bicubic(std::vector<uint8_t>(rgb, rgb + static_cast<size_t>(width) * height * 3),
-                           width, height, plan.target_w, plan.target_h, resized);
+    const int content_w = plan.content_w;
+    const int content_h = plan.content_h;
+    if (content_w != width || content_h != height) {
+        resize_rgb_lanczos3(rgb, width, height, content_w, content_h, resized);
         pixels = resized.data();
     }
     std::vector<bf16> patch_rows_host(static_cast<size_t>(n) * patch_dim_);
@@ -817,20 +1187,24 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
             for (int t = 0; t < patch_temporal_; ++t) {
                 for (int c = 0; c < 3; ++c) {
                     for (int y = 0; y < patch_size_; ++y) {
-                        const int iy = ph * patch_size_ + y;
+                        const int sy = ph * patch_size_ + y - plan.offset_y;
                         for (int x = 0; x < patch_size_; ++x) {
-                            const int ix = pw * patch_size_ + x;
-                            const uint8_t v = pixels[(static_cast<size_t>(iy) * plan.target_w + ix) * 3 + c];
-                            const float f = (static_cast<float>(v) / 255.0f - image_mean_[c]) / image_std_[c];
-                            dst[pos++] = bf16(f);
+                            const int sx = pw * patch_size_ + x - plan.offset_x;
+                            if (sx >= 0 && sx < content_w && sy >= 0 && sy < content_h) {
+                                const uint8_t v = pixels[(static_cast<size_t>(sy) * content_w + sx) * 3 + c];
+                                const float f =
+                                    (static_cast<float>(v) / 255.0f - image_mean_[c]) / image_std_[c];
+                                dst[pos++] = bf16(f);
+                            } else {
+                                // Letterbox padding: normalized 0.0 (mean pixel 127.5).
+                                dst[pos++] = bf16(0.0f);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    std::vector<bf16> pos_embed_host(plan.pos_embed.size());
-    for (size_t i = 0; i < plan.pos_embed.size(); ++i) pos_embed_host[i] = bf16(plan.pos_embed[i]);
 
     // ---- device buffers ----
     const int hidden = hidden_size_;
@@ -886,14 +1260,20 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
     Tensor perm_dev = make_int_tensor(perm_host);
 
     ctx.memcpy_h2d(patch_in.data(), patch_rows_host.data(), patch_rows_host.size() * sizeof(bf16));
-    ctx.memcpy_h2d(pos_dev.data(), pos_embed_host.data(), pos_embed_host.size() * sizeof(bf16));
+    ctx.memcpy_h2d(pos_dev.data(), plan.pos_embed.data(), plan.pos_embed.size() * sizeof(bf16));
 
     const bool capture_on = capture && capture->enabled;
     if (capture_on) {
+        // Diagnostic-only capture: bound the host mirror to 64M floats (256 MB) so a
+        // max-size real image (depth * n * hidden ~ 5 GB fp32) does not pre-reserve
+        // gigabytes; vector growth handles the remainder when capture is enabled.
+        constexpr size_t kMaxCaptureReserveFloats = 64u * 1024u * 1024u;
         capture->patch_tokens = n;
         capture->out_tokens = plan.out_tokens;
         capture->layer_out.clear();
-        capture->layer_out.reserve(static_cast<size_t>(depth_) * n * hidden);
+        const size_t layer_floats = static_cast<size_t>(depth_) * static_cast<size_t>(n) *
+                                    static_cast<size_t>(hidden);
+        capture->layer_out.reserve(std::min(layer_floats, kMaxCaptureReserveFloats));
     }
 
     // ---- patch embedder: Linear + bilinear position embedding ----

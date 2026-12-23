@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+namespace aila { class DFlash2Runtime; }
+
 // Per-layer bindings of the Muse Glimmer 1.5 dense NF4 text stack.
 //
 // Everything here is fixed at load time; the projections keep their mutable
@@ -167,6 +169,8 @@ public:
     }
     int max_seq_len() const override { return max_seq_len_; }
     int vocab_size() const override { return cfg_.vocab_size; }
+    int hidden_size() const noexcept { return hidden_size_; }
+    int num_hidden_layers() const noexcept { return cfg_.num_hidden_layers; }
     ModelFamily family() const override { return ModelFamily::MuseGlimmer; }
 
     // --- Pipeline parallelism (PP) ---
@@ -214,6 +218,20 @@ public:
     // before the next forward call (including calls through the legacy API).
     Tensor& Forward(Context& ctx, Session& session,
                     const int* tokenIdsDevice, int count);
+    // Default session for the legacy single-session API (EngineGeneration
+    // DFlash 2 path and diagnostics); created lazily and owned by the backend.
+    Session& DefaultSession(Context& ctx);
+    // DFlash 2 target hooks: raw embed_tokens gather [count, hidden] (no
+    // post-embedding RMSNorm, the draft conditions on raw token embeddings),
+    // untied lm_head without the target logits epilogue (the draft selector
+    // applies its own multiplier/softcap), and a multi-row forward that emits
+    // epilogued logits for every row [count, vocab] (the speculative verify
+    // needs all rows' greedy targets). None of these touch the KV cache beyond
+    // the ordinary Forward contract.
+    void EmbedTokens(Context& ctx, const int* tokenIdsDevice, int count, Tensor& dst);
+    void ForwardLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    Tensor& ForwardLegacyLogits(Context& ctx, Session& session,
+                                const int* tokenIdsDevice, int count);
     // One token for each distinct Session, in the supplied row order. B=1
     // retains Forward's original decode path; B=2..4 shares each layer's
     // projection weight reads while attention, KV writes and the position of
@@ -243,6 +261,22 @@ public:
     static void SetDebugHiddenCapture(DebugHiddenCallback callback, void* user);
 
 private:
+    friend class aila::DFlash2Runtime;
+
+    // DFlash 2 auxiliary hidden capture: while installed (only by
+    // DFlash2Runtime during prefill/verify forwards) forward copies the
+    // residual hidden state [rows, hidden] at the entry of every layer listed
+    // in capture_layer_indices (1-based: layer i + 1 means the state after
+    // executing layer i) into aux_hidden_concat_dev [rows, taps * hidden].
+    // Null when not installed: no allocation, no synchronization, one null
+    // check per layer on the unchanged path.
+    struct DFlash2CaptureHook {
+        const std::vector<int>* capture_layer_indices = nullptr;
+        sycl::ext::oneapi::bfloat16* aux_hidden_concat_dev = nullptr;
+        int aux_max_rows = 0;
+    };
+    DFlash2CaptureHook dflash2_capture_{};
+
     struct Buffers {
         Tensor hidden;        // [cap, hidden]
         Tensor normed;        // [cap, hidden]
@@ -283,14 +317,20 @@ private:
     // Runs this stage's owned layers (optionally starting from an incoming
     // hidden state instead of the embedding) and the tail epilogue when this is
     // the last stage. Advances this stage's KV cache.
+    // `emit_all_rows_logits` (single-stage DFlash 2 verify only) replaces the
+    // last-row epilogue with all-rows final norm + lm_head + epilogue.
     void ForwardStage(Context& ctx, Session& session, const int* token_ids_device,
-                      int rows, bool input_is_hidden, bool emit_logits);
+                      int rows, bool input_is_hidden, bool emit_logits,
+                      bool emit_all_rows_logits = false);
     Tensor& ForwardPipelineHead(Context& ctx, Session& session,
                                 const int* tokenIdsDevice, int count);
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
                                         const int* tokenIdsDevice, int count,
                                         int micro_chunk);
     void apply_logits_epilogue(Context& ctx, int rows);
+    void apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16,
+                                       Tensor& logits_f32, int rows);
+    void ensure_verify_logits(Context& ctx, int rows);
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
     // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
@@ -325,6 +365,11 @@ private:
     Buffers buf_;
     // View over buf_.logits with the current call's [rows, vocab] shape.
     Tensor logitsView_;
+    // Multi-row verify logits (DFlash 2 only, lazily allocated on first use).
+    Tensor verify_logits_bf16_;
+    Tensor verify_logits_f32_;
+    int verify_logits_rows_ = 0;
+    Tensor verifyLogitsView_;
 
     int runtime_seq_capacity_ = 0;
     int mask_q_capacity_ = 0;

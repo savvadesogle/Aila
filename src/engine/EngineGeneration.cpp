@@ -1005,7 +1005,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&
                 (gen_config.thinking_budget_tokens <= 0) &&
-                (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
+                (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid ||
+                 model_spec_.family == ModelFamily::MuseGlimmer);
             if (!dflash2_eligible) {
                 if (!dflash2_fallback_logged_) {
                     AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
@@ -1039,14 +1040,19 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get()) : nullptr;
                 auto* q35_df = (model_spec_.family == ModelFamily::Qwen35Hybrid)
                     ? dynamic_cast<Qwen35HybridBackend*>(backend_.get()) : nullptr;
+                auto* muse_df = (model_spec_.family == ModelFamily::MuseGlimmer)
+                    ? dynamic_cast<MuseGlimmerBnb4Backend*>(backend_.get()) : nullptr;
 
                 int32_t anchor_tok = 0;
                 if (q4e_df) {
                     anchor_tok = dflash2_->PrefillQwen4Exp(
                         *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
-                } else {
+                } else if (q35_df) {
                     anchor_tok = dflash2_->PrefillQwen35(
                         *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
+                } else {
+                    anchor_tok = dflash2_->PrefillMuse(
+                        *ctx_, *muse_df, muse_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
                 }
                 auto t_df_prefill = std::chrono::high_resolution_clock::now();
 
@@ -1109,13 +1115,20 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         const int cur_len = backend_->get_current_context_len();
                         if (cur_len + B > backend_->max_seq_len()) break;
                         const int rem = max_new_tokens - generated_count;
-                        aila::DFlash2StepResult step = q4e_df
-                            ? dflash2_->StepQwen4Exp(
-                                  *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                            : dflash2_->StepQwen35(
-                                  *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                        aila::DFlash2StepResult step;
+                        if (q4e_df) {
+                            step = dflash2_->StepQwen4Exp(
+                                *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
+                                *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                        } else if (q35_df) {
+                            step = dflash2_->StepQwen35(
+                                *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
+                                *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                        } else {
+                            step = dflash2_->StepMuse(
+                                *ctx_, *muse_df, muse_df->DefaultSession(*ctx_),
+                                *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                        }
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }

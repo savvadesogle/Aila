@@ -3,6 +3,7 @@
 #include "DFlash2DraftModel.hpp"
 #include "Qwen35HybridBackend.hpp"
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "MuseGlimmerBnb4Backend.hpp"
 #include "../ops/GreedyOps.hpp"
 #include <array>
 #include <cstdint>
@@ -106,6 +107,16 @@ public:
                       const DFlash2LoadOptions& options = {},
                       std::string* error_message = nullptr);
 
+    // Muse Glimmer 1.5 dense target: KV-only rollback (layer-local ring pool,
+    // rewind <= block_size <= sliding window), no recurrent state checkpoint.
+    // Single-stage only: DFlash 2 + Muse pipeline parallelism is rejected with
+    // an explicit error until cross-stage tap relay lands.
+    bool InitMuse(Context& ctx,
+                  MuseGlimmerBnb4Backend& target,
+                  const std::string& draft_model_dir,
+                  const DFlash2LoadOptions& options = {},
+                  std::string* error_message = nullptr);
+
     bool IsReady() const noexcept { return draft_.IsLoaded(); }
     const DFlash2Config& Config() const noexcept { return draft_.Config(); }
     const DFlash2DraftModel& Draft() const noexcept { return draft_; }
@@ -177,11 +188,44 @@ public:
         return StepQwen4Exp(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
     }
 
+    // --- Muse Glimmer 1.5 target execution ---
+    int32_t PrefillMuse(Context& ctx,
+                        MuseGlimmerBnb4Backend& target,
+                        MuseGlimmerBnb4Backend::Session& session,
+                        DFlash2DraftModel::State& state,
+                        const std::vector<int32_t>& prompt_tokens,
+                        const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepMuse(Context& ctx,
+                               MuseGlimmerBnb4Backend& target,
+                               MuseGlimmerBnb4Backend::Session& session,
+                               DFlash2DraftModel::State& state,
+                               int32_t anchor_token,
+                               int max_emit_tokens,
+                               const std::function<bool(int32_t)>& is_eos,
+                               const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepGreedyMuse(Context& ctx,
+                                     MuseGlimmerBnb4Backend& target,
+                                     MuseGlimmerBnb4Backend::Session& session,
+                                     DFlash2DraftModel::State& state,
+                                     int32_t anchor_token,
+                                     int max_emit_tokens,
+                                     const std::function<bool(int32_t)>& is_eos) {
+        return StepMuse(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
+    }
+
+    // Test-only fault injection: rejects every proposal after verify so the
+    // rollback path (KV rewind + draft prefix truncation) is exercised.
+    void SetForceRejectAllForTest(bool enabled) noexcept { force_reject_all_ = enabled; }
+
     // --- Server/External chunked forward aux-hidden capture helpers ---
     void BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count);
     void EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept;
     void BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count);
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
+    void BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& target, int count);
+    void EndAuxCapture(MuseGlimmerBnb4Backend& target) noexcept;
     void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
     void SyncPendingL0();
     void SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state);
@@ -271,6 +315,7 @@ private:
     DFlash2DraftModel draft_;
     DFlash2Stats stats_;
     size_t runtime_device_bytes_ = 0;
+    bool force_reject_all_ = false;
 
     static constexpr int kPrefillChunkCap = 512;
     Tensor aux_capture_buf_;    // [max(kPrefillChunkCap, B), num_taps * H] bf16
