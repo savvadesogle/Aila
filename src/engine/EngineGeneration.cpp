@@ -75,10 +75,13 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
         }
 
         int chunk_size = len;
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) {
+        if (model_spec_.family == ModelFamily::Qwen35Hybrid ||
+            model_spec_.family == ModelFamily::Qwen4Exp ||
+            model_spec_.family == ModelFamily::MuseGlimmer) {
             const int default_chunk = (model_spec_.family == ModelFamily::Qwen4Exp)
                 ? 8192
-                : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
+                : ((model_spec_.family == ModelFamily::Qwen35Hybrid &&
+                    model_spec_.qwen35_text.hidden_size >= 4096) ? 256 : 512);
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));

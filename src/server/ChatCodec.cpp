@@ -1301,6 +1301,11 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
     if (settings.family == ModelFamily::Qwen4Exp && tokenizer.chat_template().empty())
         throw ApiError(500, "invalid_server_configuration",
                        "Qwen4Exp requires the checkpoint chat_template; the service has no Qwen4Exp fallback");
+    // Muse Glimmer 1.5 speaks ATEM markup; ChatML/tool fallbacks do not match it.
+    if (settings.family == ModelFamily::MuseGlimmer && tokenizer.chat_template().empty())
+        throw ApiError(500, "invalid_server_configuration",
+                       "Muse Glimmer requires the checkpoint chat_template (ATEM markup); "
+                       "the service has no ChatML/tool fallback for it");
     renderRequest.template_options.template_override_text = !tokenizer.chat_template().empty() ? tokenizer.chat_template()
         : settings.family == ModelFamily::Qwen35Hybrid ? chat::qwen35_fixed_chat_template()
         : useToolFallback ? ToolFallbackTemplate() : FallbackTemplate();

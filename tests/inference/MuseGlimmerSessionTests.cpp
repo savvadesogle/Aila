@@ -2,8 +2,13 @@
 #include "inference/Request.hpp"
 #include "inference/Session.hpp"
 #include "utils/EnvUtils.hpp"
+// Test-only hook into the Muse Glimmer backend: DebugHiddenCapture is a static
+// function pointer, null in production, that lets this test compare the
+// last-token hidden state after every layer with golden.json hidden.*.
+#include "../../src/models/MuseGlimmerBnb4Backend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +18,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -40,14 +47,46 @@ constexpr int kFixtureHidden = 128;
 constexpr int kFixtureLayers = 8;
 constexpr int kFixtureSlidingWindow = 8;
 constexpr int kPrefillChunkSize = 8;     // Equals sliding_window to cross a chunk boundary.
+// Chunk sizes exercised by the chunked-prefill parity sweep. 1, 3, 5 and 13 are
+// not aligned with the sliding window 8, so every window boundary is crossed
+// at a different offset and the masked/sliced sliding-attention paths of the
+// 20-token prompt are all taken.
+const std::array<int, 5> kChunkSizes = {1, 3, 5, 8, 13};
 constexpr int kMaxRequestSteps = 4096;
 constexpr float kMaxAbsLogitDelta = 0.05f;
 constexpr double kMinCosine = 0.99;
 // A bf16 compute path cannot reliably resolve greedy steps whose golden top1-top2
 // margin is below its logit noise floor (see bf16_tolerance in golden.json).
-// Steps at or above this margin must match the golden token exactly; smaller
-// margins are treated as ties that only require the logits to stay consistent.
+// Steps at or above this margin must match the golden token exactly; below it a
+// step may be a tolerated tie only when ALL of the following hold:
+//   (a) golden margin < 0.06 (this threshold),
+//   (b) our own logit gap between our argmax and the golden token <= 0.02,
+//   (c) tolerated ties <= 25% of the greedy steps (<= 5 of 20),
+// plus our argmax logit must stay within 0.05 of golden greedy_step_argmax_logit
+// on every step.
 constexpr float kGreedyMarginThreshold = 0.06f;
+constexpr float kMaxTieLogitGap = 0.02f;
+constexpr float kMaxStepArgmaxLogitDelta = 0.05f;
+// Last-token hidden states are BF16 residual streams; golden max|h| grows from
+// 2.5 (embed) to ~10 (layer 7), so one bf16 ULP of the residual scale is
+// 0.0156..0.0625. The residual add rounds the whole stream to bf16 once per
+// layer, so a few ULPs of that scale accumulate against the fp32 numpy
+// reference (which only rounds at its emulated points): measured on the fixture
+// 0.007 (embed) .. 0.14 (layer 2) .. up to ~0.2 (layer 7). The bound is
+// therefore kHiddenMaxUlps bf16 ULPs at the tensor's own max magnitude plus a
+// cosine bound on direction, not a flat absolute value.
+// Measured worst on the fixture is layer_7: 0.70 abs = 11.2 ULP, cosine 0.99875,
+// i.e. exactly the drift the final logits show (cosine 0.9988), so the bound is
+// 16 ULP and cosine 0.998. The per-layer growth (embed 0.5 -> layer_2 4.3 ->
+// layer_5 6.5 -> layer_7 11.2 ULP) is the bf16 residual stream accumulating one
+// rounding step per layer, not a per-layer defect.
+constexpr double kHiddenMaxUlps = 16.0;
+constexpr double kHiddenMinCosine = 0.998;
+// The fixture must not retain more than this outside the per-session KV cache.
+constexpr size_t kMaxRetainedBytes = 64ull * 1024ull * 1024ull;
+// Persistent execution-slot workspace that survives the last session (hidden,
+// normed, qkv, mask and KV workspace grown to the 20-token prompt).
+constexpr size_t kMaxWorkspaceResidueBytes = 16ull * 1024ull * 1024ull;
 
 void expect(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -334,7 +373,24 @@ struct GoldenFixture {
     Tokens greedyGenerated;
     Tokens greedyAll;
     std::vector<float> greedyStepMargin;
+    std::vector<float> greedyStepArgmaxLogit;
+    // Top-2 token ids per greedy step: [0] is the golden argmax, [1] the runner-up.
+    std::vector<std::array<int, 2>> greedyStepTop2;
     std::vector<float> logitsLastFull;
+    // Last-token hidden states: [0] = post embed norm, [1 + layer] = after that
+    // decoder layer's residual, [numLayers + 1] = after the final weighted norm.
+    std::vector<std::vector<float>> hiddenLast;
+    // checks.window: perturbing one prompt position must stay invisible to the
+    // sliding layers that cannot see it yet, and reach the rest.
+    struct WindowCheck {
+        int perturbedPosition = -1;
+        int perturbedTokenId = -1;
+        // Per-layer |delta| of the last-token hidden state recorded by the
+        // reference, plus the layer sets it derived from those deltas.
+        std::vector<float> goldenDeltaLastToken;
+        std::vector<int> unchangedLayers;
+        std::vector<int> changedLayers;
+    } window;
 };
 
 GoldenFixture load_golden(const std::string& path) {
@@ -354,6 +410,12 @@ GoldenFixture load_golden(const std::string& path) {
                                          "logits_last_full")) {
         golden.logitsLastFull.push_back(static_cast<float>(value));
     }
+    // Meta first: the hidden-state table is indexed by num_hidden_layers.
+    const JsonValue& meta = json_member(root, "meta", "root");
+    golden.vocabSize = static_cast<int>(json_number(meta, "vocab_size", "meta"));
+    golden.hiddenSize = static_cast<int>(json_number(meta, "hidden_size", "meta"));
+    golden.numLayers = static_cast<int>(json_number(meta, "num_hidden_layers", "meta"));
+    golden.slidingWindow = static_cast<int>(json_number(meta, "sliding_window", "meta"));
     if (const JsonValue* all = root.Find("greedy_all_token_ids")) {
         golden.greedyAll = json_token_list(*all, "greedy_all_token_ids");
     }
@@ -362,11 +424,86 @@ GoldenFixture load_golden(const std::string& path) {
             golden.greedyStepMargin.push_back(static_cast<float>(value));
         }
     }
-    const JsonValue& meta = json_member(root, "meta", "root");
-    golden.vocabSize = static_cast<int>(json_number(meta, "vocab_size", "meta"));
-    golden.hiddenSize = static_cast<int>(json_number(meta, "hidden_size", "meta"));
-    golden.numLayers = static_cast<int>(json_number(meta, "num_hidden_layers", "meta"));
-    golden.slidingWindow = static_cast<int>(json_number(meta, "sliding_window", "meta"));
+    if (const JsonValue* argmax = root.Find("greedy_step_argmax_logit")) {
+        for (double value : json_number_list(*argmax, "greedy_step_argmax_logit")) {
+            golden.greedyStepArgmaxLogit.push_back(static_cast<float>(value));
+        }
+    }
+    if (const JsonValue* top2 = root.Find("greedy_step_top2_ids")) {
+        if (top2->kind != JsonValue::Kind::Array) {
+            throw std::runtime_error("golden.json: 'greedy_step_top2_ids' is not an array");
+        }
+        for (size_t i = 0; i < top2->array.size(); ++i) {
+            const std::string label = "greedy_step_top2_ids[" + std::to_string(i) + "]";
+            const Tokens ids = json_token_list(top2->array[i], label);
+            if (ids.size() != 2) {
+                throw std::runtime_error("golden.json: '" + label + "' is not a top-2 pair");
+            }
+            golden.greedyStepTop2.push_back({ids[0], ids[1]});
+        }
+    }
+    if (const JsonValue* hidden = root.Find("hidden")) {
+        if (hidden->kind != JsonValue::Kind::Object) {
+            throw std::runtime_error("golden.json: 'hidden' is not an object");
+        }
+        golden.hiddenLast.resize(static_cast<size_t>(golden.numLayers) + 2);
+        const std::pair<std::string, size_t> keys[] = {
+            {"embed_last", 0},
+            {"final_norm_last", static_cast<size_t>(golden.numLayers) + 1},
+        };
+        for (const auto& [key, index] : keys) {
+            const JsonValue& values = json_member(*hidden, key, "hidden");
+            for (double value : json_number_list(values, "hidden." + key)) {
+                golden.hiddenLast[index].push_back(static_cast<float>(value));
+            }
+        }
+        for (int layer = 0; layer < golden.numLayers; ++layer) {
+            const std::string key = "layer_" + std::to_string(layer) + "_last";
+            const JsonValue& values = json_member(*hidden, key, "hidden");
+            for (double value : json_number_list(values, "hidden." + key)) {
+                golden.hiddenLast[static_cast<size_t>(layer) + 1].push_back(
+                    static_cast<float>(value));
+            }
+        }
+    }
+    if (const JsonValue* checks = root.Find("checks")) {
+        if (const JsonValue* window = checks->Find("window")) {
+            golden.window.perturbedPosition =
+                static_cast<int>(json_number(*window, "perturbed_position", "checks.window"));
+            golden.window.perturbedTokenId =
+                static_cast<int>(json_number(*window, "perturbed_token_id", "checks.window"));
+            const JsonValue& deltas =
+                json_member(*window, "max_abs_delta_last_token", "checks.window");
+            golden.window.goldenDeltaLastToken.assign(
+                static_cast<size_t>(golden.numLayers), 0.0f);
+            for (int layer = 0; layer < golden.numLayers; ++layer) {
+                const std::string key = "layer_" + std::to_string(layer);
+                golden.window.goldenDeltaLastToken[static_cast<size_t>(layer)] =
+                    static_cast<float>(json_number(deltas, key, "checks.window.max_abs_delta_last_token"));
+            }
+            auto parse_layers = [&](const char* key, std::vector<int>& out) {
+                const JsonValue& list = json_member(*window, key, "checks.window");
+                if (list.kind != JsonValue::Kind::Array) {
+                    throw std::runtime_error(std::string("golden.json: checks.window.") + key +
+                                             " is not an array");
+                }
+                for (const JsonValue& entry : list.array) {
+                    if (entry.kind != JsonValue::Kind::String) {
+                        throw std::runtime_error(std::string("golden.json: checks.window.") + key +
+                                                 " holds a non-string entry");
+                    }
+                    const std::string prefix = "layer_";
+                    if (entry.text.rfind(prefix, 0) != 0) {
+                        throw std::runtime_error(std::string("golden.json: checks.window.") + key +
+                                                 " holds an unexpected layer name");
+                    }
+                    out.push_back(std::stoi(entry.text.substr(prefix.size())));
+                }
+            };
+            parse_layers("unchanged_layers", golden.window.unchangedLayers);
+            parse_layers("changed_layers", golden.window.changedLayers);
+        }
+    }
     return golden;
 }
 
@@ -393,6 +530,47 @@ void validate_golden(const GoldenFixture& golden) {
     expect(golden.greedyStepMargin.empty() ||
                golden.greedyStepMargin.size() == golden.greedyGenerated.size(),
            "golden.json greedy_step_margin does not cover every greedy step");
+    expect(golden.greedyStepArgmaxLogit.size() == golden.greedyGenerated.size(),
+           "golden.json greedy_step_argmax_logit does not cover every greedy step");
+    expect(golden.greedyStepTop2.size() == golden.greedyGenerated.size(),
+           "golden.json greedy_step_top2_ids does not cover every greedy step");
+    for (size_t i = 0; i < golden.greedyStepTop2.size(); ++i) {
+        const auto& pair = golden.greedyStepTop2[i];
+        expect(pair[0] == golden.greedyGenerated[i],
+               "golden.json greedy_step_top2_ids[" + std::to_string(i) +
+                   "] does not lead with the golden greedy token");
+        expect(pair[1] >= 0 && pair[1] < golden.vocabSize,
+               "golden.json greedy_step_top2_ids holds an out-of-vocabulary runner-up");
+    }
+    expect(golden.hiddenLast.size() == static_cast<size_t>(golden.numLayers) + 2,
+           "golden.json hidden.* was not loaded for every layer");
+    for (size_t i = 0; i < golden.hiddenLast.size(); ++i) {
+        expect(golden.hiddenLast[i].size() == static_cast<size_t>(golden.hiddenSize),
+               "golden.json hidden[" + std::to_string(i) + "] does not span the hidden size");
+    }
+    // checks.window is optional, but when present it must describe this fixture.
+    if (golden.window.perturbedPosition >= 0) {
+        expect(golden.window.perturbedPosition < static_cast<int>(golden.promptIds.size()),
+               "golden.json checks.window perturbs a position outside the prompt");
+        expect(golden.window.perturbedTokenId >= 0 &&
+                   golden.window.perturbedTokenId < golden.vocabSize,
+               "golden.json checks.window perturbs to an out-of-vocabulary token");
+        expect(golden.window.goldenDeltaLastToken.size() ==
+                   static_cast<size_t>(golden.numLayers),
+               "golden.json checks.window does not record a delta per layer");
+        expect(!golden.window.unchangedLayers.empty() && !golden.window.changedLayers.empty(),
+               "golden.json checks.window does not split the layers into unchanged and changed");
+        for (int layer : golden.window.unchangedLayers) {
+            expect(layer >= 0 && layer < golden.numLayers &&
+                       golden.window.goldenDeltaLastToken[static_cast<size_t>(layer)] == 0.0f,
+                   "golden.json checks.window lists a changed layer as unchanged");
+        }
+        for (int layer : golden.window.changedLayers) {
+            expect(layer >= 0 && layer < golden.numLayers &&
+                       golden.window.goldenDeltaLastToken[static_cast<size_t>(layer)] > 0.0f,
+                   "golden.json checks.window lists an unchanged layer as changed");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +745,96 @@ Tokens run_greedy_request(const std::shared_ptr<SessionState>& session, const To
     return generated;
 }
 
+// --- Test-only hidden-state capture -------------------------------------------------
+// MuseGlimmerBnb4Backend::SetDebugHiddenCapture installs a process-wide function
+// pointer that the backend invokes (after draining the queue) with the last-row
+// BF16 hidden state as "embed", "layer_<i>" and "final_norm". It is null in
+// production, where each capture point is a predictable null check.
+struct HiddenCapture {
+    std::map<std::string, std::vector<float>> states;
+
+    static void Callback(void* user, Context& ctx, const char* name, const void* data,
+                         size_t count) {
+        auto* self = static_cast<HiddenCapture*>(user);
+        std::vector<sycl::ext::oneapi::bfloat16> host(count);
+        ctx.memcpy_d2h(host.data(), data, count * sizeof(host[0]));
+        std::vector<float> values(count);
+        for (size_t i = 0; i < count; ++i) {
+            values[i] = static_cast<float>(host[i]);
+        }
+        self->states[name] = std::move(values);
+    }
+};
+
+struct ScopedHiddenCapture {
+    explicit ScopedHiddenCapture(HiddenCapture& capture) {
+        MuseGlimmerBnb4Backend::SetDebugHiddenCapture(&HiddenCapture::Callback, &capture);
+    }
+    ~ScopedHiddenCapture() { MuseGlimmerBnb4Backend::SetDebugHiddenCapture(nullptr, nullptr); }
+    ScopedHiddenCapture(const ScopedHiddenCapture&) = delete;
+    ScopedHiddenCapture& operator=(const ScopedHiddenCapture&) = delete;
+};
+
+// bf16 ULP of a finite value: 2^(exponent - 7) with 7 explicit mantissa bits.
+double bf16_ulp(float value) {
+    const float magnitude = std::fabs(value);
+    if (!(magnitude > 0.0f)) return std::ldexp(1.0f, -133);
+    int exponent = 0;
+    std::frexp(magnitude, &exponent);  // magnitude = m * 2^exponent, m in [0.5, 1)
+    return std::ldexp(1.0, exponent - 1 - 7);
+}
+
+struct HiddenDiff {
+    float maxAbsDiff = 0.0f;
+    double maxUlps = 0.0;
+    double cosine = 0.0;
+};
+
+HiddenDiff compare_hidden(const std::vector<float>& actual,
+                          const std::vector<float>& expected,
+                          const std::string& label) {
+    expect(actual.size() == expected.size(),
+           label + ": size " + std::to_string(actual.size()) + " != " +
+               std::to_string(expected.size()));
+    HiddenDiff result;
+    double maxAbsExpected = 0.0;
+    double dot = 0.0;
+    double normActual = 0.0;
+    double normExpected = 0.0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double a = static_cast<double>(actual[i]);
+        const double e = static_cast<double>(expected[i]);
+        const double absDiff = std::fabs(a - e);
+        result.maxAbsDiff = std::max(result.maxAbsDiff, static_cast<float>(absDiff));
+        maxAbsExpected = std::max(maxAbsExpected, std::fabs(e));
+        dot += a * e;
+        normActual += a * a;
+        normExpected += e * e;
+    }
+    // bf16 ULPs at the residual scale of this tensor (near-zero elements are
+    // divided by the same scale, since the rounding error is set by the
+    // magnitude of the whole residual stream, not by the element itself).
+    result.maxUlps = result.maxAbsDiff / bf16_ulp(static_cast<float>(maxAbsExpected));
+    result.cosine =
+        (normActual > 0.0 && normExpected > 0.0) ? dot / std::sqrt(normActual * normExpected) : 0.0;
+    return result;
+}
+
+float max_abs_difference(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        worst = std::max(worst, std::fabs(a[i] - b[i]));
+    }
+    return worst;
+}
+
+std::string hidden_state_key(size_t index, size_t total) {
+    if (index == 0) return "embed";
+    if (index + 1 == total) return "final_norm";
+    return "layer_" + std::to_string(index - 1);
+}
+
 void run_tests(const std::string& modelDirectory, const std::string& goldenPath) {
     const GoldenFixture golden = load_golden(goldenPath);
     validate_golden(golden);
@@ -577,7 +845,9 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     std::cout << "[INFO] Device: " << runtime->DeviceName() << std::endl;
     ModelOptions options;
     options.maxSequenceLength = kCapacity;
-    options.maxSessions = 2;
+    // Up to 8 sessions: the decode-batch checks hold several same-state copies
+    // at once (batch rows plus single-row references).
+    options.maxSessions = 8;
     test_reject_quantized_load(runtime, modelDirectory, options);
 
     std::cout << "[RUN] Load Muse Glimmer 1.5 NF4 shared model" << std::endl;
@@ -617,21 +887,38 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     std::vector<float> logits = promptLogits;
     size_t strictMatches = 0;
     size_t toleratedTies = 0;
+    float worstStepArgmaxDelta = 0.0f;
+    const size_t greedySteps = golden.greedyGenerated.size();
+    // (c) No more than 25% of the steps may be tolerated ties (<= 5 of 20).
+    const size_t maxToleratedTies = greedySteps / 4;
     for (size_t i = 0; i < golden.greedyGenerated.size(); ++i) {
         const int next = argmax(logits);
+        const float ourArgmaxLogit = logits[static_cast<size_t>(next)];
         const float margin = i < golden.greedyStepMargin.size() ? golden.greedyStepMargin[i] : 0.0f;
+        if (i < golden.greedyStepArgmaxLogit.size()) {
+            const float argmaxDelta = std::fabs(ourArgmaxLogit - golden.greedyStepArgmaxLogit[i]);
+            worstStepArgmaxDelta = std::max(worstStepArgmaxDelta, argmaxDelta);
+            expect(argmaxDelta <= kMaxStepArgmaxLogitDelta,
+                   "Greedy step " + std::to_string(i) + " argmax logit drifted by " +
+                       std::to_string(argmaxDelta) + " (limit " +
+                       std::to_string(kMaxStepArgmaxLogitDelta) + ")");
+        }
         if (next == golden.greedyGenerated[i]) {
             ++strictMatches;
         } else if (margin < kGreedyMarginThreshold) {
-            // A tie inside the bf16 noise floor: accept it only while our logits
-            // still do not strongly contradict the golden token.
-            const float marginInOurLogits =
-                logits[static_cast<size_t>(next)] - logits[static_cast<size_t>(golden.greedyGenerated[i])];
+            // A tie inside the bf16 noise floor. (a) the golden margin must be
+            // below kGreedyMarginThreshold (checked by this branch), (b) our own
+            // gap between our argmax and the golden token must be <= 0.02.
+            const float gapInOurLogits =
+                ourArgmaxLogit - logits[static_cast<size_t>(golden.greedyGenerated[i])];
             std::cout << "[INFO] Greedy step " << i << " resolved a small golden margin (" << margin
                       << "): golden " << golden.greedyGenerated[i] << ", got " << next
-                      << " (logit delta " << std::setprecision(4) << marginInOurLogits << ")" << std::endl;
-            expect(marginInOurLogits <= kGreedyMarginThreshold,
-                   "Greedy token " + std::to_string(i) + " contradicts the golden token by more than the tie allowance");
+                      << " (our logit gap " << std::setprecision(4) << gapInOurLogits << ")"
+                      << std::endl;
+            expect(gapInOurLogits <= kMaxTieLogitGap,
+                   "Greedy token " + std::to_string(i) + " contradicts the golden token by " +
+                       std::to_string(gapInOurLogits) + " (> " + std::to_string(kMaxTieLogitGap) +
+                       ")");
             ++toleratedTies;
         } else {
             expect(false, "Greedy token " + std::to_string(i) + " differs at a decisive golden margin (" +
@@ -645,11 +932,16 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         }
     }
     std::cout << "[INFO] Greedy steps: strict matches=" << strictMatches << ", tolerated ties=" << toleratedTies
-              << ", total=" << golden.greedyGenerated.size() << std::endl;
+              << " (limit " << maxToleratedTies << "), total=" << golden.greedyGenerated.size()
+              << ", worst |argmax logit - golden|=" << std::fixed << std::setprecision(6)
+              << worstStepArgmaxDelta << std::endl;
     expect(golden.greedyStepMargin.empty() || strictMatches + toleratedTies == golden.greedyGenerated.size(),
            "Greedy generation produced an unexpected token count");
     expect(golden.greedyStepMargin.empty() || strictMatches > 0,
            "Greedy generation matched no decisive golden token");
+    expect(toleratedTies <= maxToleratedTies,
+           "Tolerated greedy ties (" + std::to_string(toleratedTies) +
+               ") exceed 25% of the steps (" + std::to_string(maxToleratedTies) + ")");
     if (!golden.greedyAll.empty()) {
         Tokens expectedAll = golden.promptIds;
         expectedAll.insert(expectedAll.end(), golden.greedyGenerated.begin(), golden.greedyGenerated.end());
@@ -676,22 +968,82 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     expect(model->ActiveSessions() == 1 && runtime->Memory().currentBytes == beforeSecond,
            "Releasing the second session did not reclaim exactly its cache");
 
-    std::cout << "[RUN] Chunked prefill matches the single-shot prompt logits" << std::endl;
-    const size_t chunk = std::min<size_t>(kPrefillChunkSize, golden.promptIds.size() / 2);
-    expect(chunk > 0, "golden.json prompt is too short for a chunked prefill check");
-    forward(session, Tokens(golden.promptIds.begin(), golden.promptIds.begin() + chunk),
-            "Chunked prefill first chunk");
-    const auto chunkedLogits = forward(
-        session, Tokens(golden.promptIds.begin() + chunk, golden.promptIds.end()),
-        "Chunked prefill remainder");
-    const LogitParity chunked = compare_logits(chunkedLogits, promptLogits);
-    std::cout << "[INFO] Chunked prefill vs single-shot prompt logits: max_abs_diff=" << std::fixed
-              << std::setprecision(6) << chunked.maxAbsDiff << ", cosine=" << chunked.cosine
-              << ", argmax=" << chunked.actualTop1 << " (single-shot " << chunked.expectedTop1
-              << ")" << std::endl;
-    expect(chunked.maxAbsDiff <= kMaxAbsLogitDelta,
-           "Chunked prefill deviates from the single-shot prompt logits by more than 0.05");
-    expect(chunked.actualTop1 == chunked.expectedTop1, "Chunked prefill changed the argmax token");
+    std::cout << "[RUN] Chunked prefill sizes {1,3,5,8,13} match the single-shot prompt logits"
+              << std::endl;
+    for (const int chunkSize : kChunkSizes) {
+        session->Reset();
+        expect(golden.promptIds.size() > 1, "golden.json prompt is too short for a chunked prefill check");
+        std::vector<float> chunkedLogits;
+        size_t issued = 0;
+        while (issued < golden.promptIds.size()) {
+            const size_t take =
+                std::min(static_cast<size_t>(chunkSize), golden.promptIds.size() - issued);
+            const Tokens piece(golden.promptIds.begin() + static_cast<std::ptrdiff_t>(issued),
+                               golden.promptIds.begin() + static_cast<std::ptrdiff_t>(issued + take));
+            chunkedLogits = forward(session, piece, "Chunked prefill size " +
+                                                        std::to_string(chunkSize) + " chunk " +
+                                                        std::to_string(issued));
+            issued += take;
+        }
+        expect(session->ContextLength() == static_cast<int>(golden.promptIds.size()),
+               "Chunked prefill size " + std::to_string(chunkSize) +
+                   " left the wrong context length");
+        const LogitParity chunked = compare_logits(chunkedLogits, promptLogits);
+        std::cout << "[INFO] Chunked prefill chunk=" << chunkSize
+                  << " vs single-shot prompt logits: max_abs_diff=" << std::fixed
+                  << std::setprecision(6) << chunked.maxAbsDiff << ", cosine=" << chunked.cosine
+                  << ", argmax=" << chunked.actualTop1 << " (single-shot " << chunked.expectedTop1
+                  << ")" << std::endl;
+        expect(chunked.maxAbsDiff <= kMaxAbsLogitDelta,
+               "Chunked prefill size " + std::to_string(chunkSize) +
+                   " deviates from the single-shot prompt logits by more than 0.05");
+        expect(chunked.actualTop1 == chunked.expectedTop1,
+               "Chunked prefill size " + std::to_string(chunkSize) + " changed the argmax token");
+    }
+    session->Reset();
+
+    std::cout << "[RUN] Truncate rewinds and replays bit-identical logits" << std::endl;
+    session->Reset();
+    const auto truncateBaseline = forward(session, golden.promptIds, "Truncate baseline prefill");
+    expect_identical(truncateBaseline, promptLogits, "Truncate baseline prefill");
+    // Cut inside the prompt so the replayed tail crosses the sliding window.
+    const int cut = static_cast<int>(golden.promptIds.size()) - kFixtureSlidingWindow;
+    expect(cut > 0 && cut < static_cast<int>(golden.promptIds.size()),
+           "golden.json prompt is too short for the truncate check");
+    const int restored = session->Truncate(cut);
+    expect(restored == cut && session->ContextLength() == cut,
+           "Truncate(" + std::to_string(cut) + ") did not restore the requested length");
+    const Tokens tail(golden.promptIds.begin() + cut, golden.promptIds.end());
+    const auto replayTail = forward(session, tail, "Truncate tail replay");
+    expect(session->ContextLength() == static_cast<int>(golden.promptIds.size()),
+           "Truncate tail replay left the wrong context length");
+    // A 20-row prefill and a 12+8 chunked prefill differ by the GEMM row-tiling
+    // bf16 noise (measured ~0.004 on the logits), so the replayed tail is
+    // compared two ways:
+    //   1. against the single-shot baseline within the prompt-logit tolerance,
+    //   2. bit-for-bit against a fresh 12+8 chunked prefill of the same prompt,
+    //      which is exactly what the truncate path must reproduce.
+    const LogitParity tailParity = compare_logits(replayTail, truncateBaseline);
+    std::cout << "[INFO] Truncate(" << cut << ") tail replay vs single-shot prefill: max_abs_diff="
+              << std::fixed << std::setprecision(6) << tailParity.maxAbsDiff
+              << ", cosine=" << tailParity.cosine << ", argmax=" << tailParity.actualTop1
+              << " (single-shot " << tailParity.expectedTop1 << ")" << std::endl;
+    expect(tailParity.maxAbsDiff <= kMaxAbsLogitDelta,
+           "Truncate tail replay deviates from the single-shot prefill by more than 0.05");
+    expect(tailParity.actualTop1 == tailParity.expectedTop1,
+           "Truncate tail replay changed the argmax token");
+    session->Reset();
+    const Tokens head(golden.promptIds.begin(), golden.promptIds.begin() + cut);
+    (void)forward(session, head, "Chunked 12 reference head");
+    const auto chunkedTail = forward(session, tail, "Chunked 12 reference tail");
+    expect_identical(replayTail, chunkedTail,
+                     "Truncate(" + std::to_string(cut) + ") tail replay vs 12+8 chunked prefill");
+    session->Reset();
+    // Truncate to zero must behave like a full rewind.
+    expect(session->Truncate(0) == 0 && session->ContextLength() == 0,
+           "Truncate(0) did not empty the session");
+    const auto replayZero = forward(session, golden.promptIds, "Truncate(0) full replay");
+    expect_identical(replayZero, truncateBaseline, "Truncate(0) full replay");
     session->Reset();
 
     std::cout << "[RUN] Greedy RequestState generation with chunked prefill matches the golden tokens"
@@ -724,11 +1076,201 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     expect(golden.greedyStepMargin.empty() || requestMatches > 0,
            "Request greedy matched no golden token");
 
+    // --- Hidden states after every layer against golden.hidden.* ------------
+    std::cout << "[RUN] Hidden states after every layer match golden.json hidden.*" << std::endl;
+    session->Reset();
+    HiddenCapture baselineHidden;
+    {
+        ScopedHiddenCapture capture(baselineHidden);
+        (void)forward(session, golden.promptIds, "Hidden capture prefill");
+    }
+    const size_t expectedStates = static_cast<size_t>(golden.numLayers) + 2;
+    expect(baselineHidden.states.size() == expectedStates,
+           "Hidden capture reported " + std::to_string(baselineHidden.states.size()) +
+               " states instead of " + std::to_string(expectedStates));
+    float worstHiddenDiff = 0.0f;
+    double worstHiddenUlps = 0.0;
+    double worstHiddenCosine = 1.0;
+    for (size_t index = 0; index < golden.hiddenLast.size(); ++index) {
+        const std::string key = hidden_state_key(index, golden.hiddenLast.size());
+        const auto it = baselineHidden.states.find(key);
+        expect(it != baselineHidden.states.end(), "Hidden capture missed state '" + key + "'");
+        const HiddenDiff diff =
+            compare_hidden(it->second, golden.hiddenLast[index], "Hidden state '" + key + "'");
+        worstHiddenDiff = std::max(worstHiddenDiff, diff.maxAbsDiff);
+        worstHiddenUlps = std::max(worstHiddenUlps, diff.maxUlps);
+        worstHiddenCosine = std::min(worstHiddenCosine, diff.cosine);
+        std::cout << "[INFO] Hidden " << key << ": max_abs_diff=" << std::fixed
+                  << std::setprecision(6) << diff.maxAbsDiff << ", max_ulps=" << std::setprecision(2)
+                  << diff.maxUlps << ", cosine=" << std::setprecision(6) << diff.cosine
+                  << std::endl;
+        expect(diff.maxUlps <= kHiddenMaxUlps,
+               "Hidden state '" + key + "' deviates from golden by " + std::to_string(diff.maxUlps) +
+                   " bf16 ULPs (> " + std::to_string(kHiddenMaxUlps) + ")");
+        expect(diff.cosine >= kHiddenMinCosine,
+               "Hidden state '" + key + "' cosine " + std::to_string(diff.cosine) + " < " +
+                   std::to_string(kHiddenMinCosine));
+    }
+    std::cout << "[INFO] Hidden states worst: max_abs_diff=" << std::fixed << std::setprecision(6)
+              << worstHiddenDiff << ", max_ulps=" << std::setprecision(2) << worstHiddenUlps
+              << ", min cosine=" << std::setprecision(6) << worstHiddenCosine << std::endl;
+    session->Reset();
+
+    // --- checks.window: a perturbed early token must not reach the sliding
+    // layers at the last position, and must reach the full-attention ones ------
+    if (golden.window.perturbedPosition >= 0) {
+        std::cout << "[RUN] checks.window: perturbing prompt position "
+                  << golden.window.perturbedPosition << " with token "
+                  << golden.window.perturbedTokenId << std::endl;
+        Tokens perturbed = golden.promptIds;
+        perturbed[static_cast<size_t>(golden.window.perturbedPosition)] =
+            golden.window.perturbedTokenId;
+        HiddenCapture changedHidden;
+        {
+            ScopedHiddenCapture capture(changedHidden);
+            session->Reset();
+            (void)forward(session, perturbed, "Window perturbed prefill");
+            session->Reset();
+        }
+        const float embedDelta =
+            max_abs_difference(baselineHidden.states.at("embed"), changedHidden.states.at("embed"));
+        expect(embedDelta == 0.0f,
+               "The perturbed prompt position changed the last-token embedding input");
+        for (int layer = 0; layer < golden.numLayers; ++layer) {
+            const std::string key = "layer_" + std::to_string(layer);
+            const float delta = max_abs_difference(baselineHidden.states.at(key),
+                                                   changedHidden.states.at(key));
+            const float goldenDelta = golden.window.goldenDeltaLastToken[static_cast<size_t>(layer)];
+            const bool shouldBeUnchanged =
+                std::find(golden.window.unchangedLayers.begin(),
+                          golden.window.unchangedLayers.end(), layer) !=
+                golden.window.unchangedLayers.end();
+            std::cout << "[INFO] Window layer " << layer << ": |delta|=" << std::fixed
+                      << std::setprecision(6) << delta << " (golden " << goldenDelta << "), "
+                      << (shouldBeUnchanged ? "unchanged" : "changed") << std::endl;
+            if (shouldBeUnchanged) {
+                expect(delta == 0.0f,
+                       "Window check: layer " + std::to_string(layer) +
+                           " saw a token outside its sliding window (delta " +
+                           std::to_string(delta) + ")");
+            } else {
+                expect(delta > 0.0f,
+                       "Window check: layer " + std::to_string(layer) +
+                           " did not change after the perturbation");
+            }
+        }
+    }
+
+    // --- Decode batch B=2..4 against single-row decode ------------------------
+    std::cout << "[RUN] Decode batch B=2..4 matches single-row decode and keeps positions" << std::endl;
+    const int batchTokenA = golden.greedyGenerated.empty() ? 0 : golden.greedyGenerated[0];
+    const int batchTokenB = golden.greedyGenerated.size() > 1 ? golden.greedyGenerated[1]
+                                                              : batchTokenA;
+    auto prefilled = [&](const Tokens& prompt, const std::string& label) {
+        auto created = model->CreateSession();
+        (void)forward(created, prompt, label);
+        return created;
+    };
+    session->Reset();
+
+    // (a) Same prompt, same length: every batch row is bit-identical to a
+    // single-row Forward on an identical copy of the session state.
+    for (int batchSize = 2; batchSize <= 4; ++batchSize) {
+        std::vector<std::shared_ptr<SessionState>> rows;
+        for (int row = 0; row < batchSize; ++row) {
+            rows.push_back(prefilled(golden.promptIds, "Batch prefill"));
+        }
+        auto reference = prefilled(golden.promptIds, "Batch reference prefill");
+        const auto singleRow = reference->ForwardLogits({batchTokenA});
+        const std::vector<int> tokens(static_cast<size_t>(batchSize), batchTokenA);
+        const auto batchRows = SessionState::ForwardDecodeBatchLogits(rows, tokens);
+        expect(batchRows.size() == static_cast<size_t>(batchSize),
+               "Decode batch B=" + std::to_string(batchSize) + " returned " +
+                   std::to_string(batchRows.size()) + " rows");
+        for (int row = 0; row < batchSize; ++row) {
+            expect_identical(batchRows[static_cast<size_t>(row)], singleRow,
+                             "Decode batch B=" + std::to_string(batchSize) + " row " +
+                                 std::to_string(row));
+            expect(rows[static_cast<size_t>(row)]->ContextLength() ==
+                       static_cast<int>(golden.promptIds.size()) + 1,
+                   "Decode batch B=" + std::to_string(batchSize) + " row " +
+                       std::to_string(row) + " advanced the wrong context length");
+        }
+        std::cout << "[INFO] Decode batch B=" << batchSize
+                  << " matches single-row decode bit-for-bit" << std::endl;
+    }
+
+    // (b) Mixed context lengths (20 and 5 tokens): per-row start position,
+    // sliding window and attention gate must follow each row's own cache.
+    {
+        Tokens shortPrompt(golden.promptIds.begin(), golden.promptIds.begin() + 5);
+        auto longRow = prefilled(golden.promptIds, "Mixed batch long prefill");
+        auto shortRow = prefilled(shortPrompt, "Mixed batch short prefill");
+        auto longReference = prefilled(golden.promptIds, "Mixed batch long reference");
+        auto shortReference = prefilled(shortPrompt, "Mixed batch short reference");
+        const auto longSingle = longReference->ForwardLogits({batchTokenA});
+        const auto shortSingle = shortReference->ForwardLogits({batchTokenB});
+        const auto mixedRows =
+            SessionState::ForwardDecodeBatchLogits({longRow, shortRow}, {batchTokenA, batchTokenB});
+        expect(mixedRows.size() == 2, "Mixed-length decode batch did not return two rows");
+        expect_identical(mixedRows[0], longSingle, "Mixed-length batch row 0 (20 tokens)");
+        expect_identical(mixedRows[1], shortSingle, "Mixed-length batch row 1 (5 tokens)");
+        expect(longRow->ContextLength() == static_cast<int>(golden.promptIds.size()) + 1,
+               "Mixed-length batch advanced the 20-token row to the wrong position");
+        expect(shortRow->ContextLength() == static_cast<int>(shortPrompt.size()) + 1,
+               "Mixed-length batch advanced the 5-token row to the wrong position");
+        std::cout << "[INFO] Mixed-length decode batch (20/5 tokens) matches single-row decode "
+                     "bit-for-bit"
+                  << std::endl;
+
+        // (c) A single-row step right after the batch continues from the
+        // advanced positions.
+        const auto longContinuation = longRow->ForwardLogits({batchTokenB});
+        const auto shortContinuation = shortRow->ForwardLogits({batchTokenA});
+        auto longSequential = prefilled(golden.promptIds, "Mixed continuation reference");
+        (void)longSequential->ForwardLogits({batchTokenA});
+        const auto longSequentialLogits = longSequential->ForwardLogits({batchTokenB});
+        auto shortSequential = prefilled(shortPrompt, "Mixed continuation reference");
+        (void)shortSequential->ForwardLogits({batchTokenB});
+        const auto shortSequentialLogits = shortSequential->ForwardLogits({batchTokenA});
+        expect_identical(longContinuation, longSequentialLogits,
+                         "Decode after batch, 20-token row continuation");
+        expect_identical(shortContinuation, shortSequentialLogits,
+                         "Decode after batch, 5-token row continuation");
+        expect(longRow->ContextLength() == static_cast<int>(golden.promptIds.size()) + 2 &&
+                   shortRow->ContextLength() == static_cast<int>(shortPrompt.size()) + 2,
+               "A single-row step after the batch advanced the wrong positions");
+        std::cout << "[INFO] Single-row steps after the batch continue bit-identically" << std::endl;
+        longSequential.reset();
+        shortSequential.reset();
+        longReference.reset();
+        shortReference.reset();
+        longRow.reset();
+        shortRow.reset();
+    }
+
+    // --- Memory ledger ---------------------------------------------------------
+    const size_t currentBytes = runtime->Memory().currentBytes;
+    expect(currentBytes >= session->CacheBytes(),
+           "Runtime ledger is smaller than the session KV cache");
+    const size_t retainedBytes = currentBytes - session->CacheBytes();
     std::cout << "[INFO] Retained model/workspace bytes="
-              << runtime->Memory().currentBytes - session->CacheBytes()
-              << ", bytes per session=" << session->CacheBytes() << std::endl;
+              << retainedBytes << ", bytes per session=" << session->CacheBytes() << std::endl;
+    expect(retainedBytes < kMaxRetainedBytes,
+           "Fixture retains " + std::to_string(retainedBytes) +
+               " bytes outside the session cache (> 64 MiB)");
     session.reset();
     expect(model->ActiveSessions() == 0, "Releasing the last session did not reset the active count");
+    const size_t afterRelease = runtime->Memory().currentBytes;
+    expect(afterRelease == retainedBytes,
+           "Releasing the session did not release its KV cache back to the retained footprint");
+    expect(afterRelease >= loadedBytes, "Releasing the session freed loaded model memory");
+    const size_t workspaceResidue = afterRelease - loadedBytes;
+    std::cout << "[INFO] After releasing the session: currentBytes - loadedBytes="
+              << workspaceResidue << " (persistent execution-slot workspace)" << std::endl;
+    expect(workspaceResidue < kMaxWorkspaceResidueBytes,
+           "Persistent workspace after releasing the session is " +
+               std::to_string(workspaceResidue) + " bytes");
 }
 
 std::string environment_value(const char* name) {

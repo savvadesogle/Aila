@@ -18,7 +18,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 ## CLI Flags & Environment Variables
 
-Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`. See [Environment_Variables.md](Environment_Variables.md) for the full registry.
+Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`. For `muse_glimmer_nf4`, PP (`--pp-devices` / `AILA_PP_DEVICES`) and PD (`--pd-prefill-devices` / `--pd-decode-devices`) are rejected at startup (`Muse Glimmer: pipeline parallel / PD disaggregation is not supported yet`); DP (`--dp-devices`) is allowed, but each worker loads the full model into VRAM (Muse text weights alone exceed one 16 GB A770, so PP support is a prerequisite for dual-A770 serving; see [MuseGlimmer_A770.md](MuseGlimmer_A770.md)). See [Environment_Variables.md](Environment_Variables.md) for the full registry.
 
 ### Pipeline Parallelism (`PP`, currently `qwen4exp_nf4` only)
 

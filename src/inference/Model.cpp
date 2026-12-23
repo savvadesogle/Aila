@@ -2527,6 +2527,19 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid)
             ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
+        // Muse Glimmer is a text-only backend: release the ~3.7 GB vision
+        // tower/adapter/projection weights so they never stay resident in VRAM.
+        if (muse) {
+            auto stats = loaded->weights->erase_with_prefix("model.vision_tower.");
+            auto adapter_stats = loaded->weights->erase_with_prefix("model.vision_adapter.");
+            auto proj_stats = loaded->weights->erase_with_prefix("model.vision_projection.");
+            const size_t released_count = stats.count + adapter_stats.count + proj_stats.count;
+            const size_t released_bytes = stats.bytes + adapter_stats.bytes + proj_stats.bytes;
+            if (released_count > 0) {
+                AILA_LOG_INFO("[MuseGlimmer] Released vision weights (%zu tensors, %.1f MB)",
+                              released_count, released_bytes / (1024.0 * 1024.0));
+            }
+        }
         // For Qwen4Exp, load the vision encoder before backend->load() so its
         // static NF4 weights (~230 MB) are included in current_allocated_bytes()
         // when Qwen4ExpLoader computes the expert cache budget.

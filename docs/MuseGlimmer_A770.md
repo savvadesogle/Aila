@@ -1,0 +1,58 @@
+# Muse Glimmer 1.5-30B on Intel Arc A770
+
+Aila includes a **text-only** `MuseGlimmerBnb4Backend` for the BNB NF4 **Muse Glimmer 1.5-30B** checkpoint (`--backend muse_glimmer_nf4`). This note documents the W2 integration state (dense NF4 text stack, shared-model sessions, engine/server wiring) and its limits on an Intel Arc A770 16 GB (DG2).
+
+## Architecture
+
+Muse Glimmer 1.5 is a **dense** (non-MoE) decoder stack quantized with bitsandbytes NF4 (double quant, BF16 compute dtype), untied BF16 embedding and `lm_head`, and BF16 norms:
+
+- **52 decoder layers** repeating `[S, S, S, F] × 13`: three `sliding_attention` layers (sliding window `2048`, RoPE `theta 500000`) followed by one `full_attention` layer (**NoPE**, `rope_theta = 0`).
+- **Gated GQA attention**: Q/K/V projection (`qkv_proj` fused), weightless QK-norm (ones vector), Q additionally scaled by `qk_scale_factor 3.87` (K is not scaled), separate `attn_gate_proj` whose `sigmoid(attn_gate)` multiplies the attention output before `o_proj`.
+- **Centered RMSNorm blocks**: input and pre-FFN norms use `rms_norm_eps 1e-5`; post-attention and post-FFN norms use `post_norm_eps 1e-8`. Centered block weights are synthesized as `bf16(1 + w)` at load.
+- **SwiGLU MLP** (`gate_up_proj` fused, `down_proj`), weightless RMSNorm after token embedding, final weighted RMSNorm (`1e-5`), then `lm_head` scaled by `output_multiplier` (`1 / sqrt(26)`) and `final_logit_softcapping 20`.
+- **Vision tower is not part of the text backend**: `model.vision_tower.*`, `model.vision_adapter.*` and `model.vision_projection.weight` (about **3.7 GB ViT** in BF16) are erased from `ModelWeights` immediately after load in both the `InferenceEngine` and `LoadedModel` paths, and a `[MuseGlimmer] Released vision weights (...)` line is logged. Image/video inputs are not served by `muse_glimmer_nf4`; when `config.json` carries `vision_config`, the server startup log warns that the text-only backend does not load or serve vision weights.
+
+Numeric behaviour differs from an fp32 reference by design: residual adds round in BF16, `lm_head` accumulates in fp32 and writes BF16 before the fp32 scale/softcap epilogue, and attention runs on BF16 KV with fp32 softmax accumulation (measured `|dlogit| ~0.03`, cosine `~0.9988` on the tiny parity fixture).
+
+## Memory Budget (Arc A770 16 GB)
+
+- **Weights**: roughly **13 GiB** for the NF4 text stack plus **5.4 GB** for the BF16 embedding / `lm_head`. That already exceeds the 16 GB of a single A770, which is why **one A770 is not sufficient** for Muse Glimmer 1.5-30B even after the ViT is released; serving the real model needs pipeline parallelism (`PP=2`) across a pair of GPUs.
+- **KV cache**: the current session keeps a full-context BF16 K/V pool for all 52 layers (`4 B × 52 layers × 2 KV heads × 128 head_dim = 53,248 B/token`), so a `32768`-token session reserves about **1.74 GB** of KV before scratch. A sliding-window ring cache for the 39 sliding layers (which would make longer contexts affordable) is planned for a later round; until then **context is capped at `32768` tokens** and longer requests are rejected at load/session creation.
+- **KV type**: Muse Glimmer shared sessions support **BF16 KV only**; INT8/quantized KV is rejected at load.
+
+## Runtime Integration (W2)
+
+- **Backend**: `src/models/MuseGlimmerBnb4Backend.{hpp,cpp}` — NF4 projections with fused `qkv_proj` and `gate_up_proj`, shared execution slot, per-session KV cache; sessions are independent and the backend supports batched decode entries (`B = 1..4`) when created from a shared model.
+- **Model loader**: `LoadedModel::LoadMuseGlimmerNf4` (`src/inference/Model.cpp`) and the legacy `InferenceEngine` (`src/engine/EngineLoad.cpp`) both detect `model_type = "muse_glimmer"`, parse `text_config`/`vision_config`, propagate `eos_token_ids`, and release the vision weights.
+- **Legacy engine (`EngineLoad` + `EngineGeneration`)**: before parsing `config.json`, `EngineLoad` performs a cheap textual pre-check so a malformed or missing Muse config produces an explicit `InvalidArgument` mentioning Muse Glimmer instead of silently falling back to Qwen3 defaults. The legacy prefill path chunks Muse prompts (default `512` tokens, reusing `AILA_Q35_PREFILL_CHUNK`), while `SessionState::ForwardLogits(...)` / `SessionState::Execute(...)` in the shared-model path submit the whole token list in one `backend->forward` call and are **not chunked** — callers must slice very long prompts themselves (the worker/server generation path and the legacy engine chunk it for them).
+- **Server (`AilaServer`)**: `--backend muse_glimmer_nf4` (or `auto`) is accepted. Startup rejects `--pp-devices` / `AILA_PP_DEVICES` and PD (`--pd-prefill-devices` / `--pd-decode-devices`) with `Muse Glimmer: ... not supported yet`. `--dp-devices` is allowed, but each data-parallel worker loads the full model into its own GPU, and startup logs that fact.
+- **Chat template**: the checkpoint `chat_template` (ATEM markup) is **mandatory**. An empty `tokenizer.chat_template()` fails server configuration (`invalid_server_configuration`) and the `ChatFormatter` path with an explicit Muse Glimmer error instead of falling back to ChatML/tool templates.
+- **Legacy C ABI / proxy**: `LegacyTextSession` and the legacy text adapter reject Muse with `Muse Glimmer is available via HTTP/worker/InferenceClient only`. Use `AilaServer --backend muse_glimmer_nf4`, `AilaWorker` (`muse_glimmer_nf4`), or the C++ `host::InferenceClient::LoadMuseGlimmer()` host API.
+- **No new production environment variables or CLI flags** were introduced for Muse; the only knob reused is the existing `AILA_Q35_PREFILL_CHUNK` for legacy prefill chunking.
+
+## Limits
+
+- **Text only**: vision tower weights are released, the projection adapter is not wired, and `muse_glimmer_nf4` does not advertise vision.
+- **Full KV pool / `32768` context ceiling** until the SWA ring cache lands for the 39 sliding layers.
+- **BF16-only KV** (quantized KV rejected).
+- **Pipeline parallelism, PD disaggregation and DFlash 2 are not wired** for Muse (`--pp-devices` / PD rejected; DFlash 2 draft loading stays Qwen4Exp / Qwen3.5 only). Running the real 30B model on Aila therefore awaits Muse `PP` support; the dense backend also does not use the Aurex decode graph.
+
+## Verification (Tiny Fixture)
+
+The deterministic tiny Muse Glimmer fixture exercises load, prompt prefill, decode, KV snapshot/rollback and batched decode parity against `golden.json`:
+
+```powershell
+# Build the test binary (target links AilaLib)
+pwsh -NoProfile -File build.ps1 -BuildDir build-dg2 -Profile Dev-AOT -Targets AilaMuseGlimmerSessionTests
+
+# Run with the fixture and golden file (defaults resolve relative to the repo root:
+# ..\_research\mg15_fixture\bnb_nf4 and golden.json; or pass --model / --golden)
+.\build-dg2\AilaMuseGlimmerSessionTests.exe --model ..\_research\mg15_fixture\bnb_nf4 --golden ..\_research\mg15_fixture\golden.json
+
+# Or via environment fallbacks and CTest (label gpu; skip code 77 when no fixture is given)
+$env:AILA_MUSEGLIMMER_TEST_MODEL = "..\_research\mg15_fixture\bnb_nf4"
+$env:AILA_MUSEGLIMMER_GOLDEN = "..\_research\mg15_fixture\golden.json"
+ctest --test-dir build-dg2 -R AilaMuseGlimmerSessionTests --output-on-failure
+```
+
+Run the GPU/operator tests with the usual sanitized SYCL/Level Zero environment (`tools/verify-q4e.ps1`): `SYCL_CACHE_PERSISTENT=0`, `SYCL_PI_LEVEL_ZERO_USE_COPY_ENGINE=1`, `SYCL_PI_LEVEL_ZERO_IMMEDIATE_COMMANDLISTS=0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`.

@@ -24,6 +24,8 @@ pwsh -NoProfile -File tools/server/build.ps1 -WorkerBuildDir build-dg2 -SkipDepe
 
 For `Qwen3.8-Flash-Next`, pass `--backend qwen4exp_nf4 --sessions 1 --decode-batch-size 1` (helper script: `tools/server/start-qwen38.ps1`; confirm `tokenizer_config.json` contains a valid `chat_template`).
 
+For `Muse Glimmer 1.5-30B`, pass `--backend muse_glimmer_nf4` (or let `auto` detect it from `config.json`). It is text-only (vision weights are released at load; `vision_config` only logs a startup warning), requires the checkpoint `chat_template` (ATEM markup, no ChatML/tool fallback), and only supports BF16 KV. `--pp-devices` and PD (`--pd-prefill-devices` / `--pd-decode-devices`) are rejected at startup; `--dp-devices` is allowed but each worker loads the full model. See [MuseGlimmer_A770.md](MuseGlimmer_A770.md).
+
 On startup readiness, `stdout` emits a JSON line containing `event=ready`, port, `model_id`, `backend`, `kv_type`, `context_tokens`, `max_new_tokens`, `modalities`, `reasoning_effort_*`, and worker epoch (matching `GET /health`).
 
 ### Key CLI Flags
@@ -34,7 +36,7 @@ Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented
 |---|---|---|
 | `--config` | `<exe_dir>/aila-server.json` | Optional persistent JSON config (CLI flags always override) |
 | `--host` / `--port` | `127.0.0.1` / `8080` | Bind address and port |
-| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`qwen3*`, `qwen35*`, `qwen4exp_nf4`, `diffusion_gemma_nf4`) |
+| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`qwen3*`, `qwen35*`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `muse_glimmer_nf4`) |
 | `--worker` | `<exe_dir>/AilaWorker[.exe]` | Path to matching `AilaWorker` binary (verified by build identity) |
 | `--context` / `--max-new-tokens` | model / default | Context window and default completion cap |
 | `--sessions` / `--decode-batch-size` | `1` / `1` | Per-worker concurrent slots and decode batch width (`1..4`) |

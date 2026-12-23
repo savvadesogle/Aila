@@ -431,6 +431,12 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
             source = input.tokenizer_chat_template;
             name = "tokenizer_config";
         } else {
+            if (input.family == ModelFamily::MuseGlimmer) {
+                set_error(error_message,
+                    "Muse Glimmer requires the checkpoint chat_template (ATEM markup); "
+                    "the ChatML/tool fallback is incompatible with it");
+                return false;
+            }
             source = chatml_fallback_template();
             name = "chatml-fallback";
         }

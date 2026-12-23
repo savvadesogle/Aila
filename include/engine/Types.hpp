@@ -41,6 +41,7 @@ struct Qwen3Config {
 
     int bos_token_id = 151643;
     int eos_token_id = 151645;
+    std::vector<int> eos_token_ids;
     int im_start_id  = 151644;
     int im_end_id    = 151645;
 

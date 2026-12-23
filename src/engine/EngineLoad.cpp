@@ -1,9 +1,66 @@
 #include "engine/Engine.hpp"
-#include "../models/MuseGlimmerBnb4Backend.hpp"
+#include "models/MuseGlimmerBnb4Backend.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iterator>
+
+namespace {
+
+bool config_text_mentions_muse_glimmer(const std::string& text) {
+    size_t pos = text.find("\"model_type\"");
+    while (pos != std::string::npos) {
+        const size_t colon = text.find(':', pos + 12);
+        if (colon != std::string::npos) {
+            const size_t quote = text.find('"', colon + 1);
+            if (quote != std::string::npos) {
+                const size_t end = text.find('"', quote + 1);
+                if (end != std::string::npos &&
+                    text.compare(quote + 1, end - quote - 1, "muse_glimmer") == 0) {
+                    return true;
+                }
+            }
+        }
+        pos = text.find("\"model_type\"", pos + 12);
+    }
+    return false;
+}
+
+// Cheap textual pre-check run before the full ModelSpec parse so a missing or
+// malformed Muse Glimmer config.json cannot silently fall back to Qwen3 defaults.
+bool dir_looks_like_muse_glimmer(const std::string& model_dir) {
+    std::ifstream config(model_dir + "/config.json", std::ios::binary);
+    if (config) {
+        const std::string text((std::istreambuf_iterator<char>(config)),
+                               std::istreambuf_iterator<char>());
+        if (config_text_mentions_muse_glimmer(text)) {
+            return true;
+        }
+    }
+    for (const char* index_name : {"/model.safetensors.index.json", "/index.json"}) {
+        std::ifstream index(model_dir + index_name, std::ios::binary);
+        if (!index) continue;
+        const std::string text((std::istreambuf_iterator<char>(index)),
+                               std::istreambuf_iterator<char>());
+        if (text.find("model.vision_tower.") != std::string::npos ||
+            config_text_mentions_muse_glimmer(text)) {
+            return true;
+        }
+    }
+    std::string lower = model_dir;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("muse") != std::string::npos &&
+           lower.find("glimmer") != std::string::npos;
+}
+
+} // namespace
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
         clear_error();
+        model_spec_ = ModelSpec{};
         dflash2_state_.reset();
         dflash2_.reset();
         dflash2_fallback_logged_ = false;
@@ -164,10 +221,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         AILA_LOG_INFO("[3/4] Loading model metadata...");
         {
             std::string spec_error;
+            const bool muse_hint = dir_looks_like_muse_glimmer(model_dir);
             if (!aila::modelspec::load_from_dir(model_dir, model_spec_, &spec_error)) {
-                if (model_spec_.model_type == "muse_glimmer") {
-                    set_error(EngineErrorCode::InvalidArgument, spec_error);
-                    AILA_LOG_ERROR("[ModelSpec] %s", spec_error.c_str());
+                if (model_spec_.model_type == "muse_glimmer" || muse_hint) {
+                    const std::string muse_error = spec_error.empty()
+                        ? std::string("Muse Glimmer model config.json is missing or unreadable")
+                        : ("Muse Glimmer model config is invalid: " + spec_error);
+                    set_error(EngineErrorCode::InvalidArgument, muse_error);
+                    AILA_LOG_ERROR("[ModelSpec] %s", muse_error.c_str());
                     return false;
                 }
                 AILA_LOG_WARN("[ModelSpec] %s (fallback to legacy qwen3 defaults)", spec_error.c_str());
@@ -281,6 +342,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 config_.tie_word_embeddings = muse_cfg.tie_word_embeddings;
                 config_.bos_token_id = muse_cfg.bos_token_id;
                 config_.eos_token_id = muse_cfg.eos_token_id;
+                config_.eos_token_ids = muse_cfg.eos_token_ids;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=muse_glimmer text_hidden=%d layers=%d vocab=%d",
                               model_spec_.model_type.c_str(),
                               config_.hidden_size, config_.num_hidden_layers, config_.vocab_size);
@@ -328,6 +390,20 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
         } else {
             weights_ = std::make_unique<ModelWeights>(LoadModelWeightsFromDir(model_dir, *ctx_));
+        }
+
+        // Muse Glimmer is text-only: release the vision tower/adapter/projection
+        // weights (~3.7 GB ViT) so they do not stay resident in VRAM.
+        if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            auto tower_stats = weights_->erase_with_prefix("model.vision_tower.");
+            auto adapter_stats = weights_->erase_with_prefix("model.vision_adapter.");
+            auto proj_stats = weights_->erase_with_prefix("model.vision_projection.");
+            const size_t released_count = tower_stats.count + adapter_stats.count + proj_stats.count;
+            const size_t released_bytes = tower_stats.bytes + adapter_stats.bytes + proj_stats.bytes;
+            if (released_count > 0) {
+                AILA_LOG_INFO("[MuseGlimmer] Released vision weights (%zu tensors, %.1f MB)",
+                              released_count, released_bytes / (1024.0 * 1024.0));
+            }
         }
 
         // Retain DiffusionGemma vision weights unless explicitly released by env

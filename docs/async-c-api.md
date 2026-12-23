@@ -11,6 +11,7 @@
 ## 2. Backends & Entry Points
 
 - Supported backend enum values: `AILA_INFERENCE_QWEN3_NF4`, `AILA_INFERENCE_QWEN3_BF16`, `AILA_INFERENCE_QWEN35_NF4`, `AILA_INFERENCE_QWEN35_BF16`, `AILA_INFERENCE_QWEN4EXP_NF4`.
+- Muse Glimmer 1.5-30B (`muse_glimmer_nf4`, text-only BNB NF4) is not exposed through this C enum yet. It is available via the HTTP server (`--backend muse_glimmer_nf4`), the worker IPC (`muse_glimmer_nf4`), and the C++ `host::InferenceClient::LoadMuseGlimmer()` host API. Unknown/unsupported enum values are rejected with `AILA_ERR_INVALID_ARGUMENT` and the message `Muse Glimmer is available via HTTP/worker/InferenceClient only`; the legacy `AilaShared.dll` text proxy rejects Muse with the same explicit message.
 - Start with `aila_inference_client_start_with_batching()` (or legacy default width) and submit requests streaming `AILA_INFERENCE_EVENT_TOKEN` events until terminal status (`AILA_INFERENCE_COMPLETED`, `AILA_INFERENCE_REQUEST_FAILED`, `AILA_INFERENCE_TIMEOUT`, etc.).
 - Metadata and observability structs: `AilaInferenceSessionInfo`, `AilaInferenceRuntimeMemoryInfo`, `AilaInferenceLogEvent`.
 - Extended generation limits use `AILA_INFERENCE_EXTENDED_MAX_GENERATED_TOKENS` (`extended_generation_v1`).

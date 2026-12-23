@@ -603,7 +603,8 @@ int32_t AILA_INFERENCE_CALL aila_inference_model_load(
         CheckHandleOutput(output);
         const auto path = Utf8Path(directory);
         const auto settings = ModelOptions(options);
-        Require(backend >= AILA_INFERENCE_QWEN3_NF4 && backend <= AILA_INFERENCE_QWEN3_BF16, "Unknown model backend");
+        Require(backend >= AILA_INFERENCE_QWEN3_NF4 && backend <= AILA_INFERENCE_QWEN3_BF16,
+                "Unknown model backend (Muse Glimmer is available via HTTP/worker/InferenceClient only)");
         const auto parent = Handles().Acquire<ClientEntry>(client, Kind::Client);
         auto entry = std::make_shared<ModelEntry>();
         entry->limits = parent->limits;

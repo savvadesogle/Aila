@@ -29,7 +29,8 @@ struct MuseGlimmerLayer {
     Tensor* post_ff_ln_weight = nullptr;    // eps = post_norm_eps
 
     // Weightless QK-norm weights (bf16 ones): the checkpoint has no q_norm or
-    // k_norm tensors. Q is additionally scaled by qk_scale_factor, K is not.
+    // k_norm tensors. Both bind the single shared ones vector of the backend.
+    // Q is additionally scaled by qk_scale_factor, K is not.
     Tensor* q_norm_weight = nullptr;
     Tensor* k_norm_weight = nullptr;
 
@@ -56,10 +57,37 @@ struct MuseGlimmerLayer {
 //     centered pre-FFN norm (1e-5) -> SwiGLU MLP -> centered post-FFN
 //     norm (1e-8) + residual
 //   h = weighted RMSNorm(h, 1e-5) -> lm_head -> x / sqrt(26) -> softcap 20
+//
+// Numeric delta sources vs the fp32 numpy reference (mg15_ref/muse_ref.py,
+// golden.json produced with its bf16 emulation on):
+//   * centered block RMSNorm weights are synthesized as bf16(1 + w) at load
+//     time. For w near zero this rounds 1 + w at a scale of 1, so the
+//     multiplier can be off by up to 2^-8 (~0.4%) where the reference keeps
+//     fp32 (1 + w);
+//   * the residual stream is a BF16 tensor, so every residual add
+//     `hidden = residual + post_norm(sublayer)` rounds the sum to BF16, whereas
+//     the HuggingFace path keeps the residual in fp32 and the reference only
+//     rounds after the same add. The differences are largest exactly at
+//     post_norm outputs near zero, where the bf16 ULP of the larger residual
+//     dominates the small added value;
+//   * lm_head accumulates in fp32 (gemv_bf16 / gemm_bf16_nt) and writes BF16,
+//     then the epilogue runs in fp32 (scale, softcap) and stores BF16 again;
+//   * attention is computed on BF16 KV with fp32 softmax accumulation.
+// Together these give the measured |dlogit| ~0.03 / cosine ~0.9988 on the
+// fixture; the greedy-margin tolerance in the session test is sized for that
+// noise floor (see MuseGlimmerSessionTests.cpp).
 class MuseGlimmerBnb4Backend : public IModelBackend {
     struct SessionOwner {};
 
 public:
+    // Full-context BF16 KV costs 2 (K+V) * 2 kv_heads * 128 head_dim * 2 bytes
+    // = 1024 B per layer per token; 52 layers => 53 248 B per token, i.e. a
+    // 32768-token context reserves ~1.74 GB of KV per Session before any
+    // scratch. The sliding-window ring KV cache for the 39 sliding layers that
+    // would make longer contexts affordable is planned for W5, so contexts
+    // above this ceiling are rejected at load and session creation.
+    static constexpr int kMaxContextTokens = 32768;
+
     // Session resources are independent; the backend's projections, scratch
     // and logits remain one execution slot. Callers serialize all operations,
     // keep Context/model resources alive, and drain the queue before destroying
@@ -124,6 +152,19 @@ public:
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
 
+    // Test/diagnostic only: while a callback is installed, forward captures the
+    // last row of the BF16 hidden state and hands it to the callback (after
+    // draining the queue) as "embed" (post weightless embedding norm),
+    // "layer_<i>" (after each decoder layer's residual) and "final_norm"
+    // (after the final weighted norm). With no callback installed - the default
+    // in production - every capture point is a single null check: no
+    // synchronization, allocation or device work. Not thread safe for
+    // concurrent forward calls; install it from the test thread only.
+    using DebugHiddenCallback = void (*)(void* user, Context& ctx,
+                                         const char* name, const void* bf16_data,
+                                         size_t count);
+    static void SetDebugHiddenCapture(DebugHiddenCallback callback, void* user);
+
 private:
     struct Buffers {
         Tensor hidden;        // [cap, hidden]
@@ -160,6 +201,8 @@ private:
     void apply_logits_epilogue(Context& ctx, int rows);
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
+    void capture_debug_hidden(Context& ctx, const char* label, int index,
+                              const void* data, size_t count);
 
     MuseGlimmerTextConfig cfg_{};
     int hidden_size_ = 0;
@@ -175,8 +218,9 @@ private:
     bool explicitSessionsCreated_ = false;
 
     std::vector<MuseGlimmerLayer> layers_;
-    // Owns the synthesized constant norm weights bound from layers_.
-    std::vector<Tensor> fused_weights_;
+    // Single shared bf16 ones vector that every layer's q_norm_weight and
+    // k_norm_weight bind (the weightless QK-norm).
+    Tensor qk_norm_ones_;
     ProjectionScratch linear_scratch_;
 
     Tensor* embed_weight_ = nullptr;

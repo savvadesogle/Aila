@@ -928,7 +928,10 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
         auto layer_names = ParseHeader(json_str, metadata);
 
         for (const auto& name : layer_names) {
-            if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0)) {
+            if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0 ||
+                                    name.rfind("model.vision_tower.", 0) == 0 ||
+                                    name.rfind("model.vision_adapter.", 0) == 0 ||
+                                    name.rfind("model.vision_projection.", 0) == 0)) {
                 continue;
             }
             const auto& meta = metadata[name];

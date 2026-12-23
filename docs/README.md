@@ -37,6 +37,7 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | :--- | :--- |
 | [Qwen4Exp_A770.md](Qwen4Exp_A770.md) | Qwen4-35B-A3B / Qwen3.8-Flash-Next MoE Hybrid architecture, residency, and tuning |
 | [DiffusionGemma_A770.md](DiffusionGemma_A770.md) | DiffusionGemma-26B-A4B NF4 build, run, env vars, and A770 performance |
+| [MuseGlimmer_A770.md](MuseGlimmer_A770.md) | Muse Glimmer 1.5-30B text-only NF4 backend: architecture, VRAM math, limits, tiny-fixture test |
 | [YOLO26.md](YOLO26.md) | YOLO26 weight conversion, detection CLI/API, and COCO validation |
 | [MULTIGPU_PROBE_README.md](../tools/diagnostics/MULTIGPU_PROBE_README.md) | Standalone Level Zero multi-GPU topology & P2P diagnostic probe |
 

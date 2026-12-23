@@ -5,11 +5,19 @@
 #include <aurex/aurex.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 namespace {
+
+// Test/diagnostic hidden-state capture. Null in production, so each capture
+// point is a predictable null check and adds no synchronization or allocation.
+// Deliberately plain statics: installing it from concurrent forwards is not
+// supported (see the header comment).
+MuseGlimmerBnb4Backend::DebugHiddenCallback g_debug_hidden_callback = nullptr;
+void* g_debug_hidden_user = nullptr;
 
 int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
@@ -57,6 +65,27 @@ void fill_sliding_mask(Context& ctx, Tensor& mask, int q_len, int slice_len,
 
 } // namespace
 
+void MuseGlimmerBnb4Backend::SetDebugHiddenCapture(DebugHiddenCallback callback,
+                                                   void* user) {
+    g_debug_hidden_callback = callback;
+    g_debug_hidden_user = user;
+}
+
+void MuseGlimmerBnb4Backend::capture_debug_hidden(Context& ctx, const char* label,
+                                                  int index, const void* data,
+                                                  size_t count) {
+    if (!g_debug_hidden_callback) return;
+    char name[40];
+    if (index >= 0) {
+        std::snprintf(name, sizeof(name), "%s_%d", label, index);
+    } else {
+        std::snprintf(name, sizeof(name), "%s", label);
+    }
+    // The callback reads the buffer on the host, so drain first.
+    ctx.synchronize();
+    g_debug_hidden_callback(g_debug_hidden_user, ctx, name, data, count);
+}
+
 MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
                                          const MuseGlimmerTextConfig& config,
                                          int capacity,
@@ -103,6 +132,14 @@ MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
         throw std::invalid_argument(
             "Muse Glimmer shared sessions require BF16 KV; set AILA_KV_QUANT=0");
     }
+    if (max_seq_len_ > kMaxContextTokens) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::CreateSession: loaded context limit " +
+            std::to_string(max_seq_len_) + " exceeds the supported ceiling of " +
+            std::to_string(kMaxContextTokens) +
+            " tokens (full-context BF16 KV, 53248 B/token; the sliding-window ring "
+            "KV cache is planned for W5)");
+    }
     auto session = std::unique_ptr<Session>(
         new Session(ctx, cfg_, max_seq_len_, sessionOwner_));
     explicitSessionsCreated_ = true;
@@ -146,6 +183,15 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         set_error("MuseGlimmerBnb4Backend: max_seq_len must be positive");
         return false;
     }
+    if (max_seq_len > kMaxContextTokens) {
+        set_error("MuseGlimmerBnb4Backend: max_sequence_length " +
+                  std::to_string(max_seq_len) + " exceeds the supported ceiling of " +
+                  std::to_string(kMaxContextTokens) +
+                  " tokens; full-context BF16 KV costs 53248 B/token and the "
+                  "sliding-window ring KV cache for the 39 sliding layers is "
+                  "planned for W5");
+        return false;
+    }
 
     const MuseGlimmerTextConfig& cfg = spec.muse_glimmer_text;
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
@@ -172,9 +218,25 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         set_error("MuseGlimmerBnb4Backend: qk_scale_factor must be positive");
         return false;
     }
-    if (cfg.layer_types.size() > static_cast<size_t>(cfg.num_hidden_layers)) {
-        set_error("Muse Glimmer has more layer types than decoder layers");
+    if (!cfg.gated_attention || !cfg.qk_norm_weightless || !cfg.embed_norm_weightless) {
+        set_error("unsupported Muse Glimmer variant: this backend implements only "
+                  "gated_attention with weightless QK-norm and weightless embedding norm");
         return false;
+    }
+    if (cfg.layer_types.size() != static_cast<size_t>(cfg.num_hidden_layers)) {
+        set_error("unsupported Muse Glimmer variant: layer_types must list one entry per "
+                  "decoder layer (" + std::to_string(cfg.layer_types.size()) + " entries for " +
+                  std::to_string(cfg.num_hidden_layers) + " layers)");
+        return false;
+    }
+    for (size_t i = 0; i < cfg.layer_types.size(); ++i) {
+        if (cfg.layer_types[i] != "sliding_attention" &&
+            cfg.layer_types[i] != "full_attention") {
+            set_error("unsupported Muse Glimmer variant: layer_types[" +
+                      std::to_string(i) + "] = \"" + cfg.layer_types[i] +
+                      "\" (expected sliding_attention or full_attention)");
+            return false;
+        }
     }
     if (cfg.layer_rope_theta.size() > static_cast<size_t>(cfg.num_hidden_layers)) {
         set_error("Muse Glimmer has more layer rope thetas than decoder layers");
@@ -188,7 +250,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     defaultSession_.reset();
     sessionOwner_.reset();
     layers_.clear();
-    fused_weights_.clear();
+    qk_norm_ones_ = Tensor();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
     logitsView_ = Tensor();
@@ -258,16 +320,15 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     };
 
     // Weightless QK-norm: the checkpoint has no q_norm/k_norm tensors, so the
-    // kernel is given constant bf16 ones (the RMSNorm weight) and Q is scaled
-    // by qk_scale_factor separately.
-    auto constant_norm_weight = [&](float value) -> Tensor* {
-        std::vector<bf16> host(static_cast<size_t>(cfg.head_dim), bf16(value));
-        Tensor tensor = Tensor::allocate(ctx, {static_cast<int64_t>(cfg.head_dim)},
+    // kernels are given constant bf16 ones (the RMSNorm weight) and Q is scaled
+    // by qk_scale_factor separately. One shared vector serves every layer's
+    // q_norm and k_norm instead of 2 * num_layers copies.
+    {
+        std::vector<bf16> host(static_cast<size_t>(cfg.head_dim), bf16(1.0f));
+        qk_norm_ones_ = Tensor::allocate(ctx, {static_cast<int64_t>(cfg.head_dim)},
                                          aila::DType::bf16);
-        ctx.memcpy_h2d(tensor.data(), host.data(), host.size() * sizeof(bf16));
-        fused_weights_.push_back(std::move(tensor));
-        return &fused_weights_.back();
-    };
+        ctx.memcpy_h2d(qk_norm_ones_.data(), host.data(), host.size() * sizeof(bf16));
+    }
 
     auto erase_weight = [&](const std::string& name) {
         if (weights.has(name)) weights.erase(name);
@@ -278,6 +339,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         erase_weight(name + ".absmax.bitsandbytes__nf4");
         erase_weight(name + ".nested_absmax.bitsandbytes__nf4");
         erase_weight(name + ".nested_quant_map.bitsandbytes__nf4");
+        // NOTE: ".quant_map" (and ".absmax") are NOT erased: InitNf4FusedRows
+        // keeps a pointer to the source quant_map tensor (see
+        // Bnb4BitLinear::init_fused_rows), it does not copy it.
     };
     auto init_quant_proj = [&](const std::string& name, Projection& proj,
                                int64_t expected_in, int64_t expected_out) -> bool {
@@ -301,17 +365,6 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         }
         return true;
     };
-    auto transpose_weight = [&](const std::string& name) -> Tensor* {
-        Tensor& src = weights.get(name);
-        const int64_t out_f = src.shape(0);
-        const int64_t in_f = src.shape(1);
-        Tensor dst = Tensor::allocate(ctx, {in_f, out_f}, src.dtype());
-        ops::transpose(ctx, src, dst);
-        ctx.synchronize();
-        weights.replace(name, std::move(dst));
-        return &weights.get(name);
-    };
-
     // --- Embedding (BF16, [vocab, hidden]) ---
     embed_weight_ = require_bf16(text_prefix + "embed_tokens.weight",
                                  cfg.vocab_size, hidden_size_);
@@ -320,10 +373,6 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
 
     // --- Decoder layers ---
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
-    // Constant QK-norm weights are kept alive in fused_weights_; reserve so the
-    // vector never reallocates while Tensor* bindings point into it.
-    fused_weights_.reserve(static_cast<size_t>(cfg.num_hidden_layers) * 2 + 4);
-
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
         auto& layer = layers_[static_cast<size_t>(i)];
         const std::string prefix = text_prefix + "layers." + std::to_string(i) + ".";
@@ -336,8 +385,8 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             !layer.post_attn_ln_weight || !layer.post_ff_ln_weight) {
             return false;
         }
-        layer.q_norm_weight = constant_norm_weight(1.0f);
-        layer.k_norm_weight = constant_norm_weight(1.0f);
+        layer.q_norm_weight = &qk_norm_ones_;
+        layer.k_norm_weight = &qk_norm_ones_;
 
         layer.cacheIndex = i;
         layer.sliding = cfg.is_sliding_layer(i) && cfg.sliding_window > 0;
@@ -414,26 +463,26 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     } else if (weights.has(text_prefix + "lm_head.weight")) {
         lm_head_name = text_prefix + "lm_head.weight";
     }
+    // The checkpoint stores the head in the NT layout [vocab, hidden] that
+    // Linear::gemv_bf16 / gemm_bf16_nt consume directly. Handing that tensor to
+    // Linear with preprocessed=false, prepare_gemv=false avoids both the
+    // transpose copy into a [hidden, vocab] matrix and the eager GEMV weight
+    // copy (2 x 2.69 GB at the real 151k vocab) - see Qwen35HybridBackend.
     if (!lm_head_name.empty()) {
-        if (!require_bf16(lm_head_name, cfg.vocab_size, hidden_size_)) return false;
-        Tensor* lm_w = transpose_weight(lm_head_name);
-        lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/true);
-        AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16)");
+        Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
+        if (!lm_w) return false;
+        lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/false,
+                      /*prepare_gemv=*/false);
+        AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16, zero-copy NT)");
     } else {
-        // Tied fallback: reuse the BF16 embedding table.
+        // Tied fallback: reuse the BF16 embedding table [vocab, hidden] as-is.
         if (require_bf16(text_prefix + "embed_tokens.weight",
                         cfg.vocab_size, hidden_size_) == nullptr) {
             return false;
         }
-        Tensor dst = Tensor::allocate(ctx, {static_cast<int64_t>(hidden_size_),
-                                            static_cast<int64_t>(cfg.vocab_size)},
-                                      aila::DType::bf16);
-        ops::transpose(ctx, *embed_weight_, dst);
-        ctx.synchronize();
-        weights.put("lm_head.weight_preprocessed", std::move(dst));
-        lm_head_.init(ctx, weights.get("lm_head.weight_preprocessed"),
-                      hidden_size_, cfg.vocab_size, /*preprocessed=*/true);
-        AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens)");
+        lm_head_.init(ctx, *embed_weight_, hidden_size_, cfg.vocab_size,
+                      /*preprocessed=*/false, /*prepare_gemv=*/false);
+        AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens, zero-copy NT)");
     }
 
     // --- Persistent buffers ---
@@ -707,8 +756,20 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
     ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, rows, buf_.normed, H);
     ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, rows, H);
 
+    const bf16* hidden_rows = buf_.hidden.data_as<bf16>();
+    const size_t lastRowOffset = static_cast<size_t>(rows - 1) * static_cast<size_t>(H);
+    if (g_debug_hidden_callback) {
+        capture_debug_hidden(ctx, "embed", -1, hidden_rows + lastRowOffset,
+                             static_cast<size_t>(H));
+    }
+
     for (size_t i = 0; i < layers_.size(); ++i) {
         execute_layer(ctx, layers_[i], static_cast<int>(i), session, start_pos, rows, decode);
+        if (g_debug_hidden_callback) {
+            capture_debug_hidden(ctx, "layer", static_cast<int>(i),
+                                 buf_.hidden.data_as<bf16>() + lastRowOffset,
+                                 static_cast<size_t>(H));
+        }
     }
 
     // The LM head only consumes the last row: normalize just that row.
@@ -719,6 +780,10 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
                                       {1, static_cast<int64_t>(H)});
     ops::rms_norm(ctx, last_hidden, *final_norm_weight_, cfg_.rms_norm_eps,
                   last_normed, 1, H);
+    if (g_debug_hidden_callback) {
+        capture_debug_hidden(ctx, "final_norm", -1, last_normed.data(),
+                             static_cast<size_t>(H));
+    }
 
     Tensor logits_row = Tensor::view(ctx, buf_.logits.data(),
                                      {1, static_cast<int64_t>(cfg_.vocab_size)});
@@ -872,6 +937,12 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
 
     // Publish logical lengths only after every row's complete forward has
     // been submitted. The caller drains/handles asynchronous device failures.
+    // If a row's kernel throws mid-batch, the logical lengths stay at their
+    // pre-call values: the KV rows already written at positions[row] are only
+    // partially updated, but the decode path always writes position
+    // startPos[row] of every layer before reading it, so a later forward
+    // overwrites that slot before any attention sees it and the caches stay
+    // consistent without a rollback.
     for (auto* session : sessions) session->cache_.advance(1);
     logitsView_ = Tensor::view(
         ctx, buf_.logits.data(),

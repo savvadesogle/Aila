@@ -52,9 +52,10 @@ inline SessionMemoryReservation qwen3_session_memory(const Qwen3Config& config, 
 // (layers - full_layers) * (capacity - sliding_window) and is planned for the
 // VRAM optimisation round. kvOffload is accepted for signature parity with the
 // hybrid reservation and currently reserves nothing: no host KV mirror exists.
+// G4-7 note: the parameter is intentionally unused until host KV mirroring
+// exists for Muse (marked [[maybe_unused]] below instead of silently ignoring it).
 inline SessionMemoryReservation muse_glimmer_session_memory(
-    const MuseGlimmerTextConfig& config, int capacity, bool kvOffload = false) {
-    (void)kvOffload;
+    const MuseGlimmerTextConfig& config, int capacity, [[maybe_unused]] bool kvOffload = false) {
     size_t bytes = 4; // K and V, each BF16.
     for (int dimension : {config.num_hidden_layers, config.num_key_value_heads,
                           config.head_dim, capacity}) {

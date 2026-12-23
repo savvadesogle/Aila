@@ -1,6 +1,6 @@
 # Aila Project Guide
 
-Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It integrates **Aurex** (`Aurex::aurex`) for ESIMD XMX GEMM, native Level Zero Regular Command List Decode Graphs, and fused Domain-I kernels, supporting bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid, DiffusionGemma) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
+Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It integrates **Aurex** (`Aurex::aurex`) for ESIMD XMX GEMM, native Level Zero Regular Command List Decode Graphs, and fused Domain-I kernels, supporting bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid, DiffusionGemma, Muse Glimmer 1.5 dense text) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
 
 ---
 
@@ -118,6 +118,7 @@ Artifacts produced in `build-refactor-server/`:
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
 - `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/Qwen4Exp_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
+- `MuseGlimmerBnb4Backend`: Muse Glimmer 1.5-30B dense text-only BNB NF4 backend (`--backend muse_glimmer_nf4`): 52 layers `[S,S,S,F] × 13`, sliding window 2048 on S layers, NoPE on full layers, gated GQA with weightless QK-norm (`qk_scale_factor 3.87`), centered post-norm (`1e-8`), `output_multiplier` + `final_logit_softcapping 20`; shared-model BF16 KV sessions (context ceiling 32768, full KV pool until the SWA ring cache lands), const-batch decode `B=1..4`; vision weights are released at load and the projection adapter is not wired. See `docs/MuseGlimmer_A770.md`.
 - `Gemma4VisionEncoder` / `YOLO26`: Vision tower and object detection modules.
 
 ---

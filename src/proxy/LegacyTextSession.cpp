@@ -96,6 +96,9 @@ std::unique_ptr<LegacyTextSession> LegacyTextSession::TryCreate(
     std::string error;
     if (!aila::modelspec::load_from_dir(modelDirectory, spec, &error)) return {};
     const bool hybrid = spec.family == ModelFamily::Qwen35Hybrid;
+    if (spec.family == ModelFamily::MuseGlimmer)
+        throw LegacyTextError(AILA_ERR_INVALID_ARGUMENT,
+            "Muse Glimmer is available via HTTP/worker/InferenceClient only");
     if ((!hybrid && spec.family != ModelFamily::Qwen3Dense) || spec.vision.enabled || spec.audio_token_id >= 0)
         return {};
     const bool nf4 = spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4";
