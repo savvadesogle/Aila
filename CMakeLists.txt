@@ -1175,6 +1175,18 @@ target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaCore AilaSyclOption
 add_test(NAME AilaQwen4ExpModelSpecTests COMMAND AilaQwen4ExpModelSpecTests)
 set_tests_properties(AilaQwen4ExpModelSpecTests PROPERTIES LABELS "cpu;modelspec" TIMEOUT 60)
 
+add_executable(AilaMuseGlimmerModelSpecTests
+    tests/models/MuseGlimmerModelSpecTests.cpp
+)
+target_compile_definitions(AilaMuseGlimmerModelSpecTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMuseGlimmerModelSpecTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMuseGlimmerModelSpecTests PRIVATE AilaCore AilaSyclOptions)
+add_test(NAME AilaMuseGlimmerModelSpecTests COMMAND AilaMuseGlimmerModelSpecTests)
+set_tests_properties(AilaMuseGlimmerModelSpecTests PROPERTIES LABELS "cpu;modelspec" TIMEOUT 60)
+
 add_executable(AilaQwen4ExpKernelTests
     tests/ops/Qwen4ExpKernelTests.cpp
 )

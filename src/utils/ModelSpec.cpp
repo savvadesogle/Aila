@@ -84,6 +84,40 @@ bool read_int64_array(simdjson::dom::element root, const char* key,
     return true;
 }
 
+bool read_float_array(simdjson::dom::element root, const char* key,
+                      std::vector<float>& out) {
+    out.clear();
+    simdjson::dom::element v;
+    if (root.at_key(key).get(v) != simdjson::SUCCESS) return false;
+    if (v.get_array().error() == simdjson::SUCCESS) {
+        for (auto x : v.get_array()) {
+            double d = 0.0;
+            if (x.get_double().get(d) == simdjson::SUCCESS) {
+                out.push_back(static_cast<float>(d));
+                continue;
+            }
+            int64_t i = 0;
+            if (x.get_int64().get(i) == simdjson::SUCCESS) {
+                out.push_back(static_cast<float>(i));
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    double d = 0.0;
+    if (v.get_double().get(d) == simdjson::SUCCESS) {
+        out.push_back(static_cast<float>(d));
+        return true;
+    }
+    int64_t i = 0;
+    if (v.get_int64().get(i) == simdjson::SUCCESS) {
+        out.push_back(static_cast<float>(i));
+        return true;
+    }
+    return false;
+}
+
 std::string read_string(simdjson::dom::element root, const char* key,
                         const std::string& fallback = "") {
     simdjson::dom::element v;
@@ -785,6 +819,124 @@ void parse_diffusion_gemma_generation_config(const std::string& model_dir,
     }
 }
 
+void parse_muse_glimmer_text_config(simdjson::dom::element cfg_elem,
+                                    MuseGlimmerTextConfig& cfg) {
+    read_int64(cfg_elem, "hidden_size", cfg.hidden_size);
+    read_int64(cfg_elem, "intermediate_size", cfg.intermediate_size);
+    read_int64(cfg_elem, "num_attention_heads", cfg.num_attention_heads);
+    read_int64(cfg_elem, "num_key_value_heads", cfg.num_key_value_heads);
+    read_int64(cfg_elem, "head_dim", cfg.head_dim);
+    read_int64(cfg_elem, "num_hidden_layers", cfg.num_hidden_layers);
+    read_int64(cfg_elem, "vocab_size", cfg.vocab_size);
+    read_int64(cfg_elem, "max_position_embeddings", cfg.max_position_embeddings);
+    read_int64(cfg_elem, "sliding_window", cfg.sliding_window);
+    read_float(cfg_elem, "rms_norm_eps", cfg.rms_norm_eps);
+    read_float(cfg_elem, "post_norm_eps", cfg.post_norm_eps);
+    read_float(cfg_elem, "qk_scale_factor", cfg.qk_scale_factor);
+    read_float(cfg_elem, "output_multiplier", cfg.output_multiplier);
+    read_float(cfg_elem, "final_logit_softcapping", cfg.final_logit_softcapping);
+    read_bool(cfg_elem, "attention_bias", cfg.attention_bias);
+    read_bool(cfg_elem, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_int64(cfg_elem, "bos_token_id", cfg.bos_token_id);
+    read_int64(cfg_elem, "eos_token_id", cfg.eos_token_id);
+    read_int64(cfg_elem, "pad_token_id", cfg.pad_token_id);
+    read_int64_array(cfg_elem, "eos_token_id", cfg.eos_token_ids);
+
+    simdjson::dom::element rope_elem;
+    if (cfg_elem.at_key("rope_parameters").get(rope_elem) == simdjson::SUCCESS) {
+        read_float(rope_elem, "rope_theta", cfg.rope_theta);
+    }
+    read_float(cfg_elem, "rope_theta", cfg.rope_theta);
+
+    cfg.layer_types.clear();
+    simdjson::dom::element lt_elem;
+    if (cfg_elem.at_key("layer_types").get(lt_elem) == simdjson::SUCCESS) {
+        for (auto x : lt_elem.get_array()) {
+            std::string_view sv;
+            if (x.get_string().get(sv) == simdjson::SUCCESS) {
+                cfg.layer_types.emplace_back(sv);
+            }
+        }
+    }
+    if (cfg.layer_types.empty()) {
+        // Standard Muse Glimmer pattern: 3 sliding layers + 1 full layer repeating.
+        cfg.layer_types.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_types.push_back(((i + 1) % 4 == 0) ? "full_attention"
+                                                          : "sliding_attention");
+        }
+    }
+
+    read_float_array(cfg_elem, "layer_rope_theta", cfg.layer_rope_theta);
+    if (cfg.layer_rope_theta.empty()) {
+        // Default: RoPE on sliding layers, NoPE (theta 0) on full_attention layers.
+        cfg.layer_rope_theta.reserve(static_cast<size_t>(cfg.num_hidden_layers));
+        for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+            cfg.layer_rope_theta.push_back(cfg.is_sliding_layer(i) ? cfg.rope_theta : 0.0f);
+        }
+    }
+
+    if (cfg.num_key_value_heads <= 0) cfg.num_key_value_heads = cfg.num_attention_heads;
+}
+
+void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
+    spec.family = ModelFamily::MuseGlimmer;
+
+    simdjson::dom::element text_elem;
+    if (root.at_key("text_config").get(text_elem) == simdjson::SUCCESS) {
+        parse_muse_glimmer_text_config(text_elem, spec.muse_glimmer_text);
+    } else {
+        parse_muse_glimmer_text_config(root, spec.muse_glimmer_text);
+    }
+
+    simdjson::dom::element vis_elem;
+    if (root.at_key("vision_config").get(vis_elem) == simdjson::SUCCESS) {
+        auto& vc = spec.vision;
+        vc.enabled = true;
+        read_int64(vis_elem, "hidden_size", vc.hidden_size);
+        read_int64(vis_elem, "intermediate_size", vc.intermediate_size);
+        read_int64(vis_elem, "num_attention_heads", vc.num_heads);
+        read_int64(vis_elem, "num_hidden_layers", vc.depth);
+        read_int64(vis_elem, "patch_size", vc.patch_size);
+        read_int64(vis_elem, "patch_temporal", vc.temporal_patch_size);
+        read_int64(vis_elem, "merge_size", vc.spatial_merge_size);
+        read_int64(vis_elem, "max_position_embeddings", vc.max_position_embeddings);
+        read_int64(vis_elem, "pos_emb_height", vc.pos_emb_height);
+        read_int64(vis_elem, "pos_emb_width", vc.pos_emb_width);
+        read_int64(vis_elem, "video_compression_ratio", vc.video_compression_ratio);
+        read_float(vis_elem, "layer_norm_eps", vc.layer_norm_eps);
+        read_bool(vis_elem, "use_ij_pos_encoding", vc.use_ij_pos_encoding);
+
+        simdjson::dom::element vis_rope_elem;
+        if (vis_elem.at_key("rope_parameters").get(vis_rope_elem) == simdjson::SUCCESS) {
+            read_float(vis_rope_elem, "rope_theta", vc.rope_theta);
+        }
+
+        vc.layer_types.clear();
+        simdjson::dom::element lt_elem;
+        if (vis_elem.at_key("layer_types").get(lt_elem) == simdjson::SUCCESS) {
+            for (auto x : lt_elem.get_array()) {
+                std::string_view sv;
+                if (x.get_string().get(sv) == simdjson::SUCCESS) {
+                    vc.layer_types.emplace_back(sv);
+                }
+            }
+        }
+        if (vc.layer_types.empty()) {
+            vc.layer_types.reserve(static_cast<size_t>(vc.depth));
+            for (int i = 0; i < vc.depth; ++i) {
+                const bool full = (i + 1 == vc.depth) || ((i + 1) % 4 == 0);
+                vc.layer_types.push_back(full ? "full_attention" : "window_attention");
+            }
+        }
+
+        read_int64(root, "out_hidden_size", vc.out_hidden_size);
+        read_int64(root, "projector_hidden_size", vc.projector_hidden_size);
+        read_int64(root, "image_token_id", vc.image_token_id);
+        read_int64(root, "video_token_id", vc.video_token_id);
+    }
+}
+
 } // namespace
 
 bool load_from_dir(const std::string& model_dir,
@@ -838,6 +990,8 @@ bool load_from_dir(const std::string& model_dir,
         } else if (spec.model_type == "diffusion_gemma") {
             parse_diffusion_gemma(root, spec);
             parse_diffusion_gemma_generation_config(model_dir, spec);
+        } else if (spec.model_type == "muse_glimmer") {
+            parse_muse_glimmer(root, spec);
         } else {
             parse_qwen3_dense(root, spec);
         }

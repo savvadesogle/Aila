@@ -141,6 +141,7 @@ enum class ModelFamily {
     Qwen3ForceAligner,  // NEW
     Yolo26,
     DiffusionGemma,
+    MuseGlimmer,
     Unknown
 };
 
@@ -464,6 +465,66 @@ struct VisionConfig {
     int patch_size = 0;
     int temporal_patch_size = 0;
     int spatial_merge_size = 0;
+
+    // Muse Glimmer vision tower extensions (ViT-G/14 style)
+    int projector_hidden_size = 0;
+    int max_position_embeddings = 0;
+    int pos_emb_height = 0;
+    int pos_emb_width = 0;
+    int video_compression_ratio = 1;
+    float layer_norm_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+    bool use_ij_pos_encoding = false;
+    std::vector<std::string> layer_types;
+
+    bool is_window_layer(int layer_idx) const {
+        if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_types.size()) {
+            return false;
+        }
+        return layer_types[static_cast<size_t>(layer_idx)] == "window_attention";
+    }
+};
+
+struct MuseGlimmerTextConfig {
+    int hidden_size = 6656;
+    int intermediate_size = 19968;
+    int num_attention_heads = 32;
+    int num_key_value_heads = 2;
+    int head_dim = 128;
+    int num_hidden_layers = 52;
+    int vocab_size = 202048;
+    int max_position_embeddings = 1048576;
+    int sliding_window = 2048;
+    float rope_theta = 500000.0f;
+    float rms_norm_eps = 1e-5f;
+    float post_norm_eps = 1e-8f;
+    float qk_scale_factor = 3.87f;
+    float output_multiplier = 0.19611613513818404f;
+    float final_logit_softcapping = 20.0f;
+    bool attention_bias = false;
+    bool tie_word_embeddings = false;
+    bool gated_attention = true;        // sigmoid(og) * attn_out before o_proj
+    bool qk_norm_weightless = true;     // no q_norm/k_norm weights in checkpoint
+    bool embed_norm_weightless = true;  // weightless RMSNorm after token embed
+    int bos_token_id = 200000;
+    int eos_token_id = 200001;
+    int pad_token_id = 200018;
+    std::vector<int> eos_token_ids;
+    std::vector<std::string> layer_types;
+    std::vector<float> layer_rope_theta;  // 0 on full_attention layers => NoPE
+
+    bool is_sliding_layer(int layer_idx) const {
+        if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_types.size()) {
+            return true;
+        }
+        return layer_types[static_cast<size_t>(layer_idx)] == "sliding_attention";
+    }
+    bool has_rope_for_layer(int layer_idx) const {
+        if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_rope_theta.size()) {
+            return true;
+        }
+        return layer_rope_theta[static_cast<size_t>(layer_idx)] > 0.0f;
+    }
 };
 
 struct QuantizationConfig {
@@ -514,6 +575,9 @@ struct ModelSpec {
 
     // DiffusionGemma path
     DiffusionGemmaConfig diffusion_gemma{};
+
+    // Muse Glimmer path
+    MuseGlimmerTextConfig muse_glimmer_text{};
 
     // Qwen3-ASR path
     AudioEncoderConfig audio{};
