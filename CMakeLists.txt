@@ -296,6 +296,7 @@ set(CORE_OPS_SOURCES
     src/ops/ConvOps.cpp
     src/ops/DFlash2Ops.cpp
     src/ops/DFlash2L0Ops.cpp
+    src/ops/MuseGlimmerL0Ops.cpp
     src/models/DFlash2DraftModel.cpp
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp
@@ -313,6 +314,7 @@ set(CORE_OPS_SOURCES
 set(MODEL_DENSE_SOURCES
     src/models/Qwen3Backend.cpp
     src/models/MuseGlimmerBnb4Backend.cpp
+    src/models/MuseGlimmerL0Decode.cpp
 )
 
 set(MODEL_QWEN35_SOURCES

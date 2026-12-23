@@ -86,6 +86,10 @@ struct MuseGlimmerLayer {
 // noise floor (see MuseGlimmerSessionTests.cpp).
 class MuseGlimmerBnb4Backend : public IModelBackend {
     struct SessionOwner {};
+    struct L0DecodePlan;
+    struct L0DecodePlanDeleter {
+        void operator()(L0DecodePlan* p) const noexcept;
+    };
 
 public:
     // Shared pipeline-parallel primitives (src/models/PipelineParallel.hpp).
@@ -146,10 +150,12 @@ public:
         void advance(int count) { currentLen_ += count; }
         void reset() { currentLen_ = 0; }
         void truncate(int length) { currentLen_ = length; }
+        void DestroyL0Plan() noexcept;
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
         std::vector<KvLayer> kvLayers_;
+        std::unique_ptr<L0DecodePlan, L0DecodePlanDeleter> l0_plan_;
         int capacity_ = 0;
         int currentLen_ = 0;
         int cacheLayerCount_ = 0;
@@ -361,6 +367,14 @@ private:
     void free_host_embed_buffers() noexcept;
     void capture_debug_hidden(Context& ctx, const char* label, int index,
                               const void* data, size_t count);
+    bool CanUseL0DecodeStage(bool input_is_hidden, bool emit_logits) const;
+    bool BuildL0DecodePlan(Context& ctx, Session& session,
+                           bool input_is_hidden, bool emit_logits);
+    bool TryForwardL0DecodeStage(Context& ctx, Session& session,
+                                 const int* token_ids_device,
+                                 bool input_is_hidden, bool emit_logits,
+                                 int start_pos);
+    static void InvalidateL0DecodePlan(Session& session) noexcept;
 
     MuseGlimmerTextConfig cfg_{};
     int hidden_size_ = 0;

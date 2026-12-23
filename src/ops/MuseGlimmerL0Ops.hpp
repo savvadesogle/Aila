@@ -1,0 +1,70 @@
+#pragma once
+
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+namespace ops {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Raw BF16 embedding row gather reading the token id from device/host-visible USM.
+void append_muse_embed_lookup_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* embed_table, const int32_t* d_token_id, bf16* out,
+    int vocab_size, int hidden_size);
+
+// Single-row BF16 RMSNorm (weighted when w != nullptr, unweighted when w == nullptr).
+// Uses SG16 hardware reduction + vec<bf16,8> loads (WG=256).
+void append_muse_rms_norm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* x, const bf16* w, bf16* out,
+    int hidden_size, float eps);
+
+// Fused single-row post-norm residual: hidden[d] = bf16(hidden[d] + rms_norm(sublayer, w, eps)[d]).
+// Eliminates the separate norm_scratch write/read and saves 104 launches/token on 52-layer Muse.
+void append_muse_post_norm_residual_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* hidden, const bf16* sublayer, const bf16* w,
+    int hidden_size, float eps);
+
+// Fused single-row post-norm residual + next pre-norm:
+//   hidden[d] = bf16(hidden[d] + bf16(rms_norm(sublayer, post_w, post_eps)[d]))
+//   norm_out[d] = bf16(rms_norm(hidden, next_w, next_eps)[d])
+// Saves another 104 kernel launches and 104 L0 barriers per token across 52 layers.
+void append_muse_post_norm_residual_and_rmsnorm_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out,
+    int hidden_size, float post_eps, float next_eps);
+
+// Dynamic single-token Q/K RMSNorm + optional RoPE (theta > 0) + BF16 KV cache write.
+// Reads `pos = d_ctrl->step` and writes slot = is_ring ? (pos % ring_rows) : pos.
+// Note: q_norm already folds qk_scale_factor (3.87), k_norm stays constant 1.0.
+void append_muse_decode_prepare_qkv_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* q, bf16* k, const bf16* v,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* k_cache, bf16* v_cache,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads_q, int num_kv_heads, int head_dim,
+    int ring_rows, bool is_ring, float eps, float theta);
+
+// Barrier-free 32xSG16 direct ring/linear decode SDPA with fused sigmoid gate.
+// Reads `pos = d_ctrl->step`; computes vis = (window > 0) ? min(pos + 1, window) : (pos + 1)
+// and first_pos = pos + 1 - vis on GPU. Handles head_dim in {32, 64, 128, 256}.
+void append_muse_attention_decode_ring_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q, const bf16* k_cache, const bf16* v_cache,
+    bf16* out, const bf16* gate,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads, int num_kv_heads, int head_dim,
+    int ring_rows, int window);
+
+// Fused BF16 logits epilogue: x = bf16(tanh(float(x) * multiplier / cap) * cap) (or * multiplier).
+void append_muse_logits_scale_softcap_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* logits, int64_t n, float multiplier, float cap);
+
+} // namespace ops

@@ -247,6 +247,7 @@ std::size_t MuseGlimmerBnb4Backend::Session::TotalCacheBytes() const {
 }
 
 MuseGlimmerBnb4Backend::Session::~Session() {
+    DestroyL0Plan();
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
@@ -1578,6 +1579,16 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         (!stage_cfg_.is_first_stage() || (!embed_weight_ && !embed_host_.valid()))) {
         throw std::logic_error(
             "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
+    }
+
+    if (decode && !emit_all_rows_logits && !dflash_capture && !g_debug_hidden_callback) {
+        if (TryForwardL0DecodeStage(ctx, session, token_ids_device, input_is_hidden,
+                                   emit_logits, start_pos)) {
+            if (advance_session) {
+                session.advance(rows);
+            }
+            return;
+        }
     }
 
     bf16* hidden_rows = buf_.hidden.data_as<bf16>();
