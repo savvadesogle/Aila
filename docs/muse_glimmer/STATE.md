@@ -26,9 +26,16 @@
   Логи: `C:\aila\_research\mg15_pp\logs\bench\<name>_<ts>.json|log`.
 - Сборка сервера/воркера: `pwsh -NoProfile -File build.ps1 -BuildDir build-aot -Profile Dev-AOT`
   и `pwsh -NoProfile -File tools\server\build.ps1` (см. `AGENTS.md`).
-- `build-server` (8 exe, mtime 23.12 21:33 local) и `build-aot` (95 exe, 23.12 21:58 local) — пересобраны
-  в сессии Antigravity; `build-w5-g5fix` старее (20:22) — на него не опираться.
-  **Актуальность обоих каталогов относительно `32c47d4` не подтверждена** — задача B0.
+- **B0 сделан (23.12, 20:15 UTC)**: `build-aot` и `build-server` пересобраны от `38c50f8` / `Aurex@35afafb`
+  на стеке `oneapi-2026.1-local`; `build_info.json` → `buildId = aila-0.4.2-abi1-38c50f8…`,
+  `AilaServer.exe` ждёт ровно этот worker identity. `build-w5-g5fix` (20:22 local) — старее, не опираться.
+  Логи: `_research\mg15_pp\logs\build_aot_baseline.log`, `build_server_baseline.log`.
+- **Baseline-тесты зелёные** (`_research\mg15_pp\logs\baseline_tests.log`, 23.12 20:15 UTC):
+  `AilaMuseGlimmerSessionTests.exe` → «Muse Glimmer 1.5 parity tests passed», exit 0;
+  `AilaMuseGlimmerPpTests.exe` и `--real-pp` → «ALL MuseGlimmerPpTests CHECKS PASSED», exit 0.
+  Запуск: `. _research\mg15_pp\env.ps1`, env `AILA_MUSEGLIMMER_TEST_MODEL=C:\aila\_research\mg15_fixture\bnb_nf4`,
+  `AILA_MUSEGLIMMER_GOLDEN=C:\aila\_research\mg15_fixture\golden.json`, затем exe из `build-aot`; exit 77 = skip (pass).
+  У PP по умолчанию виртуальный сплит `AILA_PP_DEVICES=0,0 AILA_ALLOW_VIRTUAL_PP=1 AILA_PP_SPLIT=4,4`; `--real-pp` — на 2 GPU.
 
 ## Замеры (последние известные, 23.12)
 
@@ -62,8 +69,12 @@ PP-реле и prefill-сериализации (см. BACKLOG фаза B).
   (`MuseGlimmerBnb4Backend.cpp:359`, `Model.cpp:2445-2447`), один только для `--backend auto`, один не блокер;
   «`load()` не сбрасывает `runtime_hidden_capacity_`» — сбрасывает (`:479-481`);
   «scratch-буферы раздуваются до `micro_chunk`» — вызовы передают scratch явно (`:1719`, `:1964`).
-- **Не сверено построчно**: `MuseGlimmerL0Decode.cpp:217-224` (требование «все 5 проекций INT4Sym» —
-  блокирует асимметричный `INT4Sym MLP + NF4 Attn`), `DFlash2L0Ops.cpp:33-38` (`KernelCacheKey` без `zdev`).
+- **Подтверждено разведкой (23.12, `_research\reports\precheck-tests-and-int4sym.md`)**: `CanUseL0DecodeStage`
+  (`MuseGlimmerL0Decode.cpp:217-224`) требует **все 5 проекций INT4Sym на каждый слой** — одна негодная
+  проекция выключает L0-план на всю стадию; пер-проекционного fallback на гейте нет (хотя `BuildL0DecodePlan`
+  написан пер-проекционно). Загрузчик требует все 9 INT4Sym-тензоров на слой (`MuseGlimmerBnb4Backend.cpp:785-802`).
+  Вывод: асимметричный `INT4Sym MLP + NF4 Attn` без правки гейта и загрузчика невозможен.
+- **Не сверено построчно**: `DFlash2L0Ops.cpp:33-38` (`KernelCacheKey` без `zdev`).
 
 ## Antigravity
 
@@ -76,8 +87,8 @@ SUPERSEDED (описывает HEAD `d2ec189`).
 
 ## Следующие три шага
 
-1. **B0**: пересобрать `build-aot` + `build-server` от `32c47d4`/`35afafb`, прогнать
-   `AilaMuseGlimmerSessionTests` / `AilaMuseGlimmerPpTests` — зафиксировать зелёный baseline здесь.
-2. **A1** (нулл-дереф tied lm_head) → **A2** (BF16-голова выключает L0Decode) → **A3/A4** (alignment-gate,
-   `rows`-dispatch) — по одному субагенту, с ревью и коммитом на задачу.
-3. **B1** (GQA-16 SDPA группировка) после перф-базлайна `bench_real.ps1` на двух сплитах.
+1. **A1** (нулл-дереф tied lm_head) → **A2** (BF16-голова выключает L0Decode) → **A3/A4** (alignment-gate,
+   `rows`-dispatch) → **A5** (L0-гигиена) → **A6** (`aila_int4sym` + `--backend auto`; заодно решить,
+   ослаблять ли гейт «5 проекций» до пер-проекционного) — по одному субагенту, с ревью и коммитом на задачу.
+2. Перф-базлайн `bench_real.ps1` на двух сплитах (INT4Sym и NF4) — от него считаются все A/B фазы B.
+3. **B1** (GQA-16 SDPA группировка) — самый крупный выигрыш фазы B.

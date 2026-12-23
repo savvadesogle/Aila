@@ -17,7 +17,7 @@
 
 | id | тема | файлы | критерий приёмки | owner | статус | evidence |
 |---|---|---|---|---|---|---|
-| B0 | Пересобрать и прогнать тесты от `32c47d4`/`35afafb` | `build.ps1`, `tools\server\build.ps1` | `AilaMuseGlimmerSessionTests` и `AilaMuseGlimmerPpTests` зелёные; в STATE записаны sha и время сборки | coddy | todo | — |
+| B0 | Пересобрать и прогнать тесты от `38c50f8`/`35afafb` | `build.ps1`, `tools\server\build.ps1` | `AilaMuseGlimmerSessionTests` и `AilaMuseGlimmerPpTests` зелёные; в STATE записаны sha и время сборки | coddy | done | 23.12 20:15 UTC: `build-aot`+`build-server` от `38c50f8` (стек `oneapi-2026.1-local`, `buildId=aila-0.4.2-abi1-38c50f8…`); `logs\baseline_tests.log`: SessionTests «parity tests passed» exit 0, PpTests и `--real-pp` «ALL CHECKS PASSED» exit 0 |
 
 ## Фаза A — корректность (быстрые, без бенчей; по одному субагенту)
 
@@ -28,7 +28,7 @@
 | A3 | alignment-gate для `Gemm4BitFastEsimdKernel` (`overaligned<64>/<16>` без проверки указателей) — как в `quant_nf4_gemm.cpp:1272` | `quant_int4_nf4.cpp:822-850`, диспетчеры `:951`, `:2734`, `:2765` | при невыровненных указателях выбирается медленный путь; добавить тест на невыровненный срез | coddy | todo | — |
 | A4 | `rows`-dispatch: `<1>`-хардкод в F32-absmax fallback (`GemvNf4GateUpSwiGLUKernel<1>` при `rows>1` — молчаливая порча), отсутствие `<3>` | `quant_int4_nf4.cpp:2903-2904`, `:2656-2672`, `:2950-2953` | диспетчеризация `rows 1..4`, `rows==3` поддержан; тест на `rows=2..3` для F32-absmax | coddy | todo | — |
 | A5 | L0-гигиена: инвалидация сессионных `l0_plan_` в `SetExecutionPolicy`; сброс `pp_transport_`/`stage_cfg_` при reload; зафиксировать в коде правило «`ctx.synchronize()` дренирует только SYCL-очередь» (`needs_sycl_sync`) | `MuseGlimmerBnb4Backend.cpp:1084-1097` и reset-блок `load()` `:466-493`, `MuseGlimmerL0Decode.cpp`, `Context.hpp:743` | смена политики/перезагрузка не оставляют старый план; комментарий и флаг `needs_sycl_sync` на месте | coddy | todo | — |
-| A6 | `aila_int4sym` в `InferServerBackendFromModelDir` (ломается только `--backend auto`) и ранний `return true`, обходящий проверку размерностей Muse; заодно сверить «все 5 проекций INT4Sym» в `MuseGlimmerL0Decode.cpp:217-224` | `ServerConfig.cpp:314`, `EngineLoad.cpp:139-141`, `MuseGlimmerL0Decode.cpp:217-224` | `--backend auto` стартует INT4Sym-модель; валидация размерностей Muse выполняется; вердикт по «5 проекциям» записан в отчёт | coddy | todo | — |
+| A6 | `aila_int4sym` в `InferServerBackendFromModelDir` (ломается только `--backend auto`) и ранний `return true`, обходящий проверку размерностей Muse; «все 5 проекций INT4Sym» — **подтверждено** разведкой (`_research\reports\precheck-tests-and-int4sym.md`): гейт `MuseGlimmerL0Decode.cpp:217-224` пер-слойный all-or-nothing, `BuildL0DecodePlan` уже пер-проекционный — решить, ослаблять ли гейт (нужно для `INT4Sym MLP + NF4 Attn`) | `ServerConfig.cpp:314`, `EngineLoad.cpp:139-141`, `MuseGlimmerL0Decode.cpp:217-224` | `--backend auto` стартует INT4Sym-модель; валидация размерностей Muse выполняется; решение по гейту применено или записано в отчёт | coddy | todo | precheck: `_research\reports\precheck-tests-and-int4sym.md` |
 
 ## Фаза B — перф (каждая задача = A/B-замер)
 
