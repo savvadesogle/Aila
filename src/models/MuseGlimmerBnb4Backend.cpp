@@ -941,11 +941,17 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             }
         } else {
             // Tied fallback: reuse the BF16 embedding table [vocab, hidden] as-is.
-            if (require_bf16(text_prefix + "embed_tokens.weight",
-                            cfg.vocab_size, hidden_size_) == nullptr) {
+            // Use the tensor require_bf16 resolves, not embed_weight_: on a
+            // follower last stage embed_weight_ stays null (the embedding is
+            // loaded by the first stage) while the tied table still resolves
+            // from the shared weights map; on the first stage both are the
+            // same tensor.
+            Tensor* tied_lm_head = require_bf16(text_prefix + "embed_tokens.weight",
+                                                cfg.vocab_size, hidden_size_);
+            if (tied_lm_head == nullptr) {
                 return false;
             }
-            lm_head_.init(ctx, *embed_weight_, hidden_size_, cfg.vocab_size,
+            lm_head_.init(ctx, *tied_lm_head, hidden_size_, cfg.vocab_size,
                           /*preprocessed=*/false, /*prepare_gemv=*/false);
             AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens, zero-copy NT)");
         }

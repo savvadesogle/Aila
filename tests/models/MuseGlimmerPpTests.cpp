@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -228,6 +229,55 @@ RunResult run_workload(const std::string& modelDir, const std::vector<int>& prom
     return r;
 }
 
+// Copy the fixture into tmp/ with its untied lm_head.weight hidden from the
+// lazy weight index: the key is renamed to a model.visual.* name the text
+// loader ignores, so load() takes the tied-embedding lm_head fallback. The
+// source fixture is never modified and the shard data section stays
+// byte-identical (every other tensor keeps its offsets).
+std::string build_tied_head_model_copy(const std::string& modelDir) {
+    namespace fs = std::filesystem;
+    const fs::path src(modelDir);
+    const fs::path dst = fs::path("tmp") / "mg15_tied_head_fixture";
+    std::error_code ec;
+    fs::create_directories(dst, ec);
+    require(!ec, "Failed to create " + dst.string() + ": " + ec.message());
+    for (const char* name : {"config.json", "model-00001-of-00002.safetensors",
+                             "model.safetensors.index.json"}) {
+        fs::copy_file(src / name, dst / name, fs::copy_options::overwrite_existing, ec);
+        require(!ec, std::string("Failed to copy fixture file ") + name + ": " + ec.message());
+    }
+
+    const fs::path srcShard = src / "model-00002-of-00002.safetensors";
+    std::ifstream input(srcShard, std::ios::binary);
+    require(static_cast<bool>(input), "Failed to open " + srcShard.string());
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
+                                  std::istreambuf_iterator<char>());
+    require(bytes.size() > 8, "Shard 2 is truncated: " + srcShard.string());
+    uint64_t headerSize = 0;
+    std::memcpy(&headerSize, bytes.data(), sizeof(headerSize));
+    require(headerSize <= bytes.size() - 8, "Shard 2 has a corrupt header size");
+    std::string header(bytes.data() + 8, static_cast<size_t>(headerSize));
+    const std::string lmHeadKey = "\"lm_head.weight\":";
+    const size_t keyPos = header.find(lmHeadKey);
+    require(keyPos != std::string::npos &&
+                header.find(lmHeadKey, keyPos + 1) == std::string::npos,
+            "Shard 2 must contain exactly one lm_head.weight entry");
+    header.replace(keyPos, lmHeadKey.size(), "\"model.visual.lm_head.weight\":");
+    while (header.size() % 8 != 0) header.push_back(' ');
+
+    const fs::path dstShard = dst / "model-00002-of-00002.safetensors";
+    std::ofstream output(dstShard, std::ios::binary | std::ios::trunc);
+    require(static_cast<bool>(output), "Failed to open " + dstShard.string());
+    const uint64_t newHeaderSize = static_cast<uint64_t>(header.size());
+    output.write(reinterpret_cast<const char*>(&newHeaderSize), sizeof(newHeaderSize));
+    output.write(header.data(), static_cast<std::streamsize>(header.size()));
+    output.write(bytes.data() + 8 + static_cast<size_t>(headerSize),
+                 static_cast<std::streamsize>(bytes.size() - 8 - static_cast<size_t>(headerSize)));
+    output.close();
+    require(static_cast<bool>(output), "Failed to write " + dstShard.string());
+    return dst.string();
+}
+
 std::vector<int> parse_int_list(const std::string& raw) {
     std::vector<int> out;
     std::stringstream ss(raw);
@@ -354,6 +404,27 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
     require(model->ActiveSessions() == 0, "Releasing the session did not reset ActiveSessions");
 }
 
+void run_tied_head_follower_check(const std::string& modelDir, const Golden& golden) {
+    // A follower last stage takes the tied-lm_head fallback in load() while
+    // embed_weight_ is null there (the first stage owns the embedding), so
+    // running the tied checkpoint through PP exercises that fallback.
+    std::cout << "[PPTest] Tied lm_head (no lm_head.weight): single-device vs PP...\n";
+    const std::string tiedDir = build_tied_head_model_copy(modelDir);
+    const std::string savedDevices = get_env("AILA_PP_DEVICES");
+    const std::string savedVirtual = get_env("AILA_ALLOW_VIRTUAL_PP");
+    const std::string savedSplit = get_env("AILA_PP_SPLIT");
+    set_env("AILA_PP_DEVICES", "");
+    set_env("AILA_ALLOW_VIRTUAL_PP", "");
+    set_env("AILA_PP_SPLIT", "");
+    const RunResult tiedReference =
+        run_workload(tiedDir, golden.promptIds, golden.greedyGenerated, 8, false);
+    set_env("AILA_PP_DEVICES", savedDevices);
+    set_env("AILA_ALLOW_VIRTUAL_PP", savedVirtual);
+    set_env("AILA_PP_SPLIT", savedSplit);
+    run_virtual_or_env_pp_checks(tiedDir, golden, tiedReference);
+    std::cout << "[PPTest] tied lm_head PP parity OK\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -462,6 +533,7 @@ int main(int argc, char** argv) {
                   << " AILA_PP_SPLIT=" << get_env("AILA_PP_SPLIT") << "\n";
         try {
             run_virtual_or_env_pp_checks(modelDirectory, golden, reference);
+            run_tied_head_follower_check(modelDirectory, golden);
         } catch (const std::exception& error) {
             const std::string what = error.what();
             if (realPass &&
