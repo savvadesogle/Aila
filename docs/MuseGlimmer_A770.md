@@ -1,10 +1,10 @@
 # Muse Glimmer 1.5-30B on Intel Arc A770
 
-Aila includes a **text-only** `MuseGlimmerBnb4Backend` for the BNB NF4 **Muse Glimmer 1.5-30B** checkpoint (`--backend muse_glimmer_nf4`). This note documents the current integration state (dense NF4 text stack, pipeline parallelism, SWA ring KV, single-stage DFlash 2, standalone vision encoder) and its limits on Intel Arc A770 16 GB (DG2).
+Aila includes a **text-only** `MuseGlimmerBnb4Backend` for the BNB NF4 and Aurex INT4Sym (`aila_int4sym`) **Muse Glimmer 1.5-30B** checkpoints (`--backend muse_glimmer_nf4` or `auto`). This note documents the current integration state (dense NF4/INT4Sym text stack, pipeline parallelism, baked L0 decode relay & tail argmax, SWA ring KV, single-stage DFlash 2, standalone vision encoder) and its limits on Intel Arc A770 16 GB (DG2).
 
 ## Architecture
 
-Muse Glimmer 1.5 is a **dense** (non-MoE) decoder stack quantized with bitsandbytes NF4 (double quant; dequantized and computed in **BF16** regardless of `quantization_config.bnb_4bit_compute_dtype` being `"float16"` in checkpoint metadata), untied BF16 embedding and `lm_head`, and BF16 norms:
+Muse Glimmer 1.5 is a **dense** (non-MoE) decoder stack quantized with either bitsandbytes NF4 (double quant; dequantized and computed in **BF16** regardless of `quantization_config.bnb_4bit_compute_dtype` being `"float16"` in checkpoint metadata) or Aurex symmetric INT4 (`aila_int4sym`, zero-LUT packed U8 + BF16/F32 group-64 scales), with untied BF16 embedding and `lm_head`, and BF16 norms:
 
 - **52 decoder layers** repeating `[S, S, S, F] × 13`: three `sliding_attention` layers (sliding window `2048`, RoPE `theta 500000`) followed by one `full_attention` layer (**NoPE**, `rope_theta = 0`).
 - **Gated GQA attention**: Q/K/V projection (`qkv_proj` fused), weightless QK-norm (ones vector), Q additionally scaled by `qk_scale_factor 3.87` (K is not scaled), separate `attn_gate_proj` whose `sigmoid(attn_gate)` multiplies the attention output before `o_proj`.

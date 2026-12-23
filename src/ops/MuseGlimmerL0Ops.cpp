@@ -1096,7 +1096,7 @@ struct MuseAttnDecodeRingSplitReduceKernel {
         constexpr float kLog2e = 1.4426950408889634f;
         const int head = static_cast<int>(item.get_group(0));
         const int d = static_cast<int>(item.get_local_id(0));
-        if (head >= num_heads || d >= kHeadDim) return;
+        if (head >= num_heads) return;
 
         auto grp = item.get_group();
         auto slice_w = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSplit]>(grp);
@@ -1117,6 +1117,7 @@ struct MuseAttnDecodeRingSplitReduceKernel {
                 : 0.0f;
         }
         item.barrier(sycl::access::fence_space::local_space);
+        if (d >= kHeadDim) return;
         float l_tot = 0.0f;
         float o_val = 0.0f;
         #pragma unroll

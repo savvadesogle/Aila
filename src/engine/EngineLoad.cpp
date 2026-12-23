@@ -441,6 +441,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
             // Dense models: merge LoRA delta into base weights before backend sees them.
             // NF4 models: defer to backend (weights are packed uint8, cannot merge in-place).
+            if (model_spec_.quantization.quant_method == "aila_int4sym") {
+                AILA_LOG_ERROR("[LoRA] --lora is not supported with aila_int4sym quantized checkpoints");
+                return false;
+            }
             if (!model_spec_.is_bitsandbytes_4bit()) {
                 std::string merge_error;
                 int merged = aila::lora::LoraLoader::merge_into_weights(*ctx_, lora_adapter, *weights_, &merge_error);
