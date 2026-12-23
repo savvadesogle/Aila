@@ -376,9 +376,10 @@ private:
     bool explicitSessionsCreated_ = false;
 
     std::vector<MuseGlimmerLayer> layers_;
-    // Single shared bf16 ones vector that every layer's q_norm_weight and
-    // k_norm_weight bind (the weightless QK-norm).
+    // Separate bf16 Q/K norm vectors: K stays constant 1.0, while Q folds
+    // qk_scale_factor (3.87) so ops::scale_inplace is eliminated on every layer.
     Tensor qk_norm_ones_;
+    Tensor q_norm_scaled_;
     ProjectionScratch linear_scratch_;
 
     Tensor* embed_weight_ = nullptr;

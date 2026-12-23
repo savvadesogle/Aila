@@ -18,6 +18,16 @@ void decode_prepare_qkv_partial_ring(
     int num_heads_q, int num_kv_heads, int head_dim,
     float eps, int rotary_dim, float theta);
 
+// Direct ring-KV BF16 decode attention (zero gather copy, optional fused
+// sigmoid gate). Uses 16 interleaved slices per head (WG=512) with explicit
+// per-slice SLM dot reduction and clamped online-softmax rescaling so it stays
+// exact regardless of IGC sub-group width. Requires head_dim in {32,64,128,256}.
+void attention_decode_ring_bf16(
+    Context& ctx, const Tensor& q, const Tensor& k_ring, const Tensor& v_ring,
+    Tensor& output, const Tensor* gate_buf,
+    int num_heads, int num_kv_heads, int head_dim,
+    int first_pos, int vis, int ring_rows);
+
 // Graph-safe sparse-QSA selector validation. This node must run immediately
 // before attention_decode_exact_head256_block_native_graph: it validates every
 // active block, tail token and cache row selected by GraphControl, and marks

@@ -461,6 +461,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     sessionOwner_.reset();
     layers_.clear();
     qk_norm_ones_ = Tensor();
+    q_norm_scaled_ = Tensor();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
     lm_head_q8_weight_ = Tensor();
@@ -569,15 +570,19 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         return &weights.get(name);
     };
 
-    // Weightless QK-norm: the checkpoint has no q_norm/k_norm tensors, so the
-    // kernels are given constant bf16 ones (the RMSNorm weight) and Q is scaled
-    // by qk_scale_factor separately. One shared vector serves every layer's
-    // q_norm and k_norm instead of 2 * num_layers copies.
+    // Weightless QK-norm: keep K on constant bf16 ones and fold qk_scale_factor
+    // (3.87) into a SEPARATE Q vector (RoPE is linear, so scaling Q before RoPE
+    // matches scaling afterwards without touching K).
     {
-        std::vector<bf16> host(static_cast<size_t>(cfg.head_dim), bf16(1.0f));
+        std::vector<bf16> ones(static_cast<size_t>(cfg.head_dim), bf16(1.0f));
         qk_norm_ones_ = Tensor::allocate(ctx, {static_cast<int64_t>(cfg.head_dim)},
                                          aila::DType::bf16);
-        ctx.memcpy_h2d(qk_norm_ones_.data(), host.data(), host.size() * sizeof(bf16));
+        ctx.memcpy_h2d(qk_norm_ones_.data(), ones.data(), ones.size() * sizeof(bf16));
+
+        std::vector<bf16> qscaled(static_cast<size_t>(cfg.head_dim), bf16(cfg.qk_scale_factor));
+        q_norm_scaled_ = Tensor::allocate(ctx, {static_cast<int64_t>(cfg.head_dim)},
+                                          aila::DType::bf16);
+        ctx.memcpy_h2d(q_norm_scaled_.data(), qscaled.data(), qscaled.size() * sizeof(bf16));
     }
 
     auto erase_weight = [&](const std::string& name) {
@@ -682,7 +687,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             !layer.post_attn_ln_weight || !layer.post_ff_ln_weight) {
             return false;
         }
-        layer.q_norm_weight = &qk_norm_ones_;
+        layer.q_norm_weight = &q_norm_scaled_;
         layer.k_norm_weight = &qk_norm_ones_;
 
         layer.cacheIndex = i;
@@ -1118,34 +1123,35 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                 *layer.k_norm_weight, k_cache, v_cache, start_pos, slot,
                 nHeads, nKv, headDim, cfg_.rms_norm_eps, headDim,
                 layer.ropeTheta);
-            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
-            // Visible keys are the last min(pos + 1, window) tokens; gather
-            // them oldest -> newest into a dense cache and attend through the
-            // same tail_start window path the full-cache decode used. Row
-            // offset `window` keeps tail_start > 0, so attention_decode stays
-            // on the baseline kernel (bit-identical to the old window path)
-            // instead of its tail_start == 0 Aurex fast path.
             const int vis = std::min(start_pos + 1, window);
-            ensure_ring_scratch(ctx, 2 * window);
             const int firstPos = start_pos + 1 - vis;
-            ring_gather_decode(ctx, buf_.k_ring, k_cache, firstPos, vis,
-                               2 * window, window, nKv, headDim, ringRows);
-            ring_gather_decode(ctx, buf_.v_ring, v_cache, firstPos, vis,
-                               2 * window, window, nKv, headDim, ringRows);
-            const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
-            ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
-                                  buf_.attn_out, buf_.scores_placeholder, nHeads,
-                                  nKv, headDim, window + vis,
-                                  /*exact_partials_buf=*/nullptr,
-                                  /*gate_buf=*/&buf_.attn_gate, nullptr, 0, nullptr,
-                                  0, nullptr, nullptr, &ringWindow);
+            static const bool s_direct_ring =
+                aila::env::read_flag("AILA_MUSE_DIRECT_RING_SDPA", true);
+            if (s_direct_ring &&
+                (headDim == 32 || headDim == 64 || headDim == 128 || headDim == 256)) {
+                ops::attention_decode_ring_bf16(
+                    ctx, q_view, k_cache, v_cache, buf_.attn_out, &buf_.attn_gate,
+                    nHeads, nKv, headDim, firstPos, vis, ringRows);
+            } else {
+                ensure_ring_scratch(ctx, 2 * window);
+                ring_gather_decode(ctx, buf_.k_ring, k_cache, firstPos, vis,
+                                   2 * window, window, nKv, headDim, ringRows);
+                ring_gather_decode(ctx, buf_.v_ring, v_cache, firstPos, vis,
+                                   2 * window, window, nKv, headDim, ringRows);
+                const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
+                ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
+                                      buf_.attn_out, buf_.scores_placeholder, nHeads,
+                                      nKv, headDim, window + vis,
+                                      /*exact_partials_buf=*/nullptr,
+                                      /*gate_buf=*/&buf_.attn_gate, nullptr, 0, nullptr,
+                                      0, nullptr, nullptr, &ringWindow);
+            }
         } else {
             ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
                                             *layer.q_norm_weight, *layer.k_norm_weight,
                                             k_cache, v_cache, start_pos,
                                             nHeads, nKv, headDim, cfg_.rms_norm_eps,
                                             headDim, layer.ropeTheta, /*interleaved=*/false);
-            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
             const ops::DecodeAttnWindow windowSpec{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
             // gate_buf applies sigmoid(gate) to every head before o_proj.
             ops::attention_decode(ctx, q_view, k_cache, v_cache, buf_.attn_out,
@@ -1162,7 +1168,6 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                            rows, nKv, headDim);
         ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
                                 headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
-        ops::scale_inplace(ctx, buf_.q, cfg_.qk_scale_factor, rows * q_dim_);
 
         const int kv_len = start_pos + rows;
         if (ringLayer) {
@@ -2036,9 +2041,6 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
             Tensor gate_view = row_view(buf_.attn_gate, row, q_dim_);
             Tensor out_view = row_view(buf_.attn_out, row, q_dim_);
             if (kvLayer.ring) {
-                // Ring sliding layer: write K/V at the ring slot (RoPE keeps the
-                // absolute position), gather the visible tail oldest -> newest
-                // into a dense scratch and attend without a window.
                 const int ringRows = kvLayer.rows;
                 const int slot = startPos % ringRows;
                 ops::decode_prepare_qkv_partial_ring(
@@ -2046,23 +2048,31 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
                     *layer.k_norm_weight, kCache, vCache, startPos, slot,
                     nHeads, nKv, headDim, cfg_.rms_norm_eps, headDim,
                     layer.ropeTheta);
-                ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
                 const int vis = std::min(startPos + 1, kvLayer.window);
-                ensure_ring_scratch(ctx, 2 * kvLayer.window);
                 const int firstPos = startPos + 1 - vis;
-                ring_gather_decode(ctx, buf_.k_ring, kCache, firstPos, vis,
-                                   2 * kvLayer.window, kvLayer.window, nKv,
-                                   headDim, ringRows);
-                ring_gather_decode(ctx, buf_.v_ring, vCache, firstPos, vis,
-                                   2 * kvLayer.window, kvLayer.window, nKv,
-                                   headDim, ringRows);
-                const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
-                ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
-                                      out_view, buf_.scores_placeholder, nHeads,
-                                      nKv, headDim, kvLayer.window + vis,
-                                      /*exact_partials_buf=*/nullptr,
-                                      /*gate_buf=*/&gate_view, nullptr, 0, nullptr,
-                                      0, nullptr, nullptr, &ringWindow);
+                static const bool s_direct_ring =
+                    aila::env::read_flag("AILA_MUSE_DIRECT_RING_SDPA", true);
+                if (s_direct_ring &&
+                    (headDim == 32 || headDim == 64 || headDim == 128 || headDim == 256)) {
+                    ops::attention_decode_ring_bf16(
+                        ctx, q_view, kCache, vCache, out_view, &gate_view,
+                        nHeads, nKv, headDim, firstPos, vis, ringRows);
+                } else {
+                    ensure_ring_scratch(ctx, 2 * kvLayer.window);
+                    ring_gather_decode(ctx, buf_.k_ring, kCache, firstPos, vis,
+                                       2 * kvLayer.window, kvLayer.window, nKv,
+                                       headDim, ringRows);
+                    ring_gather_decode(ctx, buf_.v_ring, vCache, firstPos, vis,
+                                       2 * kvLayer.window, kvLayer.window, nKv,
+                                       headDim, ringRows);
+                    const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
+                    ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
+                                          out_view, buf_.scores_placeholder, nHeads,
+                                          nKv, headDim, kvLayer.window + vis,
+                                          /*exact_partials_buf=*/nullptr,
+                                          /*gate_buf=*/&gate_view, nullptr, 0, nullptr,
+                                          0, nullptr, nullptr, &ringWindow);
+                }
             } else {
                 ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
                                                 *layer.q_norm_weight,
@@ -2070,7 +2080,6 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
                                                 startPos, nHeads, nKv, headDim,
                                                 cfg_.rms_norm_eps, headDim,
                                                 layer.ropeTheta, /*interleaved=*/false);
-                ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
                 ops::attention_decode(ctx, q_view, kCache, vCache, out_view,
                                       buf_.scores_placeholder, nHeads, nKv, headDim,
                                       startPos + 1, /*exact_partials_buf=*/nullptr,

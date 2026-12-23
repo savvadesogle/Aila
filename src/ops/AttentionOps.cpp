@@ -4653,4 +4653,179 @@ void decode_prepare_qkv_partial_ring(
         });
   });
 }
+
+namespace {
+
+template <int DPerLane>
+void launch_attention_decode_ring_bf16(
+    Context& ctx, const bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,
+    bf16* o_ptr, const bf16* gate_ptr,
+    int num_heads, int num_kv_heads, int first_pos, int vis, int ring_rows) {
+  constexpr int kSlices = 32;
+  constexpr int kLanes = 16;
+  constexpr int kWg = kSlices * kLanes;  // 512
+  constexpr int kHeadDim = kLanes * DPerLane;
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int heads_per_kv = num_heads / num_kv_heads;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+  ctx.queue().submit([&](sycl::handler& cgh) {
+    sycl::local_accessor<float, 1> slice_m(sycl::range<1>(kSlices), cgh);
+    sycl::local_accessor<float, 1> slice_l(sycl::range<1>(kSlices), cgh);
+    sycl::local_accessor<float, 1> slice_acc(sycl::range<1>(kSlices * kHeadDim), cgh);
+
+    cgh.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_heads) * kWg, kWg),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int head = static_cast<int>(item.get_group(0));
+          const int lid = static_cast<int>(item.get_local_id(0));
+          const auto sg = item.get_sub_group();
+          const int slice_id = lid / kLanes;
+          const int lane = lid % kLanes;
+          const int kv_head = head / heads_per_kv;
+          const int d_base = lane * DPerLane;
+
+          constexpr int kChunk = (DPerLane >= 8) ? 8 : DPerLane;
+          using vec_t = sycl::vec<bf16, kChunk>;
+          const bf16* q_head = q_ptr + static_cast<size_t>(head) * kHeadDim + d_base;
+          float q_reg[DPerLane];
+          #pragma unroll
+          for (int off = 0; off < DPerLane; off += kChunk) {
+            const vec_t qv = *reinterpret_cast<const vec_t*>(q_head + off);
+            #pragma unroll
+            for (int j = 0; j < kChunk; ++j) q_reg[off + j] = static_cast<float>(qv[j]);
+          }
+
+          const bf16* k_head = k_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+          const bf16* v_head = v_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+
+          float m_s = -1.0e30f;
+          float l_s = 0.0f;
+          float acc[DPerLane];
+          #pragma unroll
+          for (int j = 0; j < DPerLane; ++j) acc[j] = 0.0f;
+
+          // Zero inner-loop work-group barriers: each SG16 owns an interleaved
+          // stream of keys (16 lanes * DPerLane bf16 = 256 B burst at D=128)
+          // and reduces Q*K via pinned SG16 hardware shuffle.
+          for (int t = slice_id; t < vis; t += kSlices) {
+            const int slot = (first_pos + t) % ring_rows;
+            const bf16* k_row = k_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+            float partial = 0.0f;
+            #pragma unroll
+            for (int off = 0; off < DPerLane; off += kChunk) {
+              const vec_t kv = *reinterpret_cast<const vec_t*>(k_row + off);
+              #pragma unroll
+              for (int j = 0; j < kChunk; ++j) {
+                partial = sycl::fma(q_reg[off + j], static_cast<float>(kv[j]), partial);
+              }
+            }
+            const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
+            const float score = dot * scale;
+            const float new_m = sycl::fmax(m_s, score);
+            const float alpha = (m_s <= -1.0e29f)
+                                    ? 0.0f
+                                    : sycl::native::exp2((m_s - new_m) * kLog2e);
+            const float p = sycl::native::exp2((score - new_m) * kLog2e);
+            l_s = sycl::fma(l_s, alpha, p);
+            m_s = new_m;
+
+            const bf16* v_row = v_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+            #pragma unroll
+            for (int off = 0; off < DPerLane; off += kChunk) {
+              const vec_t vv = *reinterpret_cast<const vec_t*>(v_row + off);
+              #pragma unroll
+              for (int j = 0; j < kChunk; ++j) {
+                acc[off + j] = sycl::fma(p, static_cast<float>(vv[j]), acc[off + j] * alpha);
+              }
+            }
+          }
+
+          if (lane == 0) {
+            slice_m[slice_id] = m_s;
+            slice_l[slice_id] = l_s;
+          }
+          float* my_acc = &slice_acc[slice_id * kHeadDim + d_base];
+          #pragma unroll
+          for (int j = 0; j < DPerLane; ++j) my_acc[j] = acc[j];
+          item.barrier(sycl::access::fence_space::local_space);
+
+          if (lid < kHeadDim) {
+            float m_max = -1.0e30f;
+            #pragma unroll
+            for (int s = 0; s < kSlices; ++s) {
+              if (slice_l[s] > 0.0f) m_max = sycl::fmax(m_max, slice_m[s]);
+            }
+            float l_tot = 0.0f;
+            float o_val = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < kSlices; ++s) {
+              const float ls = slice_l[s];
+              if (ls > 0.0f) {
+                const float w = sycl::native::exp2((slice_m[s] - m_max) * kLog2e);
+                l_tot = sycl::fma(ls, w, l_tot);
+                o_val = sycl::fma(slice_acc[s * kHeadDim + lid], w, o_val);
+              }
+            }
+            float val = (l_tot > 0.0f) ? (o_val / l_tot) : 0.0f;
+            const size_t out_idx = static_cast<size_t>(head) * kHeadDim + lid;
+            if (gate_ptr) {
+              const float g = static_cast<float>(gate_ptr[out_idx]);
+              val *= 1.0f / (1.0f + sycl::native::exp(-g));
+            }
+            o_ptr[out_idx] = bf16(val);
+          }
+        });
+  });
+}
+
+} // namespace
+
+void attention_decode_ring_bf16(
+    Context& ctx, const Tensor& q, const Tensor& k_ring, const Tensor& v_ring,
+    Tensor& output, const Tensor* gate_buf,
+    int num_heads, int num_kv_heads, int head_dim,
+    int first_pos, int vis, int ring_rows) {
+  if (vis <= 0 || num_heads <= 0 || num_kv_heads <= 0 || ring_rows <= 0) {
+    throw std::invalid_argument("attention_decode_ring_bf16: dimensions must be positive");
+  }
+  if (first_pos < 0 || (num_heads % num_kv_heads) != 0) {
+    throw std::invalid_argument("attention_decode_ring_bf16: invalid first_pos or GQA ratio");
+  }
+  if (q.dtype() != aila::DType::bf16 || k_ring.dtype() != aila::DType::bf16 ||
+      v_ring.dtype() != aila::DType::bf16 || output.dtype() != aila::DType::bf16) {
+    throw std::invalid_argument("attention_decode_ring_bf16: requires BF16 tensors");
+  }
+  const bf16* gate_ptr = (gate_buf && gate_buf->valid()) ? gate_buf->data_as<bf16>() : nullptr;
+  switch (head_dim) {
+    case 32:
+      launch_attention_decode_ring_bf16<2>(
+          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+          first_pos, vis, ring_rows);
+      break;
+    case 64:
+      launch_attention_decode_ring_bf16<4>(
+          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+          first_pos, vis, ring_rows);
+      break;
+    case 128:
+      launch_attention_decode_ring_bf16<8>(
+          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+          first_pos, vis, ring_rows);
+      break;
+    case 256:
+      launch_attention_decode_ring_bf16<16>(
+          ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+          output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+          first_pos, vis, ring_rows);
+      break;
+    default:
+      throw std::invalid_argument(
+          "attention_decode_ring_bf16: unsupported head_dim (expected 32/64/128/256)");
+  }
+}
+
 } // namespace ops
