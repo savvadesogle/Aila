@@ -740,6 +740,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     runtime_seq_capacity_ = 0;
     ensure_runtime_buffers(ctx, 1);
 
+    const bool compact_absmax = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true);
+    int compacted_projs = 0;
+    size_t saved_absmax_bytes = 0;
     for (int i = stage_l_begin; i < stage_l_end; ++i) {
         auto& layer = layers_[static_cast<size_t>(i)];
         layer.qkv_proj.ApplyPolicy(policy_);
@@ -747,6 +750,24 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         layer.o_proj.ApplyPolicy(policy_);
         layer.gate_up_proj.ApplyPolicy(policy_);
         layer.down_proj.ApplyPolicy(policy_);
+        if (compact_absmax) {
+            for (Projection* proj : {&layer.qkv_proj, &layer.attn_gate_proj,
+                                     &layer.o_proj, &layer.gate_up_proj,
+                                     &layer.down_proj}) {
+                auto* bnb = proj->AsNf4();
+                if (!bnb || bnb->has_bf16_absmax() || !bnb->absmax_f32_tensor().valid()) continue;
+                const size_t f32_bytes = bnb->absmax_f32_tensor().size_bytes();
+                if (bnb->compact_absmax_to_bf16(ctx)) {
+                    ++compacted_projs;
+                    saved_absmax_bytes += f32_bytes / 2;
+                }
+            }
+        }
+    }
+    if (compact_absmax && compacted_projs > 0) {
+        AILA_LOG_INFO("[MuseGlimmer] Stage %d/%d: compacted %d NF4 absmax tables F32->BF16 (saved %.1f MiB VRAM)",
+                      stage_cfg_.stage_id, stage_cfg_.stage_count, compacted_projs,
+                      saved_absmax_bytes / (1024.0 * 1024.0));
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
 

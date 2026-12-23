@@ -73,6 +73,7 @@ constexpr double kMinCosine = 0.99;
 // on every step.
 constexpr float kGreedyMarginThreshold = 0.06f;
 constexpr float kMaxTieLogitGap = 0.02f;
+constexpr float kMaxTieLogitGapBf16Absmax = 0.035f;
 constexpr float kMaxStepArgmaxLogitDelta = 0.05f;
 // Last-token hidden states are BF16 residual streams; golden max|h| grows from
 // 2.5 (embed) to ~10 (layer 7), so one bf16 ULP of the residual scale is
@@ -1077,16 +1078,20 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         } else if (margin < kGreedyMarginThreshold) {
             // A tie inside the bf16 noise floor. (a) the golden margin must be
             // below kGreedyMarginThreshold (checked by this branch), (b) our own
-            // gap between our argmax and the golden token must be <= 0.02.
+            // gap between our argmax and the golden token must stay within the
+            // active absmax tolerance (0.02 for F32, 0.035 for BF16 absmax).
+            const float tieLimit = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true)
+                ? kMaxTieLogitGapBf16Absmax
+                : kMaxTieLogitGap;
             const float gapInOurLogits =
                 ourArgmaxLogit - logits[static_cast<size_t>(golden.greedyGenerated[i])];
             std::cout << "[INFO] Greedy step " << i << " resolved a small golden margin (" << margin
                       << "): golden " << golden.greedyGenerated[i] << ", got " << next
                       << " (our logit gap " << std::setprecision(4) << gapInOurLogits << ")"
                       << std::endl;
-            expect(gapInOurLogits <= kMaxTieLogitGap,
+            expect(gapInOurLogits <= tieLimit,
                    "Greedy token " + std::to_string(i) + " contradicts the golden token by " +
-                       std::to_string(gapInOurLogits) + " (> " + std::to_string(kMaxTieLogitGap) +
+                       std::to_string(gapInOurLogits) + " (> " + std::to_string(tieLimit) +
                        ")");
             ++toleratedTies;
         } else {
