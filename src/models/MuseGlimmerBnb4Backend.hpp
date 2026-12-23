@@ -7,6 +7,7 @@
 #include "../memory/KVCache.hpp"
 #include "../ops/Ops.hpp"
 #include "../ops/Projection.hpp"
+#include "../utils/SafeTensors.hpp"
 #include "engine/Types.hpp"
 #include "PipelineParallel.hpp"
 
@@ -355,6 +356,9 @@ private:
     // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
     // head_dim] per K/V (rows = sliding_window).
     void ensure_ring_scratch(Context& ctx, int rows);
+    void run_embed_lookup(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
+    void run_lm_head(Context& ctx, Tensor& input, Tensor& output, int rows);
+    void free_host_embed_buffers() noexcept;
     void capture_debug_hidden(Context& ctx, const char* label, int index,
                               const void* data, size_t count);
 
@@ -378,8 +382,19 @@ private:
     ProjectionScratch linear_scratch_;
 
     Tensor* embed_weight_ = nullptr;
+    HostTensorView embed_host_{};
+    int* embed_host_ids_ = nullptr;
+    uint8_t* embed_host_rows_ = nullptr;
+    int embed_host_cap_ = 0;
+    sycl::event embed_h2d_event_{};
     Tensor* final_norm_weight_ = nullptr;
     Linear lm_head_;
+    Tensor lm_head_q8_weight_;
+    Tensor lm_head_q8_scale_;
+    bool lm_head_q8_enabled_ = false;
+    Tensor lm_head_nf4_weight_;
+    Tensor lm_head_nf4_absmax_;
+    bool lm_head_nf4_enabled_ = false;
 
     Buffers buf_;
     // View over buf_.logits with the current call's [rows, vocab] shape.

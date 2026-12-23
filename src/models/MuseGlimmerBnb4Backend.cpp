@@ -252,6 +252,24 @@ MuseGlimmerBnb4Backend::Session::~Session() {
     }
 }
 
+void MuseGlimmerBnb4Backend::free_host_embed_buffers() noexcept {
+    if (context_) {
+        try {
+            if (embed_h2d_event_ != sycl::event{}) embed_h2d_event_.wait();
+        } catch (...) {}
+        if (embed_host_ids_) {
+            try { context_->free_host(embed_host_ids_); } catch (...) {}
+            embed_host_ids_ = nullptr;
+        }
+        if (embed_host_rows_) {
+            try { context_->free_host(embed_host_rows_); } catch (...) {}
+            embed_host_rows_ = nullptr;
+        }
+    }
+    embed_host_cap_ = 0;
+    embed_h2d_event_ = sycl::event{};
+}
+
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
     // Tear down the transport first so follower workers never block on a
     // boundary whose peer is already being released.
@@ -264,6 +282,7 @@ MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
+    free_host_embed_buffers();
 }
 
 std::unique_ptr<MuseGlimmerBnb4Backend::Session>
@@ -437,12 +456,19 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     // Session is published. Discard every binding and allocation from the old
     // execution slot only after its queue has finished.
     if (context_) context_->synchronize();
+    free_host_embed_buffers();
     defaultSession_.reset();
     sessionOwner_.reset();
     layers_.clear();
     qk_norm_ones_ = Tensor();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
+    lm_head_q8_weight_ = Tensor();
+    lm_head_q8_scale_ = Tensor();
+    lm_head_q8_enabled_ = false;
+    lm_head_nf4_weight_ = Tensor();
+    lm_head_nf4_absmax_ = Tensor();
+    lm_head_nf4_enabled_ = false;
     logitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
@@ -456,6 +482,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     kv_full_capacity_ = 0;
     ring_scratch_rows_ = 0;
     embed_weight_ = nullptr;
+    embed_host_ = {};
     final_norm_weight_ = nullptr;
     context_ = &ctx;
     if (!has_explicit_policy_) {
@@ -598,13 +625,47 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         return true;
     };
     // --- Embedding (BF16, [vocab, hidden]), first stage only ---
+    const bool large_model_embed = (hidden_size_ >= 4096 || cfg.num_hidden_layers >= 48);
+    const bool use_host_embed = aila::env::read_flag("AILA_MUSE_HOST_EMBED", large_model_embed);
+    const bool has_untied_head = weights.has("lm_head.weight") ||
+                                 weights.has_host("lm_head.weight") ||
+                                 weights.has(text_prefix + "lm_head.weight") ||
+                                 weights.has_host(text_prefix + "lm_head.weight");
     if (stage_cfg_.is_first_stage()) {
-        embed_weight_ = require_bf16(text_prefix + "embed_tokens.weight",
-                                     cfg.vocab_size, hidden_size_);
-        if (!embed_weight_) return false;
-        AILA_LOG_INFO("[MuseGlimmer] embed_tokens loaded (bf16)");
+        const std::string embed_name = text_prefix + "embed_tokens.weight";
+        const HostTensorView host_view =
+            (use_host_embed && has_untied_head && weights.has_host(embed_name))
+                ? weights.host_view(embed_name)
+                : HostTensorView{};
+        if (host_view.valid() && host_view.dtype == DT_BF16 &&
+            host_view.shape.size() == 2 &&
+            host_view.shape[0] == cfg.vocab_size &&
+            host_view.shape[1] == hidden_size_) {
+            embed_host_ = host_view;
+            embed_weight_ = nullptr;
+            embed_host_cap_ = kMaxPrefillRowsPerChunk;
+            embed_host_ids_ = static_cast<int*>(
+                ctx.alloc_host(static_cast<size_t>(embed_host_cap_) * sizeof(int)));
+            embed_host_rows_ = static_cast<uint8_t*>(
+                ctx.alloc_host(static_cast<size_t>(embed_host_cap_) *
+                               static_cast<size_t>(hidden_size_) * sizeof(bf16)));
+            if (!embed_host_ids_ || !embed_host_rows_) {
+                free_host_embed_buffers();
+                set_error("Muse Glimmer: failed to allocate pinned host embedding buffers");
+                return false;
+            }
+            AILA_LOG_INFO("[MuseGlimmer] embed_tokens kept on host mmap (saved %.1f MiB VRAM)",
+                          (static_cast<double>(cfg.vocab_size) * hidden_size_ * sizeof(bf16)) /
+                              (1024.0 * 1024.0));
+        } else {
+            embed_host_ = {};
+            embed_weight_ = require_bf16(embed_name, cfg.vocab_size, hidden_size_);
+            if (!embed_weight_) return false;
+            AILA_LOG_INFO("[MuseGlimmer] embed_tokens loaded (bf16)");
+        }
     } else {
         embed_weight_ = nullptr;
+        embed_host_ = {};
     }
 
     // --- Decoder layers owned by this stage only ---
@@ -713,9 +774,65 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         if (!lm_head_name.empty()) {
             Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
             if (!lm_w) return false;
-            lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/false,
-                          /*prepare_gemv=*/false);
-            AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16, zero-copy NT)");
+            const bool bf16_scales = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true);
+            const bool want_nf4_head = aila::env::read_flag("AILA_MUSE_LM_HEAD_NF4", false);
+            const bool want_q8_head = !want_nf4_head &&
+                aila::env::read_flag("AILA_MUSE_LM_HEAD_Q8", large_model_embed);
+            const size_t bf16_bytes =
+                static_cast<size_t>(cfg.vocab_size) * static_cast<size_t>(hidden_size_) * sizeof(bf16);
+            if (want_nf4_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
+                lm_head_nf4_weight_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_ / 2}, aila::DType::u8);
+                lm_head_nf4_absmax_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_ / 64},
+                    bf16_scales ? aila::DType::bf16 : aila::DType::f32);
+                aurex::quantize_bf16_to_nf4_64(
+                    ctx.aurex(), lm_w->data_as<bf16>(),
+                    lm_head_nf4_weight_.data_as<uint8_t>(), lm_head_nf4_absmax_.data(),
+                    bf16_scales ? aurex::DType::BF16 : aurex::DType::F32,
+                    cfg.vocab_size, hidden_size_);
+                ctx.synchronize();
+                weights.erase(lm_head_name);
+                lm_head_nf4_enabled_ = true;
+                const size_t nf4_bytes =
+                    lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes();
+                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to NF4 group-64 (%s scales, %.1f MiB, saved %.1f MiB VRAM)",
+                              bf16_scales ? "bf16" : "f32",
+                              nf4_bytes / (1024.0 * 1024.0),
+                              (bf16_bytes > nf4_bytes ? bf16_bytes - nf4_bytes : 0) / (1024.0 * 1024.0));
+            } else if (want_q8_head && (hidden_size_ % 64) == 0 && (cfg.vocab_size % 16) == 0 &&
+                       ops::bf16_q8_head_supported(ctx, hidden_size_, cfg.vocab_size)) {
+                lm_head_q8_weight_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_}, aila::DType::s8);
+                lm_head_q8_scale_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_ / 64}, aila::DType::f32);
+                ops::quantize_bf16_weights_q8_64(ctx, *lm_w, lm_head_q8_weight_, lm_head_q8_scale_);
+                if (bf16_scales) {
+                    Tensor scale_bf16 = Tensor::allocate(
+                        ctx, {cfg.vocab_size, hidden_size_ / 64}, aila::DType::bf16);
+                    const int64_t scale_elems = lm_head_q8_scale_.numel();
+                    aurex::cast_tensor(
+                        ctx.aurex(),
+                        aurex::TensorView::make_1d(lm_head_q8_scale_.data(), scale_elems, aurex::DType::F32),
+                        aurex::TensorView::make_1d(scale_bf16.data(), scale_elems, aurex::DType::BF16));
+                    ctx.synchronize();
+                    lm_head_q8_scale_ = std::move(scale_bf16);
+                } else {
+                    ctx.synchronize();
+                }
+                weights.erase(lm_head_name);
+                lm_head_q8_enabled_ = true;
+                const size_t q8_bytes =
+                    lm_head_q8_weight_.size_bytes() + lm_head_q8_scale_.size_bytes();
+                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to Q8 group-64 (%s scales, %.1f MiB, saved %.1f MiB VRAM)",
+                              bf16_scales ? "bf16" : "f32",
+                              q8_bytes / (1024.0 * 1024.0),
+                              (bf16_bytes > q8_bytes ? bf16_bytes - q8_bytes : 0) / (1024.0 * 1024.0));
+            } else {
+                lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/false,
+                              /*prepare_gemv=*/false);
+                AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16, zero-copy NT)");
+            }
         } else {
             // Tied fallback: reuse the BF16 embedding table [vocab, hidden] as-is.
             if (require_bf16(text_prefix + "embed_tokens.weight",
@@ -1203,13 +1320,128 @@ MuseGlimmerBnb4Backend::Session& MuseGlimmerBnb4Backend::DefaultSession(Context&
     return *defaultSession_;
 }
 
+void MuseGlimmerBnb4Backend::run_embed_lookup(Context& ctx, const int* token_ids_device,
+                                              int count, Tensor& dst) {
+    if (!embed_host_.valid()) {
+        if (!embed_weight_) {
+            throw std::logic_error("MuseGlimmerBnb4Backend: embedding is not resident");
+        }
+        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+    const int64_t vocab_rows = embed_host_.shape[0];
+    bf16* dst_base = dst.data_as<bf16>();
+    for (int off = 0; off < count; off += embed_host_cap_) {
+        const int chunk = std::min(embed_host_cap_, count - off);
+        // Blocking readback also drains any previous async h2d from embed_host_rows_.
+        ctx.memcpy_d2h(embed_host_ids_, token_ids_device + off,
+                       static_cast<size_t>(chunk) * sizeof(int));
+        for (int t = 0; t < chunk; ++t) {
+            const int id = embed_host_ids_[t];
+            if (id < 0 || id >= vocab_rows) {
+                throw std::runtime_error("MuseGlimmerBnb4Backend: token id " +
+                                         std::to_string(id) + " outside embedding table");
+            }
+            std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
+                        embed_host_.ptr + static_cast<size_t>(id) * row_bytes,
+                        row_bytes);
+        }
+        embed_h2d_event_ = ctx.memcpy_h2d_async(
+            dst_base + static_cast<size_t>(off) * static_cast<size_t>(hidden_size_),
+            embed_host_rows_, static_cast<size_t>(chunk) * row_bytes);
+    }
+}
+
+void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& output, int rows) {
+    if (lm_head_nf4_enabled_) {
+        const auto w_v = aurex::TensorView::make_2d(
+            lm_head_nf4_weight_.data(), cfg_.vocab_size, hidden_size_ / 2, aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
+            lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        if (rows <= 4) {
+            const auto x_v = (rows == 1)
+                ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(input.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = (rows == 1)
+                ? aurex::TensorView::make_1d(output.data(), cfg_.vocab_size, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
+        } else if (rows <= 16) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto xc = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                          hidden_size_, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                          chunk, hidden_size_, aurex::DType::BF16);
+                const auto yc = (chunk == 1)
+                    ? aurex::TensorView::make_1d(
+                          output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                          cfg_.vocab_size, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(
+                          output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                          chunk, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64, nullptr);
+            }
+        } else {
+            const auto x_v = aurex::TensorView::make_2d(
+                input.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(
+                output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+        }
+        return;
+    }
+    if (lm_head_q8_enabled_) {
+        const auto w_v = aurex::TensorView::make_2d(
+            lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
+        const auto s_v = aurex::TensorView::make_2d(
+            lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64,
+            lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        if (rows <= 4) {
+            const auto x_v = aurex::TensorView::make_2d(
+                input.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(
+                output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+        } else if (rows <= 16) {
+            for (int off = 0; off < rows; off += 4) {
+                const int chunk = std::min(4, rows - off);
+                const auto xc = aurex::TensorView::make_2d(
+                    input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                    chunk, hidden_size_, aurex::DType::BF16);
+                const auto yc = aurex::TensorView::make_2d(
+                    output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                    chunk, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64);
+            }
+        } else {
+            const auto x_v = aurex::TensorView::make_2d(
+                input.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(
+                output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            aurex::gemm_w8a16_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+        }
+        return;
+    }
+    if (rows <= 4) {
+        lm_head_.ForwardDecodeRows(ctx, input, output, rows);
+    } else {
+        lm_head_.forward(ctx, input, output, rows);
+    }
+}
+
 void MuseGlimmerBnb4Backend::EmbedTokens(Context& ctx, const int* token_ids_device,
                                          int count, Tensor& dst) {
     if (&ctx != context_) {
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::EmbedTokens: context does not match the loaded model");
     }
-    if (!embed_weight_) {
+    if (!embed_weight_ && !embed_host_.valid()) {
         throw std::logic_error("MuseGlimmerBnb4Backend::EmbedTokens: embedding is not resident");
     }
     if (count <= 0 || !token_ids_device) {
@@ -1223,7 +1455,7 @@ void MuseGlimmerBnb4Backend::EmbedTokens(Context& ctx, const int* token_ids_devi
     }
     // Raw embed_tokens rows: no post-embedding RMSNorm (the DFlash 2 draft
     // conditions on the untransformed target embeddings, like Qwen3.5).
-    ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, count, dst, hidden_size_);
+    run_embed_lookup(ctx, token_ids_device, count, dst);
 }
 
 void MuseGlimmerBnb4Backend::ForwardLmHead(Context& ctx, Tensor& input, Tensor& output,
@@ -1238,7 +1470,7 @@ void MuseGlimmerBnb4Backend::ForwardLmHead(Context& ctx, Tensor& input, Tensor& 
     }
     // Raw BF16 lm_head logits without the target epilogue: the draft selector
     // applies the draft config's own output_multiplier / final_logit_softcapping.
-    lm_head_.forward(ctx, input, output, rows);
+    run_lm_head(ctx, input, output, rows);
 }
 
 Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& session,
@@ -1350,7 +1582,8 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     if (last_stage_logits && !final_norm_weight_) {
         throw std::logic_error("MuseGlimmerBnb4Backend::ForwardStage: missing final norm");
     }
-    if (!input_is_hidden && (!stage_cfg_.is_first_stage() || !embed_weight_)) {
+    if (!input_is_hidden &&
+        (!stage_cfg_.is_first_stage() || (!embed_weight_ && !embed_host_.valid()))) {
         throw std::logic_error(
             "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
     }
@@ -1377,8 +1610,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         if (!input_is_hidden) {
             // Embedding lookup followed by the weightless RMSNorm that becomes
             // the residual stream the first layer reads.
-            ops::embedding_lookup(ctx, *embed_weight_, token_ids_device + row_begin, chunk,
-                                  buf_.normed, H);
+            run_embed_lookup(ctx, token_ids_device + row_begin, chunk, buf_.normed);
             ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, hidden_chunk, chunk, H);
         }
         const bf16* chunk_hidden = hidden_chunk.data_as<bf16>();
@@ -1423,7 +1655,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
             Tensor all_logits = Tensor::view(
                 ctx, verify_logits_bf16_.data_as<bf16>() + logits_offset,
                 {chunk, static_cast<int64_t>(V)});
-            lm_head_.forward(ctx, buf_.normed, all_logits, chunk);
+            run_lm_head(ctx, buf_.normed, all_logits, chunk);
             Tensor epilogue_bf16 = Tensor::view(
                 ctx, verify_logits_bf16_.data_as<bf16>() + logits_offset,
                 {chunk, static_cast<int64_t>(V)});
@@ -1453,7 +1685,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
 
         Tensor logits_row = Tensor::view(ctx, buf_.logits.data(),
                                          {1, static_cast<int64_t>(V)});
-        lm_head_.forward(ctx, last_normed, logits_row, 1);
+        run_lm_head(ctx, last_normed, logits_row, 1);
         apply_logits_epilogue(ctx, 1);
     }
 
@@ -1769,7 +2001,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
         return Tensor::view(ctx, pointer, {1, static_cast<int64_t>(width)});
     };
 
-    ops::embedding_lookup(ctx, *embed_weight_, deviceTokenIds, batchSize, buf_.normed, H);
+    run_embed_lookup(ctx, deviceTokenIds, batchSize, buf_.normed);
     ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, batchSize, H);
 
     // Only the layers owned by this stage take part: a follower stage's
@@ -1873,7 +2105,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     Tensor logits_rows = Tensor::view(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
-    lm_head_.ForwardDecodeRows(ctx, buf_.normed, logits_rows, batchSize);
+    run_lm_head(ctx, buf_.normed, logits_rows, batchSize);
     apply_logits_epilogue(ctx, batchSize);
 
     // Publish logical lengths only after every row's complete forward has
