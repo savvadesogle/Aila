@@ -2473,7 +2473,22 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         else if (options.backend == "yolo26") assignSingleMedia(options.yoloModelDirectory, "--yolo-model");
     }
 
-    if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && options.backend == "qwen4exp_nf4") {
+    // Pipeline parallelism is driven by the AILA_PP_DEVICES env (the --pp-devices
+    // flag is stored there too); resolve it early so the prefill chunk bump below
+    // can see it.
+    const auto ppDevicesOpt = [&]() -> std::optional<std::string> {
+        if (auto it = options.env.find("AILA_PP_DEVICES"); it != options.env.end() && !it->second.empty()) {
+            return it->second;
+        }
+        return ReadProcessEnvUtf8("AILA_PP_DEVICES");
+    }();
+    const bool musePpPipeline = options.backend == "muse_glimmer_nf4" &&
+        ppDevicesOpt.has_value() && ppDevicesOpt->find(',') != std::string::npos;
+    if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize &&
+        (options.backend == "qwen4exp_nf4" || musePpPipeline)) {
+        // Muse Glimmer with PP: the head feeds the whole prompt to the micro-chunk
+        // prefill pipeline in one call (the 512-token default never reaches it).
+        // Non-PP Muse keeps the 512 default for session scheduling fairness.
         options.prefillChunkSize = 8192;
     }
     {
@@ -2522,12 +2537,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     // GPU-resident across 2..4 sessions (~488 MB/session) exhausts DXGI headroom and
     // triggers WDDM paging. Auto-enable QSA KV streaming (~165 MB/session) unless
     // explicitly configured by the user.
-    const auto ppDevicesOpt = [&]() -> std::optional<std::string> {
-        if (auto it = options.env.find("AILA_PP_DEVICES"); it != options.env.end() && !it->second.empty()) {
-            return it->second;
-        }
-        return ReadProcessEnvUtf8("AILA_PP_DEVICES");
-    }();
+    // PP support for Muse prefill (the early ppDevicesOpt lookup above) is the
+    // only other user of AILA_PP_DEVICES before this point.
     if (!cliProvided.dpDevices && !filePresence.dpDevices && options.dpDevices.empty()) {
         if (const auto envDp = ReadProcessEnvUtf8("AILA_DP_DEVICES"); envDp && !envDp->empty()) {
             options.dpDevices = *envDp;

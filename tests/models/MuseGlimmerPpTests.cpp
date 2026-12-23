@@ -1,6 +1,10 @@
+#include "core/Context.hpp"
 #include "engine/Types.hpp"
 #include "inference/Model.hpp"
 #include "inference/Request.hpp"
+#include "models/MuseGlimmerBnb4Backend.hpp"
+#include "utils/ModelSpec.hpp"
+#include "utils/SafeTensors.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -425,6 +430,228 @@ void run_tied_head_follower_check(const std::string& modelDir, const Golden& gol
     std::cout << "[PPTest] tied lm_head PP parity OK\n";
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    std::string saved;
+    explicit ScopedEnvVar(std::string n) : name(std::move(n)), saved(get_env(name.c_str())) {}
+    ~ScopedEnvVar() { set_env(name.c_str(), saved); }
+};
+
+struct DebugCaptureRecord {
+    std::thread::id caller_tid;
+    bool wrong_thread = false;
+    bool saw_layer0 = false;
+    bool saw_last_layer = false;
+    bool saw_final_norm = false;
+    int last_layer_idx = -1;
+    bool out_of_order = false;
+};
+
+void pp_debug_capture_cb(void* user, Context&, const char* name, const void*, size_t) {
+    auto* rec = static_cast<DebugCaptureRecord*>(user);
+    if (std::this_thread::get_id() != rec->caller_tid) rec->wrong_thread = true;
+    const std::string s(name ? name : "");
+    if (s == "final_norm") {
+        rec->saw_final_norm = true;
+        return;
+    }
+    if (s.rfind("layer_", 0) == 0) {
+        const int idx = std::stoi(s.substr(6));
+        if (idx == 0) rec->saw_layer0 = true;
+        if (idx < rec->last_layer_idx) rec->out_of_order = true;
+        rec->last_layer_idx = idx;
+    }
+}
+
+void run_b3_prefill_pipeline_checks(const std::string& modelDir, const Golden& golden) {
+    std::cout << "[PPTest] B3 prefill pipeline checks (auto tier, boundaries, fail seam, debug override)...\n";
+    auto makePrompt = [&](int len) {
+        std::vector<int> ids;
+        ids.reserve(static_cast<size_t>(len));
+        const int cycle = static_cast<int>(golden.promptIds.size());
+        for (int i = 0; i < len; ++i) {
+            ids.push_back(golden.promptIds[static_cast<size_t>(i % cycle)]);
+        }
+        return ids;
+    };
+
+    const std::vector<int> prompt1024 = makePrompt(1024);
+    const std::vector<int> prompt600 = makePrompt(600);
+
+    auto runtime = DeviceRuntime::Create();
+    ModelOptions options;
+    options.maxSequenceLength = 1024;
+    options.maxSessions = 2;
+    options.maxRecurrentSnapshots = 0;
+    auto model = LoadedModel::LoadMuseGlimmerNf4(runtime, modelDir, options);
+    auto session = model->CreateSession();
+    require(session != nullptr, "B3 CreateSession returned null");
+
+    // 1. Auto tier at count=1024 (env unset -> micro_chunk=512 -> 512+512)
+    //    vs explicit serialized (micro_chunk=0).
+    std::vector<float> auto1024;
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        ScopedEnvVar envFail("AILA_PP_TEST_FAIL_CHUNK");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "");
+        set_env("AILA_PP_TEST_FAIL_CHUNK", "");
+        session->Reset();
+        auto1024 = session->ForwardLogits(prompt1024);
+        require(session->ContextLength() == 1024, "B3 auto 1024 did not advance length to 1024");
+
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "0");
+        session->Reset();
+        const auto ser1024 = session->ForwardLogits(prompt1024);
+        require(session->ContextLength() == 1024, "B3 serialized 1024 did not advance length to 1024");
+        const float diff = max_abs_diff(auto1024, ser1024);
+        std::cout << "[PPTest] B3 auto(1024) vs serialized max_abs_diff=" << std::fixed
+                  << std::setprecision(6) << diff << "\n";
+        require(diff <= 0.05f, "B3 auto(1024) diverged from serialized > 0.05");
+        require(argmax_logits(auto1024) == argmax_logits(ser1024),
+                "B3 auto(1024) argmax differs from serialized");
+    }
+
+    // 2. Boundary shapes: 600 with micro=512 (512+88) and 1024 with micro=341 (341,341,341,1).
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "0");
+        session->Reset();
+        const auto ser600 = session->ForwardLogits(prompt600);
+
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "512");
+        session->Reset();
+        const auto pipe600 = session->ForwardLogits(prompt600);
+        require(session->ContextLength() == 600, "B3 pipe 600 did not advance length to 600");
+        const float d600 = max_abs_diff(pipe600, ser600);
+        std::cout << "[PPTest] B3 pipe(600, micro=512) max_abs_diff=" << d600 << "\n";
+        require(d600 <= 0.05f, "B3 pipe 600 diverged from serialized > 0.05");
+        require(argmax_logits(pipe600) == argmax_logits(ser600), "B3 pipe 600 argmax mismatch");
+
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "341");
+        session->Reset();
+        const auto pipe341 = session->ForwardLogits(prompt1024);
+        require(session->ContextLength() == 1024, "B3 pipe 1024 (micro=341) length mismatch");
+        const float d341 = max_abs_diff(pipe341, auto1024);
+        std::cout << "[PPTest] B3 pipe(1024, micro=341 -> tail=1) max_abs_diff=" << d341 << "\n";
+        require(d341 <= 0.05f, "B3 pipe 1024 (micro=341) diverged > 0.05");
+        require(argmax_logits(pipe341) == argmax_logits(auto1024),
+                "B3 pipe 1024 (micro=341) argmax mismatch");
+    }
+
+    // 3. Failure mid-pipeline KV consistency (direct backend, because
+    //    Session::ForwardLogits records any non-validation exception as a
+    //    sticky RuntimeFault on the shared DeviceRuntime):
+    //    (a) total count=10 > fixture sliding_window=8, micro=4 (failing chunk_len=4 <= 8!):
+    //        must Reset to 0 because recovery uses total count, not chunk_len.
+    //    (b) total count=6 <= fixture sliding_window=8, micro=4 (chunks 4+2):
+    //        must leave CurrentLength unchanged (no advance, no Reset).
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        ScopedEnvVar envFail("AILA_PP_TEST_FAIL_CHUNK");
+        const std::vector<int> prompt10 = makePrompt(10);
+        const std::vector<int> prompt6 = makePrompt(6);
+
+        Context directCtx;
+        ModelSpec spec;
+        std::string loadErr;
+        require(aila::modelspec::load_from_dir(modelDir, spec, &loadErr),
+                "B3 ModelSpec::load_from_dir failed: " + loadErr);
+        ModelWeights weights = LoadModelWeightsLazy(modelDir, directCtx, /*include_visual=*/false);
+        MuseGlimmerBnb4Backend backend;
+        require(backend.load(directCtx, weights, spec, /*max_seq_len=*/1024, &loadErr),
+                "B3 direct backend load failed: " + loadErr);
+
+        auto forwardIds = [&](const std::vector<int>& ids) -> std::vector<float> {
+            const int n = static_cast<int>(ids.size());
+            Tensor devIds = Tensor::allocate(directCtx, {n}, aila::DType::s32);
+            directCtx.memcpy_h2d(devIds.data(), ids.data(), static_cast<size_t>(n) * sizeof(int));
+            Tensor& logits = backend.forward(directCtx, devIds.data_as<int>(), n);
+            std::vector<uint16_t> bits(static_cast<size_t>(golden.vocabSize));
+            directCtx.memcpy_d2h(bits.data(), logits.data(), bits.size() * sizeof(uint16_t));
+            std::vector<float> out(bits.size());
+            for (size_t i = 0; i < bits.size(); ++i) {
+                const uint32_t raw = static_cast<uint32_t>(bits[i]) << 16;
+                float val = 0.0f;
+                std::memcpy(&val, &raw, sizeof(val));
+                out[i] = val;
+            }
+            return out;
+        };
+
+        backend.reset();
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "4");
+        set_env("AILA_PP_TEST_FAIL_CHUNK", "0");
+        bool threw = false;
+        try {
+            (void)forwardIds(prompt10);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "B3 fail-chunk seam did not throw for count=10");
+        require(backend.get_current_context_len() == 0,
+                "B3 failed call with total count > window did not Reset KV to 0");
+
+        set_env("AILA_PP_TEST_FAIL_CHUNK", "");
+        const auto clean10 = forwardIds(prompt10);
+        require(backend.get_current_context_len() == 10,
+                "B3 recovery prefill did not advance length to 10");
+        backend.reset();
+        const auto clean10Repeat = forwardIds(prompt10);
+        const float repDiff = max_abs_diff(clean10, clean10Repeat);
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "0");
+        backend.reset();
+        const auto ser10 = forwardIds(prompt10);
+        const float serDiff = max_abs_diff(clean10, ser10);
+        std::cout << "[PPTest] B3 recovery diff: vs_clean_micro4=" << std::fixed
+                  << std::setprecision(6) << repDiff << " vs_serialized=" << serDiff << "\n";
+        require(repDiff <= 0.001f,
+                "B3 recovery prefill after failure differed from clean micro=4 run");
+        require(serDiff <= 0.06f,
+                "B3 recovery prefill after failure diverged from serialized > 0.06");
+
+        backend.reset();
+        (void)forwardIds(std::vector<int>{prompt6[0], prompt6[1]});
+        const int before = backend.get_current_context_len();
+        require(before == 2, "B3 setup prefix length expected 2");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "4");
+        set_env("AILA_PP_TEST_FAIL_CHUNK", "0");
+        threw = false;
+        try {
+            (void)forwardIds(prompt6);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        require(threw, "B3 fail-chunk seam did not throw for count=6");
+        require(backend.get_current_context_len() == before,
+                "B3 failed call with total count <= window altered ContextLength");
+        std::cout << "[PPTest] B3 failure KV consistency (count>window Reset, count<=window keep) OK\n";
+    }
+
+    // 4. Debug hidden capture forces serialized path on caller thread.
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "");
+        DebugCaptureRecord rec{};
+        rec.caller_tid = std::this_thread::get_id();
+        struct DebugGuard {
+            DebugGuard(DebugCaptureRecord* r) {
+                MuseGlimmerBnb4Backend::SetDebugHiddenCapture(&pp_debug_capture_cb, r);
+            }
+            ~DebugGuard() { MuseGlimmerBnb4Backend::SetDebugHiddenCapture(nullptr, nullptr); }
+        } guard(&rec);
+        session->Reset();
+        const auto dbg1024 = session->ForwardLogits(prompt1024);
+        require(!rec.wrong_thread, "B3 debug hidden capture fired off caller thread");
+        require(rec.saw_layer0 && rec.saw_final_norm && !rec.out_of_order,
+                "B3 debug hidden capture did not fire in stage order");
+        require(max_abs_diff(dbg1024, auto1024) <= 0.05f,
+                "B3 debug capture serialized 1024 diverged > 0.05");
+        std::cout << "[PPTest] B3 debug capture forces serialized caller-thread path OK\n";
+    }
+    session.reset();
+    std::cout << "[PPTest] B3 prefill pipeline checks PASSED\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -534,6 +761,7 @@ int main(int argc, char** argv) {
         try {
             run_virtual_or_env_pp_checks(modelDirectory, golden, reference);
             run_tied_head_follower_check(modelDirectory, golden);
+            run_b3_prefill_pipeline_checks(modelDirectory, golden);
         } catch (const std::exception& error) {
             const std::string what = error.what();
             if (realPass &&

@@ -1919,11 +1919,19 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
     int micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
     if (micro_chunk < 0) {
         // Auto schedule for fully VRAM-resident stages (same defaults as Qwen4Exp).
-        if (count <= 3072) micro_chunk = 0;
+        // Prompts below 1024 tokens stay serialized: two chunks would buy at most
+        // 1.33x while adding a blocking boundary transfer per chunk. From 1024
+        // tokens on, chunk 512 rows (= kMaxPrefillRowsPerChunk, so the layer
+        // shapes and scratch rows are unchanged) and overlap stage 0 chunk c+1
+        // with stage 1 chunk c.
+        if (count < 1024) micro_chunk = 0;
+        else if (count <= 3072) micro_chunk = 512;
         else if (count <= 4096) micro_chunk = 2048;
         else if (count <= 12288) micro_chunk = 3072;
         else micro_chunk = 4096;
     }
+    // Head only: there is no follower to overlap with.
+    if (pp_peers_.empty()) micro_chunk = 0;
     // The debug hidden capture uses a process-global callback; keep stages
     // serialized on the caller thread while it is installed.
     if (g_debug_hidden_callback) micro_chunk = 0;
@@ -2017,6 +2025,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
     const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    AILA_LOG_INFO("[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d",
+                  count, micro_chunk, num_chunks);
     const int base_start = session.CurrentLength();
     const int H = hidden_size_;
     // `micro_chunk` rows must fit the boundary buffers, while the per-row layer
@@ -2062,6 +2072,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                                              /*emit_all_rows_logits=*/false,
                                              /*advance_session=*/false,
                                              /*explicit_start_pos=*/base_start + offset);
+                    if (aila::env::read_int_raw("AILA_PP_TEST_FAIL_CHUNK", -1) == c) {
+                        throw std::runtime_error("MuseGlimmer PP: injected chunk failure");
+                    }
                     if (p + 1 < pp_peers_.size()) {
                         aila::multigpu::TransferMeta meta{};
                         meta.rows = chunk_len;
@@ -2114,6 +2127,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         // Same recovery rule as the serialized head path: no stage advanced its
         // length, and only a call larger than the sliding window can have
         // overwritten a live ring row, so that case drops every stage's KV.
+        // This must test the call's total `count`, never the failing chunk's
+        // length: the pipeline writes the same [base_start, base_start+count)
+        // span as the serialized path.
         if (cfg_.sliding_window > 0 && count > cfg_.sliding_window) {
             Reset(session);
         }
