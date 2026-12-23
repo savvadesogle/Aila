@@ -48,6 +48,25 @@ bool int4_proj_l0_eligible(const MuseGlimmerLayer::Int4SymProj& p) {
     return true;
 }
 
+// Resolve the dense BF16 lm_head weight the same way Linear::forward's GEMV
+// fast path does: the pre-transposed gemv_weight_ when valid, otherwise the
+// zero-copy NT weight_ when the Linear was not preprocessed. Null when the
+// bf16 GEMV path is unavailable (disabled, shape/dtype mismatch, or the
+// in_features % 8 == 0 precondition of Linear::forward is not met).
+const Tensor* dense_lm_head_gemv_weight(const Linear& lm_head, int vocab_size,
+                                        int hidden_size) {
+    if (!lm_head.enable_bf16_gemv() || (hidden_size % 8) != 0) return nullptr;
+    if (lm_head.gemv_weight().valid()) return &lm_head.gemv_weight();
+    if (lm_head.preprocessed()) return nullptr;
+    const Tensor* weight = lm_head.weight();
+    if (weight && weight->valid() && weight->dtype() == aila::DType::bf16 &&
+        weight->ndim() == 2 && weight->shape(0) == vocab_size &&
+        weight->shape(1) == hidden_size) {
+        return weight;
+    }
+    return nullptr;
+}
+
 void append_int4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                          const MuseGlimmerLayer::Int4SymProj& p, void* x_ptr, void* y_ptr) {
     const auto w_v = aurex::TensorView::make_2d(
@@ -201,7 +220,7 @@ bool MuseGlimmerBnb4Backend::CanUseL0DecodeStage(bool input_is_hidden, bool emit
         } else if (lm_head_q8_enabled_) {
             if (!lm_head_q8_weight_.valid() || !lm_head_q8_scale_.valid()) return false;
         } else {
-            if (!lm_head_.gemv_weight().valid()) return false;
+            if (!dense_lm_head_gemv_weight(lm_head_, cfg_.vocab_size, hidden_size_)) return false;
         }
     }
     const int l_begin = stage_layer_begin();
@@ -458,8 +477,11 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
             const auto y_v = aurex::TensorView::make_2d(logits_ptr, 1, V, aurex::DType::BF16);
             aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
         } else {
+            const Tensor* lm_head_weight =
+                dense_lm_head_gemv_weight(lm_head_, V, H);
+            if (!lm_head_weight) return false;
             const auto w_v = aurex::TensorView::make_2d(
-                const_cast<void*>(lm_head_.gemv_weight().data()), V, H, aurex::DType::BF16);
+                const_cast<void*>(lm_head_weight->data()), V, H, aurex::DType::BF16);
             const auto x_v = aurex::TensorView::make_1d(normed_ptr, H, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_1d(logits_ptr, V, aurex::DType::BF16);
             aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);

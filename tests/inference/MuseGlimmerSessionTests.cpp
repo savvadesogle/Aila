@@ -3,6 +3,7 @@
 #include "inference/Session.hpp"
 #include "utils/EnvUtils.hpp"
 #include "core/Context.hpp"
+#include "profile/Profiling.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 // Test-only hook into the Muse Glimmer backend: DebugHiddenCapture is a static
@@ -27,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -720,6 +722,25 @@ void expect_identical(const std::vector<float>& actual, const std::vector<float>
     }
 }
 
+// Cross-path parity: the single-row decode now takes the L0 decode graph for
+// the dense BF16 lm_head while ForwardDecodeBatch stays on the eager path, so
+// the two valid bf16 paths are no longer bit-identical but must still agree
+// within the same logit tolerance used against golden.
+void expect_parity(const std::vector<float>& actual, const std::vector<float>& expected,
+                   const std::string& label) {
+    const LogitParity parity = compare_logits(actual, expected);
+    std::cout << "[INFO] " << label << ": max_abs_diff=" << std::fixed
+              << std::setprecision(6) << parity.maxAbsDiff << ", cosine=" << parity.cosine
+              << ", argmax=" << parity.actualTop1 << " (reference " << parity.expectedTop1
+              << ")" << std::endl;
+    expect(parity.maxAbsDiff <= kMaxAbsLogitDelta,
+           label + ": max abs diff " + std::to_string(parity.maxAbsDiff) + " exceeds " +
+               std::to_string(kMaxAbsLogitDelta));
+    expect(parity.actualTop1 == parity.expectedTop1,
+           label + ": argmax " + std::to_string(parity.actualTop1) + " != reference " +
+               std::to_string(parity.expectedTop1));
+}
+
 Tokens run_greedy_request(const std::shared_ptr<SessionState>& session, const Tokens& prompt,
                           int maxNewTokens, int chunkSize, const std::string& label) {
     session->Reset();
@@ -782,6 +803,93 @@ struct ScopedHiddenCapture {
     ~ScopedHiddenCapture() { MuseGlimmerBnb4Backend::SetDebugHiddenCapture(nullptr, nullptr); }
     ScopedHiddenCapture(const ScopedHiddenCapture&) = delete;
     ScopedHiddenCapture& operator=(const ScopedHiddenCapture&) = delete;
+};
+
+// Captures Aila log messages so the test can assert that the L0 decode plan
+// was compiled for the dense BF16 lm_head instead of silently falling back.
+struct LogCapture {
+    static void Callback(int level, const char* message, void* user_data) {
+        (void)level;
+        if (!user_data || !message) return;
+        auto* self = static_cast<LogCapture*>(user_data);
+        std::lock_guard<std::mutex> lock(self->mutex);
+        self->messages.emplace_back(message);
+    }
+
+    bool contains(const std::string& needle) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& message : messages) {
+            if (message.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    mutable std::mutex mutex;
+    std::vector<std::string> messages;
+};
+
+class ScopedLogCapture {
+public:
+    explicit ScopedLogCapture(LogCapture& capture) : previous_level_(aila::get_log_level()) {
+        aila::set_log_level(aila::LogLevel::Info);
+        aila::set_log_callback(&LogCapture::Callback, &capture);
+    }
+    ~ScopedLogCapture() {
+        aila::set_log_callback(nullptr, nullptr);
+        aila::set_log_level(previous_level_);
+    }
+    ScopedLogCapture(const ScopedLogCapture&) = delete;
+    ScopedLogCapture& operator=(const ScopedLogCapture&) = delete;
+
+private:
+    aila::LogLevel previous_level_;
+};
+
+// Pins an environment flag for a scope and restores its previous value.
+class ScopedEnvironmentFlag {
+public:
+    ScopedEnvironmentFlag(const char* name, const char* value) : name_(name) {
+#ifdef _WIN32
+        char* previous = nullptr;
+        size_t length = 0;
+        if (_dupenv_s(&previous, &length, name) == 0 && previous) {
+            had_previous_ = true;
+            previous_value_ = previous;
+        }
+        std::free(previous);
+#else
+        const char* previous = std::getenv(name);
+        had_previous_ = previous != nullptr;
+        if (previous) previous_value_ = previous;
+#endif
+        set(value);
+    }
+    ~ScopedEnvironmentFlag() {
+        if (had_previous_) {
+            set(previous_value_.c_str());
+        } else {
+#ifdef _WIN32
+            (void)_putenv_s(name_.c_str(), "");
+#else
+            (void)unsetenv(name_.c_str());
+#endif
+        }
+    }
+    ScopedEnvironmentFlag(const ScopedEnvironmentFlag&) = delete;
+    ScopedEnvironmentFlag& operator=(const ScopedEnvironmentFlag&) = delete;
+
+private:
+    void set(const char* value) {
+#ifdef _WIN32
+        (void)_putenv_s(name_.c_str(), value);
+#else
+        (void)setenv(name_.c_str(), value, 1);
+#endif
+    }
+
+    std::string name_;
+    std::string previous_value_;
+    bool had_previous_ = false;
 };
 
 // bf16 ULP of a finite value: 2^(exponent - 7) with 7 explicit mantissa bits.
@@ -923,6 +1031,10 @@ void test_backend_reload_and_legacy_truncate(const std::string& modelDirectory,
 }
 
 void run_tests(const std::string& modelDirectory, const std::string& goldenPath) {
+    // A2: pin the dense BF16 lm_head (zero-copy NT head) selection for the whole
+    // run so the L0 decode graph is exercised on the tiny fixture.
+    const ScopedEnvironmentFlag lmHeadQ8Off("AILA_MUSE_LM_HEAD_Q8", "0");
+    const ScopedEnvironmentFlag lmHeadNf4Off("AILA_MUSE_LM_HEAD_NF4", "0");
     const GoldenFixture golden = load_golden(goldenPath);
     validate_golden(golden);
     std::cout << "[INFO] Golden: " << goldenPath << " (prompt=" << golden.promptIds.size()
@@ -968,6 +1080,50 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
            "Last-token argmax differs from the golden argmax (" +
            std::to_string(parity.expectedTop1) + " vs " + std::to_string(parity.actualTop1) + ")");
     expect(parity.cosine >= kMinCosine, "Last-token logits cosine similarity fell below 0.99");
+
+    // --- A2: dense BF16 lm_head takes the L0 decode graph ------------------
+    // The fixture keeps lm_head dense BF16 (zero-copy NT weight, preprocessed
+    // false, prepare_gemv false). A single-token decode must compile and run
+    // the L0 decode plan rather than falling back to the eager path, and the
+    // L0 decode logits must still match the eager reference.
+    std::cout << "[RUN] Dense BF16 lm_head takes the L0 decode graph" << std::endl;
+    {
+        auto l0Session = model->CreateSession();
+        (void)forward(l0Session, golden.promptIds, "L0 dense-head prompt prefill");
+        LogCapture logs;
+        std::vector<float> l0DecodeLogits;
+        {
+            ScopedLogCapture capture(logs);
+            l0DecodeLogits =
+                forward(l0Session, {golden.greedyGenerated[0]}, "L0 dense-head decode");
+        }
+        expect(logs.contains("[MuseGlimmer L0Decode] compiled"),
+               "Dense BF16 lm_head did not compile the L0 decode plan");
+        expect(logs.contains("head=bf16"),
+               "L0 decode plan did not select the dense BF16 lm_head");
+
+        // Eager reference: a non-null debug hidden callback disables the L0
+        // attempt in ForwardStage, so the same decode runs the eager path.
+        auto eagerSession = model->CreateSession();
+        (void)forward(eagerSession, golden.promptIds, "Dense-head eager reference prefill");
+        HiddenCapture ignoredHidden;
+        std::vector<float> eagerDecodeLogits;
+        {
+            ScopedHiddenCapture capture(ignoredHidden);
+            eagerDecodeLogits = forward(eagerSession, {golden.greedyGenerated[0]},
+                                        "Dense-head eager reference decode");
+        }
+        const LogitParity l0Parity = compare_logits(l0DecodeLogits, eagerDecodeLogits);
+        std::cout << "[INFO] Dense BF16 lm_head L0 decode vs eager decode: max_abs_diff="
+                  << std::fixed << std::setprecision(6) << l0Parity.maxAbsDiff
+                  << ", cosine=" << l0Parity.cosine << ", argmax=L0 " << l0Parity.actualTop1
+                  << " (eager " << l0Parity.expectedTop1 << ")" << std::endl;
+        expect(l0Parity.maxAbsDiff <= kMaxAbsLogitDelta,
+               "L0 decode logits with the dense BF16 lm_head drift from eager decode by more "
+               "than 0.05");
+        expect(l0Parity.actualTop1 == l0Parity.expectedTop1,
+               "L0 decode with the dense BF16 lm_head changed the eager argmax token");
+    }
 
     // --- Sliding-window ring pool: context beyond 2 * window wraps cleanly --
     // The fixture window is 8 tokens so a 40-token sequence exercises several
@@ -1377,8 +1533,10 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     };
     session->Reset();
 
-    // (a) Same prompt, same length: every batch row is bit-identical to a
-    // single-row Forward on an identical copy of the session state.
+    // (a) Same prompt, same length: every batch row matches a single-row
+    // Forward on an identical copy of the session state. The single-row path
+    // now uses the L0 decode graph while ForwardDecodeBatch is eager, so the
+    // comparison is bf16 parity rather than bit-identity.
     for (int batchSize = 2; batchSize <= 4; ++batchSize) {
         std::vector<std::shared_ptr<SessionState>> rows;
         for (int row = 0; row < batchSize; ++row) {
@@ -1392,16 +1550,16 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
                "Decode batch B=" + std::to_string(batchSize) + " returned " +
                    std::to_string(batchRows.size()) + " rows");
         for (int row = 0; row < batchSize; ++row) {
-            expect_identical(batchRows[static_cast<size_t>(row)], singleRow,
-                             "Decode batch B=" + std::to_string(batchSize) + " row " +
-                                 std::to_string(row));
+            expect_parity(batchRows[static_cast<size_t>(row)], singleRow,
+                          "Decode batch B=" + std::to_string(batchSize) + " row " +
+                              std::to_string(row));
             expect(rows[static_cast<size_t>(row)]->ContextLength() ==
                        static_cast<int>(golden.promptIds.size()) + 1,
                    "Decode batch B=" + std::to_string(batchSize) + " row " +
                        std::to_string(row) + " advanced the wrong context length");
         }
         std::cout << "[INFO] Decode batch B=" << batchSize
-                  << " matches single-row decode bit-for-bit" << std::endl;
+                  << " matches single-row decode within bf16 tolerance" << std::endl;
     }
 
     // (b) Mixed context lengths (20 and 5 tokens): per-row start position,
@@ -1417,14 +1575,14 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         const auto mixedRows =
             SessionState::ForwardDecodeBatchLogits({longRow, shortRow}, {batchTokenA, batchTokenB});
         expect(mixedRows.size() == 2, "Mixed-length decode batch did not return two rows");
-        expect_identical(mixedRows[0], longSingle, "Mixed-length batch row 0 (20 tokens)");
-        expect_identical(mixedRows[1], shortSingle, "Mixed-length batch row 1 (5 tokens)");
+        expect_parity(mixedRows[0], longSingle, "Mixed-length batch row 0 (20 tokens)");
+        expect_parity(mixedRows[1], shortSingle, "Mixed-length batch row 1 (5 tokens)");
         expect(longRow->ContextLength() == static_cast<int>(golden.promptIds.size()) + 1,
                "Mixed-length batch advanced the 20-token row to the wrong position");
         expect(shortRow->ContextLength() == static_cast<int>(shortPrompt.size()) + 1,
                "Mixed-length batch advanced the 5-token row to the wrong position");
         std::cout << "[INFO] Mixed-length decode batch (20/5 tokens) matches single-row decode "
-                     "bit-for-bit"
+                     "within bf16 tolerance"
                   << std::endl;
 
         // (c) A single-row step right after the batch continues from the
@@ -1437,14 +1595,15 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         auto shortSequential = prefilled(shortPrompt, "Mixed continuation reference");
         (void)shortSequential->ForwardLogits({batchTokenB});
         const auto shortSequentialLogits = shortSequential->ForwardLogits({batchTokenA});
-        expect_identical(longContinuation, longSequentialLogits,
-                         "Decode after batch, 20-token row continuation");
-        expect_identical(shortContinuation, shortSequentialLogits,
-                         "Decode after batch, 5-token row continuation");
+        expect_parity(longContinuation, longSequentialLogits,
+                      "Decode after batch, 20-token row continuation");
+        expect_parity(shortContinuation, shortSequentialLogits,
+                      "Decode after batch, 5-token row continuation");
         expect(longRow->ContextLength() == static_cast<int>(golden.promptIds.size()) + 2 &&
                    shortRow->ContextLength() == static_cast<int>(shortPrompt.size()) + 2,
                "A single-row step after the batch advanced the wrong positions");
-        std::cout << "[INFO] Single-row steps after the batch continue bit-identically" << std::endl;
+        std::cout << "[INFO] Single-row steps after the batch continue within bf16 tolerance"
+                  << std::endl;
         longSequential.reset();
         shortSequential.reset();
         longReference.reset();
