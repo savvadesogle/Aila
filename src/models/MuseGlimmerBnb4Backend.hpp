@@ -233,7 +233,12 @@ public:
     // Muse yet; the engine falls back to the serialized head-relay path.
     // Ping-pong is opt-in and requires exactly two stages.
     bool SupportsPipelinePingPong() const noexcept { return false; }
+    int PipelinePeerCount() const noexcept { return static_cast<int>(pp_peers_.size()); }
+    Context& PipelinePeerContext(int p) { return *pp_peers_[static_cast<size_t>(p)].ctx; }
+    MuseGlimmerBnb4Backend& PipelinePeerBackend(int p) { return *pp_peers_[static_cast<size_t>(p)].backend; }
     Context& PipelineTailContext() { return *pp_peers_.back().ctx; }
+    MuseGlimmerBnb4Backend& PipelineTailBackend() { return *pp_peers_.back().backend; }
+    aila::multigpu::InterGpuTransport* PipelineTransport() noexcept { return pp_transport_.get(); }
     void SubmitPipelineTailTask(std::function<void()> fn) {
         pp_peers_.back().worker->Submit(std::move(fn));
     }
@@ -324,6 +329,7 @@ private:
         const std::vector<int>* capture_layer_indices = nullptr;
         sycl::ext::oneapi::bfloat16* aux_hidden_concat_dev = nullptr;
         int aux_max_rows = 0;
+        int aux_row_offset = 0;
     };
     DFlash2CaptureHook dflash2_capture_{};
 
@@ -410,6 +416,8 @@ private:
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
                                         const int* tokenIdsDevice, int count,
                                         int micro_chunk);
+    Tensor& ForwardVerifyPipelined(Context& ctx, Session& session,
+                                   const int* tokenIdsDevice, int count);
     void apply_logits_epilogue(Context& ctx, int rows);
     void apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16,
                                        Tensor& logits_f32, int rows);

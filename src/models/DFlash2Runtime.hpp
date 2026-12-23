@@ -109,8 +109,9 @@ public:
 
     // Muse Glimmer 1.5 dense target: KV-only rollback (layer-local ring pool,
     // rewind <= block_size <= sliding window), no recurrent state checkpoint.
-    // Single-stage only: DFlash 2 + Muse pipeline parallelism is rejected with
-    // an explicit error until cross-stage tap relay lands.
+    // Supports single-stage and PP=2+ (pass the pipeline head; the drafter is
+    // co-located on the tail stage alongside lm_head and receives compact taps
+    // from non-tail stages).
     bool InitMuse(Context& ctx,
                   MuseGlimmerBnb4Backend& target,
                   const std::string& draft_model_dir,
@@ -281,6 +282,11 @@ private:
     struct Q4L0CopyCapture;
     struct Q4L0RollbackCache;
     struct Q4StageState;
+    struct MuseStageState;
+    void EnsureMuseBuffers(Context& head_ctx, MuseGlimmerBnb4Backend& head_target);
+    void BeginMuseCapture(MuseGlimmerBnb4Backend& head_target, bf16* tail_dst_dev, int cap_rows);
+    void EndMuseCapture(MuseGlimmerBnb4Backend& head_target) noexcept;
+    void MergeMusePeerAuxTapsToTail(MuseGlimmerBnb4Backend& head_target, bf16* tail_dst_dev, int rows);
     Qwen4ExpBnb4Backend::Session& Q4StageSession(Qwen4ExpBnb4Backend::Session& head_sess, size_t stage_idx);
     void MergePeerAuxTapsToTail(Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev,
                                 int rows, bool use_l0_decode_path);
@@ -351,6 +357,15 @@ private:
     uint8_t* q4_anchor_embed_host_ = nullptr;
     bool q4_mask_embeds_cached_ = false;
     int q4_last_swap_pos_ = 0;
+
+    // Muse Glimmer PP state (drafter co-located on tail stage)
+    MuseGlimmerBnb4Backend* muse_head_target_ = nullptr;
+    MuseGlimmerBnb4Backend* muse_tail_target_ = nullptr;
+    std::vector<std::unique_ptr<MuseStageState>> muse_stages_;
+    Tensor muse_head_ids_dev_;
+    Tensor muse_head_embeds_dev_;
+    bool muse_mask_embeds_cached_ = false;
+    bool muse_embed_via_host_ = false;
 };
 
 } // namespace aila

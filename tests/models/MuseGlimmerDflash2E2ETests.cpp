@@ -370,15 +370,15 @@ int main(int argc, char** argv) {
         check(cont_df == cont_rb,
               "post-rollback single-token continuation matches the normal run exactly");
 
-        // Explicit rejection of DFlash 2 + Muse pipeline parallelism.
+        // Explicit rejection when InitMuse is handed a non-head pipeline stage.
         {
             MuseGlimmerBnb4Backend pp_backend;
             aila::DFlash2Runtime pp_rt;
             std::string pp_err;
-            pp_backend.SetPipelineStageConfig(aila::pp::PipelineStageConfig{0, 2, 0, 4, 1});
+            pp_backend.SetPipelineStageConfig(aila::pp::PipelineStageConfig{1, 2, 4, 8, 1});
             const bool pp_ok = pp_rt.InitMuse(ctx, pp_backend, draftDir, opts, &pp_err);
-            check(!pp_ok && pp_err.find("pipeline parallelism is not supported") != std::string::npos,
-                  "InitMuse explicitly rejects Muse pipeline parallelism: " + pp_err);
+            check(!pp_ok && pp_err.find("pipeline head stage") != std::string::npos,
+                  "InitMuse rejects a non-head pipeline follower stage: " + pp_err);
         }
 
         // Reference for the server path: same prefill chunking (8,8,4).
@@ -416,19 +416,18 @@ int main(int argc, char** argv) {
         check(dfSession->ContextLength() == static_cast<int>(prompt.size()) + kGen,
               "server DFlash 2 request committed the full prompt+generation context");
 
+        // DFlash 2 + Muse PP=2 (virtual 0,0) loads cleanly and matches single-device DFlash 2.
         set_env("AILA_PP_DEVICES", "0,0");
         set_env("AILA_ALLOW_VIRTUAL_PP", "1");
         set_env("AILA_PP_SPLIT", "4,4");
-        bool rejected = false;
-        std::string rejectMsg;
-        try {
-            (void)LoadedModel::LoadMuseGlimmerNf4(runtime, targetDir, options);
-        } catch (const std::exception& e) {
-            rejected = true;
-            rejectMsg = e.what();
-        }
-        check(rejected && rejectMsg.find("pipeline parallelism is not supported") != std::string::npos,
-              "DFlash 2 + Muse PP load fails with an explicit error: " + rejectMsg);
+        auto ppDfModel = LoadedModel::LoadMuseGlimmerNf4(runtime, targetDir, options);
+        auto ppDfSession = ppDfModel->CreateSession();
+        const Tokens ppDfTokens = run_request_greedy(ppDfSession, prompt, kGen, /*chunkSize=*/8);
+        std::cout << "[INFO] server PP=2 dflash2:        " << join(ppDfTokens) << "\n";
+        check(!direct_df8.empty() && ppDfTokens == direct_df8,
+              "DFlash 2 + Muse PP=2 (virtual 0,0) matches single-device DFlash 2 exactly");
+        check(ppDfSession->ContextLength() == static_cast<int>(prompt.size()) + kGen,
+              "DFlash 2 + Muse PP=2 committed the full prompt+generation context");
         set_env("AILA_PP_DEVICES", "");
         set_env("AILA_ALLOW_VIRTUAL_PP", "");
         set_env("AILA_PP_SPLIT", "");

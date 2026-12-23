@@ -1758,9 +1758,12 @@ Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& sessi
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::ForwardLegacyLogits: token IDs must be non-null and count positive");
     }
+    if (is_pipeline_head()) {
+        return ForwardVerifyPipelined(ctx, session, token_ids_device, count);
+    }
     if (!stage_cfg_.is_first_stage() || !stage_cfg_.is_last_stage()) {
         throw std::logic_error(
-            "MuseGlimmerBnb4Backend::ForwardLegacyLogits: multi-row logits require a single-stage model");
+            "MuseGlimmerBnb4Backend::ForwardLegacyLogits: multi-row logits require a single-stage or PP-head model");
     }
     const int V = cfg_.vocab_size;
     ensure_verify_logits(ctx, count);
@@ -1852,10 +1855,12 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     // stale rows, so an oversize call is rejected explicitly instead.
     const bool dflash_capture_requested = dflash2_capture_.aux_hidden_concat_dev &&
         dflash2_capture_.capture_layer_indices;
-    if (dflash_capture_requested && rows > dflash2_capture_.aux_max_rows) {
+    if (dflash_capture_requested &&
+        dflash2_capture_.aux_row_offset + rows > dflash2_capture_.aux_max_rows) {
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::ForwardStage: DFlash 2 tap capture requires " +
-            std::to_string(rows) + " rows but the aux buffer holds " +
+            std::to_string(dflash2_capture_.aux_row_offset + rows) +
+            " rows but the aux buffer holds " +
             std::to_string(dflash2_capture_.aux_max_rows));
     }
     const bool dflash_capture = dflash_capture_requested;
@@ -1938,7 +1943,8 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                         // The concat buffer is [rows, taps * H]; each chunk
                         // scatters its rows at the global row offset.
                         bf16* tap_dst = dflash2_capture_.aux_hidden_concat_dev +
-                            static_cast<size_t>(row_begin) * static_cast<size_t>(caps.size()) *
+                            static_cast<size_t>(dflash2_capture_.aux_row_offset + row_begin) *
+                                static_cast<size_t>(caps.size()) *
                                 static_cast<size_t>(H);
                         ops::dflash2_scatter_tap_bf16(ctx, chunk_hidden, tap_dst, chunk, H,
                                                       static_cast<int>(caps.size()), tap);
@@ -2238,12 +2244,20 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                     const bool last_chunk = (c == num_chunks - 1);
                     // The follower's KV length is committed by the head once
                     // every chunk of every stage succeeded.
-                    st.backend->ForwardStage(*st.ctx, *peer_sess, nullptr, chunk_len,
-                                             /*input_is_hidden=*/true,
-                                             /*emit_logits=*/st.backend->pipeline_stage_config().is_last_stage() && last_chunk,
-                                             /*emit_all_rows_logits=*/false,
-                                             /*advance_session=*/false,
-                                             /*explicit_start_pos=*/base_start + offset);
+                    const int saved_aux_off = st.backend->dflash2_capture_.aux_row_offset;
+                    st.backend->dflash2_capture_.aux_row_offset = saved_aux_off + offset;
+                    try {
+                        st.backend->ForwardStage(*st.ctx, *peer_sess, nullptr, chunk_len,
+                                                 /*input_is_hidden=*/true,
+                                                 /*emit_logits=*/st.backend->pipeline_stage_config().is_last_stage() && last_chunk,
+                                                 /*emit_all_rows_logits=*/false,
+                                                 /*advance_session=*/false,
+                                                 /*explicit_start_pos=*/base_start + offset);
+                    } catch (...) {
+                        st.backend->dflash2_capture_.aux_row_offset = saved_aux_off;
+                        throw;
+                    }
+                    st.backend->dflash2_capture_.aux_row_offset = saved_aux_off;
                     if (aila::env::read_int_raw("AILA_PP_TEST_FAIL_CHUNK", -1) == c) {
                         throw std::runtime_error("MuseGlimmer PP: injected chunk failure");
                     }
@@ -2275,10 +2289,18 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
             const std::size_t hidden_bytes =
                 static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
             const int* chunk_ids = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
-            ForwardStage(ctx, session, chunk_ids, chunk_len, /*input_is_hidden=*/false,
-                         /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
-                         /*advance_session=*/false,
-                         /*explicit_start_pos=*/base_start + offset);
+            const int saved_head_aux_off = dflash2_capture_.aux_row_offset;
+            dflash2_capture_.aux_row_offset = saved_head_aux_off + offset;
+            try {
+                ForwardStage(ctx, session, chunk_ids, chunk_len, /*input_is_hidden=*/false,
+                             /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
+                             /*advance_session=*/false,
+                             /*explicit_start_pos=*/base_start + offset);
+            } catch (...) {
+                dflash2_capture_.aux_row_offset = saved_head_aux_off;
+                throw;
+            }
+            dflash2_capture_.aux_row_offset = saved_head_aux_off;
             aila::multigpu::TransferMeta meta{};
             meta.rows = chunk_len;
             meta.start_pos = base_start + offset;
@@ -2326,6 +2348,83 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});
     return logitsView_;
+}
+
+// Multi-row DFlash 2 verify across PP stages: relays [count, H] hidden across
+// each boundary, lets every stage capture its owned taps via dflash2_capture_,
+// and emits all-row logits directly on the tail GPU (zero 6.5 MB PCIe copy back).
+Tensor& MuseGlimmerBnb4Backend::ForwardVerifyPipelined(
+    Context& ctx, Session& session, const int* tokenIdsDevice, int count) {
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("MuseGlimmer PP verify: peer session count mismatch");
+    }
+    const int head_start = session.CurrentLength();
+    for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+        const auto& peer_sess = *session.peer_sessions_[p];
+        if (peer_sess.CurrentLength() != head_start) {
+            throw std::runtime_error(
+                "MuseGlimmer PP verify: follower stage KV length out of sync (stage=" +
+                std::to_string(p + 1) + ", expected=" + std::to_string(head_start) +
+                ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
+        }
+    }
+    const int scratch_rows = std::min(count, kMaxPrefillRowsPerChunk);
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    auto& tail = pp_peers_.back();
+    tail.backend->ensure_verify_logits(*tail.ctx, count);
+
+    ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
+                 /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
+                 /*advance_session=*/false, /*explicit_start_pos=*/-1);
+
+    Context* cur_ctx = &ctx;
+    void* cur_hidden = buf_.hidden.data();
+    MuseGlimmerBnb4Backend* cur_backend = this;
+    try {
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            auto& peer_sess = *session.peer_sessions_[p];
+            peer.backend->ensure_runtime_buffers(*peer.ctx, count, scratch_rows);
+
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = count;
+            meta.start_pos = head_start;
+            meta.hidden_bytes = hidden_bytes;
+            meta.sequence_id = static_cast<uint64_t>(head_start);
+            cur_backend->mark_sycl_dirty();
+            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx, cur_hidden,
+                                hidden_bytes, nullptr, 0, meta);
+            peer.backend->mark_sycl_dirty();
+            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                      peer.backend->StageHiddenData(), hidden_bytes,
+                                      nullptr, 0);
+            const bool is_last = peer.backend->pipeline_stage_config().is_last_stage();
+            peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
+                                       /*input_is_hidden=*/true,
+                                       /*emit_logits=*/is_last,
+                                       /*emit_all_rows_logits=*/is_last,
+                                       /*advance_session=*/false,
+                                       /*explicit_start_pos=*/head_start);
+            cur_ctx = peer.ctx.get();
+            cur_hidden = peer.backend->StageHiddenData();
+            cur_backend = peer.backend.get();
+        }
+        session.advance(count);
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            session.peer_sessions_[p]->advance(count);
+        }
+    } catch (...) {
+        pp_transport_->Abort("MuseGlimmer PP verify error");
+        pp_transport_->ResetAbort();
+        if (cfg_.sliding_window > 0 && count > cfg_.sliding_window) {
+            Reset(session);
+        }
+        throw;
+    }
+    tail.backend->verifyLogitsView_ = Tensor::view(
+        *tail.ctx, tail.backend->verify_logits_bf16_.data_as<bf16>(),
+        {count, static_cast<int64_t>(cfg_.vocab_size)});
+    return tail.backend->verifyLogitsView_;
 }
 
 Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_device,

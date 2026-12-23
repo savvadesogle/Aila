@@ -312,7 +312,22 @@ struct DFlash2Runtime::Q4StageState {
     }
 };
 
+struct DFlash2Runtime::MuseStageState {
+    Context* ctx = nullptr;
+    MuseGlimmerBnb4Backend* backend = nullptr;
+    bool is_last_stage = false;
+    int layer_begin = 0;
+    int layer_end = 0;
+    std::vector<int> stage_tap_layer_indices;
+    std::vector<int> stage_tap_global_slots;
+    Tensor stage_aux_buf;
+    Tensor stage_aux_tmp;
+    Tensor tail_aux_recv_buf;
+    Tensor tail_aux_recv_tmp;
+};
+
 DFlash2Runtime::~DFlash2Runtime() {
+    muse_stages_.clear();
     q4_stage0_slot1_.reset();
     q4_stages_.clear();
     if (ctx_) {
@@ -579,24 +594,190 @@ bool DFlash2Runtime::InitQwen4Exp(Context& ctx,
     return true;
 }
 
+void DFlash2Runtime::EnsureMuseBuffers(Context& head_ctx, MuseGlimmerBnb4Backend& head_target) {
+    muse_stages_.clear();
+    muse_mask_embeds_cached_ = false;
+    muse_embed_via_host_ = false;
+    if (!head_target.is_pipeline_head()) return;
+
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int cap_rows = std::max(kPrefillChunkCap, B);
+    muse_head_ids_dev_ = Tensor::allocate(head_ctx, {cap_rows}, aila::DType::s32);
+    muse_head_embeds_dev_ = Tensor::allocate(head_ctx, {B, H}, aila::DType::bf16);
+    runtime_device_bytes_ += muse_head_ids_dev_.size_bytes() + muse_head_embeds_dev_.size_bytes();
+
+    auto add_stage = [&](Context& sctx, MuseGlimmerBnb4Backend& sb) {
+        auto st = std::make_unique<MuseStageState>();
+        st->ctx = &sctx;
+        st->backend = &sb;
+        st->is_last_stage = sb.pipeline_stage_config().is_last_stage();
+        st->layer_begin = sb.stage_layer_begin();
+        st->layer_end = sb.stage_layer_end();
+        if (!st->is_last_stage) {
+            for (int t = 0; t < cfg.num_taps(); ++t) {
+                const int tap_l = cfg.capture_layer_indices[static_cast<size_t>(t)];
+                // capture_layer_indices are 1-based (after executing layer tap_l - 1).
+                const int producer_layer = tap_l - 1;
+                if (producer_layer >= st->layer_begin && producer_layer < st->layer_end) {
+                    st->stage_tap_layer_indices.push_back(tap_l);
+                    st->stage_tap_global_slots.push_back(t);
+                }
+            }
+            if (!st->stage_tap_layer_indices.empty()) {
+                const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+                st->stage_aux_buf = Tensor::allocate(sctx, {cap_rows, nt * H}, aila::DType::bf16);
+                st->tail_aux_recv_buf = Tensor::allocate(*ctx_, {cap_rows, nt * H}, aila::DType::bf16);
+                runtime_device_bytes_ += st->stage_aux_buf.size_bytes() + st->tail_aux_recv_buf.size_bytes();
+            }
+        }
+        muse_stages_.push_back(std::move(st));
+    };
+
+    add_stage(head_ctx, head_target);
+    for (int p = 0; p < head_target.PipelinePeerCount(); ++p) {
+        add_stage(head_target.PipelinePeerContext(p), head_target.PipelinePeerBackend(p));
+    }
+
+    // Cache B-1 mask token embedding rows on the tail GPU when embeddings live
+    // on host mmap (30B model): each StepMuse only uploads the 1 anchor row (13 KB).
+    if (head_target.embed_host_.valid()) {
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const int mask_id = cfg.mask_token_id;
+        if (mask_id >= 0 && mask_id < head_target.embed_host_.shape[0]) {
+            std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
+            const uint8_t* src_mask = head_target.embed_host_.ptr + static_cast<size_t>(mask_id) * row_bytes;
+            for (int r = 0; r < B - 1; ++r) {
+                std::memcpy(mask_rows.data() + static_cast<size_t>(r) * row_bytes, src_mask, row_bytes);
+            }
+            ctx_->memcpy_h2d(static_cast<uint8_t*>(block_embeds_dev_.data()) + row_bytes,
+                             mask_rows.data(), mask_rows.size());
+            muse_mask_embeds_cached_ = true;
+            muse_embed_via_host_ = true;
+        }
+    }
+}
+
+void DFlash2Runtime::BeginMuseCapture(MuseGlimmerBnb4Backend& head_target,
+                                      bf16* tail_dst_dev, int cap_rows) {
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    if (muse_stages_.size() <= 1) {
+        head_target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        head_target.dflash2_capture_.aux_hidden_concat_dev = tail_dst_dev;
+        head_target.dflash2_capture_.aux_max_rows = cap_rows;
+        head_target.dflash2_capture_.aux_row_offset = 0;
+        return;
+    }
+    for (auto& st : muse_stages_) {
+        if (st->is_last_stage) {
+            st->backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = tail_dst_dev;
+            st->backend->dflash2_capture_.aux_max_rows = cap_rows;
+            st->backend->dflash2_capture_.aux_row_offset = 0;
+        } else if (!st->stage_tap_layer_indices.empty()) {
+            const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
+            bf16* dst = st->stage_aux_buf.data_as<bf16>();
+            int stage_cap = static_cast<int>(st->stage_aux_buf.shape(0));
+            if (cap_rows > stage_cap) {
+                st->stage_aux_tmp = Tensor::allocate(*st->ctx, {cap_rows, nt * H}, aila::DType::bf16);
+                dst = st->stage_aux_tmp.data_as<bf16>();
+                stage_cap = cap_rows;
+            } else {
+                st->stage_aux_tmp = Tensor{};
+            }
+            st->backend->dflash2_capture_.capture_layer_indices = &st->stage_tap_layer_indices;
+            st->backend->dflash2_capture_.aux_hidden_concat_dev = dst;
+            st->backend->dflash2_capture_.aux_max_rows = stage_cap;
+            st->backend->dflash2_capture_.aux_row_offset = 0;
+        } else {
+            st->backend->dflash2_capture_ = {};
+        }
+    }
+}
+
+void DFlash2Runtime::EndMuseCapture(MuseGlimmerBnb4Backend& head_target) noexcept {
+    if (muse_stages_.size() <= 1) {
+        head_target.dflash2_capture_ = {};
+        return;
+    }
+    for (auto& st : muse_stages_) {
+        st->backend->dflash2_capture_ = {};
+    }
+}
+
+void DFlash2Runtime::MergeMusePeerAuxTapsToTail(
+    MuseGlimmerBnb4Backend& head_target, bf16* tail_dst_dev, int rows) {
+    if (rows <= 0 || muse_stages_.size() <= 1) return;
+    auto* transport = head_target.PipelineTransport();
+    if (!transport) return;
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int total_taps = cfg.num_taps();
+    Context& dctx = *ctx_;
+
+    for (size_t s = 0; s + 1 < muse_stages_.size(); ++s) {
+        auto& st = *muse_stages_[s];
+        const int local_taps = static_cast<int>(st.stage_tap_layer_indices.size());
+        if (local_taps == 0) continue;
+
+        const bf16* src_stage = st.stage_aux_tmp.valid()
+            ? st.stage_aux_tmp.data_as<bf16>()
+            : st.stage_aux_buf.data_as<bf16>();
+        const size_t copy_bytes = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) *
+                                  static_cast<size_t>(H) * sizeof(bf16);
+
+        bf16* recv_ptr = st.tail_aux_recv_buf.data_as<bf16>();
+        if (rows > st.tail_aux_recv_buf.shape(0)) {
+            st.tail_aux_recv_tmp = Tensor::allocate(dctx, {rows, local_taps * H}, aila::DType::bf16);
+            recv_ptr = st.tail_aux_recv_tmp.data_as<bf16>();
+        }
+        transport->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
+
+        std::array<int, 16> slot_map{};
+        for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+            slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
+        }
+        const int h_vec8 = H / 8;
+        const size_t total_items = static_cast<size_t>(rows) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+        using vec8 = sycl::vec<bf16, 8>;
+        const vec8* src8 = reinterpret_cast<const vec8*>(recv_ptr);
+        vec8* dst8 = reinterpret_cast<vec8*>(tail_dst_dev);
+        dctx.queue().submit([&](sycl::handler& cgh) {
+            cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                const size_t i = idx[0];
+                const size_t v = i % static_cast<size_t>(h_vec8);
+                const size_t rl = i / static_cast<size_t>(h_vec8);
+                const size_t lt = rl % static_cast<size_t>(local_taps);
+                const size_t r = rl / static_cast<size_t>(local_taps);
+                const size_t gt = static_cast<size_t>(slot_map[lt]);
+                dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+            });
+        });
+        if (st.tail_aux_recv_tmp.valid()) {
+            dctx.synchronize();
+            st.tail_aux_recv_tmp = Tensor{};
+        }
+    }
+}
+
 bool DFlash2Runtime::InitMuse(Context& ctx,
                               MuseGlimmerBnb4Backend& target,
                               const std::string& draft_model_dir,
                               const DFlash2LoadOptions& options,
                               std::string* error_message) {
-    // DFlash 2 + Muse pipeline parallelism would need cross-stage tap relay
-    // (layers 2/14/26 live on stage 0, 38/50 on the tail) and a tail-resident
-    // drafter fed by head-stage embeddings; reject explicitly instead of
-    // silently falling back or mis-capturing taps.
-    if (target.is_pipeline_stage() || target.is_pipeline_head()) {
+    if (target.is_pipeline_stage() && !target.is_pipeline_head()) {
         if (error_message) {
             *error_message =
-                "DFlash 2 with Muse Glimmer pipeline parallelism is not supported yet: "
-                "run the Muse target without pipeline stages (single GPU)";
+                "DFlash 2 InitMuse must be called with the pipeline head stage (not a follower)";
         }
         return false;
     }
-    if (!draft_.Load(ctx, draft_model_dir, options, error_message)) {
+    const bool is_pp = target.is_pipeline_head();
+    Context& draft_ctx = is_pp ? target.PipelineTailContext() : ctx;
+    MuseGlimmerBnb4Backend& tail_target = is_pp ? target.PipelineTailBackend() : target;
+    if (!draft_.Load(draft_ctx, draft_model_dir, options, error_message)) {
         return false;
     }
     if (!ValidateDFlash2AgainstTarget(
@@ -604,11 +785,15 @@ bool DFlash2Runtime::InitMuse(Context& ctx,
             target.num_hidden_layers(), error_message)) {
         return false;
     }
-    ctx_ = &ctx;
+    ctx_ = &draft_ctx;
     head_ctx_ = &ctx;
-    EnsureCommonBuffers(ctx);
+    muse_head_target_ = &target;
+    muse_tail_target_ = &tail_target;
+    EnsureCommonBuffers(draft_ctx);
+    EnsureMuseBuffers(ctx, target);
     stats_.Reset(draft_.Config().num_proposals());
-    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Muse Glimmer target: runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+    AILA_LOG_INFO("[DFlash2Runtime] Initialized for Muse Glimmer target (pp_stages=%zu): runtime_scratch=%.1fMB draft_vram=%.1fMB draft_host=%.1fMB",
+                  std::max<size_t>(1, muse_stages_.size()),
                   static_cast<double>(runtime_device_bytes_) / (1024.0 * 1024.0),
                   static_cast<double>(draft_.WeightDeviceBytes()) / (1024.0 * 1024.0),
                   static_cast<double>(draft_.WeightHostBytes()) / (1024.0 * 1024.0));
@@ -1074,48 +1259,62 @@ int32_t DFlash2Runtime::PrefillMuse(Context& ctx,
     const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
     const int chunk_cap = std::max(
         1, std::min(aux_cap, aila::env::read_int("AILA_MUSEGLIMMER_DFLASH2_PREFILL_CHUNK", 256)));
+    const bool is_pp = (muse_stages_.size() > 1);
+    Context& dctx = ctx_ ? *ctx_ : ctx;
 
     struct CaptureGuard {
+        DFlash2Runtime& rt;
         MuseGlimmerBnb4Backend& b;
-        ~CaptureGuard() { b.dflash2_capture_ = {}; }
-    } guard{target};
+        ~CaptureGuard() { rt.EndMuseCapture(b); }
+    } guard{*this, target};
 
     Tensor* last_logits = nullptr;
     bf16* aux_ptr = aux_capture_buf_.data_as<bf16>();
-    int32_t* ids_ptr = block_ids_dev_.data_as<int32_t>();
+    int32_t* ids_ptr = is_pp ? muse_head_ids_dev_.data_as<int32_t>() : block_ids_dev_.data_as<int32_t>();
     for (int off = 0; off < total; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, total - off);
         const int start_pos = session.CurrentLength();
         ctx.memcpy_h2d(ids_ptr, prompt_tokens.data() + off,
                        static_cast<size_t>(chunk) * sizeof(int32_t));
-        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = aux_ptr;
-        target.dflash2_capture_.aux_max_rows = aux_cap;
+        BeginMuseCapture(target, aux_ptr, aux_cap);
         last_logits = &target.Forward(ctx, session, ids_ptr, chunk);
+        if (is_pp) {
+            MergeMusePeerAuxTapsToTail(target, aux_ptr, chunk);
+        }
         const auto tc0 = Clock::now();
-        draft_.AppendTargetContext(ctx, state, aux_ptr, start_pos, chunk);
+        draft_.AppendTargetContext(dctx, state, aux_ptr, start_pos, chunk);
         stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
     }
     draft_.WaitPendingContextSync();
 
     const int V = target.vocab_size();
+    bf16* logits_for_sample = last_logits->data_as<bf16>();
+    if (is_pp && target.PipelineTransport()) {
+        // Copy the single final prefill logits row (404 KB) to tail scratch so
+        // greedy/sampling reuses dctx's host-pinned buffers.
+        target.PipelineTransport()->CopyDeviceToDevice(
+            ctx, last_logits->data(), dctx, draft_logits_dev_.data(),
+            static_cast<size_t>(V) * sizeof(bf16));
+        logits_for_sample = draft_logits_dev_.data_as<bf16>();
+    }
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
         ? sampling->banned_tokens : nullptr;
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *last_logits, 1, V, *banned);
+        Tensor logits_view_for_ban = Tensor::view(dctx, logits_for_sample, {1, V}, aila::DType::bf16);
+        ::ops::mask_banned_logits_bf16(dctx, logits_view_for_ban, 1, V, *banned);
     }
     if (sampling && sampling->do_sample && sampling->rng) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         const float u0 = uniform(*sampling->rng);
         aurex::sample_topk_topp_bf16(
-            ctx.aurex(), last_logits->data_as<bf16>(), V,
+            dctx.aurex(), logits_for_sample, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u0,
             sample_ids_host_).wait_and_throw();
         return sample_ids_host_[0];
     }
     std::vector<int32_t> first_tok;
-    GreedyRows(ctx, last_logits->data_as<bf16>(), 1, V, first_tok);
+    GreedyRows(dctx, logits_for_sample, 1, V, first_tok);
     return first_tok[0];
 }
 
@@ -1140,20 +1339,45 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const int V = cfg.vocab_size;
     const int start_pos = session.CurrentLength();
     const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
+    const bool is_pp = (muse_stages_.size() > 1);
+    Context& dctx = ctx_ ? *ctx_ : ctx;
+    MuseGlimmerBnb4Backend& lm_target = (is_pp && muse_tail_target_) ? *muse_tail_target_ : target;
+    int32_t* head_ids_ptr = is_pp ? muse_head_ids_dev_.data_as<int32_t>() : block_ids_dev_.data_as<int32_t>();
 
     const auto t0 = Clock::now();
-    std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
-    block_ids_host[0] = anchor_token;
-    ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
-    target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_);
+    if (is_pp && muse_embed_via_host_ && muse_mask_embeds_cached_ && target.embed_host_.valid()) {
+        // Fast PP path: mask rows [1..B-1] are cached on the tail GPU; only
+        // copy the single anchor token embedding (13 KB) directly from host mmap.
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const int64_t vocab_rows = target.embed_host_.shape[0];
+        if (anchor_token < 0 || anchor_token >= vocab_rows) {
+            throw std::runtime_error("DFlash2Runtime::StepMuse: anchor token out of range");
+        }
+        dctx.memcpy_h2d(block_embeds_dev_.data(),
+                        target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                        row_bytes);
+    } else if (is_pp && target.PipelineTransport()) {
+        std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+        block_ids_host[0] = anchor_token;
+        ctx.memcpy_h2d(head_ids_ptr, block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+        target.EmbedTokens(ctx, head_ids_ptr, B, muse_head_embeds_dev_);
+        target.PipelineTransport()->CopyDeviceToDevice(
+            ctx, muse_head_embeds_dev_.data(), dctx, block_embeds_dev_.data(),
+            static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
+    } else {
+        std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+        block_ids_host[0] = anchor_token;
+        ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+        target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_);
+    }
     const auto t1 = Clock::now();
 
-    Tensor& draft_hidden = draft_.ForwardBlock(ctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+    Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
     const auto t2 = Clock::now();
 
     bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
-    Tensor pred_hidden_view = Tensor::view(ctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-    target.ForwardLmHead(ctx, pred_hidden_view, draft_logits_dev_, B - 1);
+    Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+    lm_target.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
     const auto t3 = Clock::now();
 
     const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
@@ -1161,7 +1385,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         ? sampling->banned_tokens : nullptr;
     std::vector<int32_t> proposals;
     DFlash2DraftDist draft_dist{};
-    draft_.SelectTokensFromLogits(ctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+    draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
                                   anchor_token, proposals,
                                   (do_sample || banned) ? sampling : nullptr,
                                   do_sample ? &draft_dist : nullptr);
@@ -1172,22 +1396,24 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     for (int j = 0; j < B - 1; ++j) {
         verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
     }
-    ctx.memcpy_h2d(block_ids_dev_.data(), verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+    ctx.memcpy_h2d(head_ids_ptr, verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
 
     Tensor* verify_logits = nullptr;
     {
         struct CaptureGuard {
+            DFlash2Runtime& rt;
             MuseGlimmerBnb4Backend& b;
-            ~CaptureGuard() { b.dflash2_capture_ = {}; }
-        } guard{target};
-        target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-        target.dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
-        target.dflash2_capture_.aux_max_rows = aux_cap;
-        verify_logits = &target.ForwardLegacyLogits(ctx, session, block_ids_dev_.data_as<int>(), B);
+            ~CaptureGuard() { rt.EndMuseCapture(b); }
+        } guard{*this, target};
+        BeginMuseCapture(target, aux_capture_buf_.data_as<bf16>(), aux_cap);
+        verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, B);
+        if (is_pp) {
+            MergeMusePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), B);
+        }
     }
 
     if (banned) {
-        ::ops::mask_banned_logits_bf16(ctx, *verify_logits, B, V, *banned);
+        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, B, V, *banned);
     }
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
@@ -1195,7 +1421,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
         for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
         aurex::sample_topk_topp_rows_bf16(
-            ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
+            dctx.aurex(), verify_logits->data_as<bf16>(), B, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
             sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
         evaluate_sampled_block_verify(
@@ -1203,7 +1429,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             sample_ids_host_, B, eff_k, max_emit_tokens, sampling, is_eos, res);
     } else {
         std::vector<int32_t> target_top1;
-        GreedyRows(ctx, verify_logits->data_as<bf16>(), B, V, target_top1);
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), B, V, target_top1);
         evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
         if (force_reject_all_ && res.commit_len > 1 && !res.emitted_tokens.empty()) {
             // Fault injection: keep only the first verified target token and
@@ -1229,7 +1455,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const auto t7 = Clock::now();
 
     if (res.commit_len > 0) {
-        draft_.AppendTargetContext(ctx, state, aux_capture_buf_.data_as<bf16>(),
+        draft_.AppendTargetContext(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                    start_pos, res.commit_len);
     }
     const auto t8 = Clock::now();
@@ -2909,10 +3135,11 @@ void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
     const auto& cfg = draft_.Config();
+    Context& dctx = ctx_ ? *ctx_ : ctx;
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
     if (count > cap) {
-        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        aux_capture_tmp_ = Tensor::allocate(dctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
         cap = count;
     } else {
@@ -2920,14 +3147,11 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& targe
     }
     aux_capture_active_rows_ = count;
     aux_capture_row_offset_ = 0;
-    // Single-stage Muse: every capture layer is owned by this backend.
-    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
-    target.dflash2_capture_.aux_hidden_concat_dev = dst;
-    target.dflash2_capture_.aux_max_rows = cap;
+    BeginMuseCapture(target, dst, cap);
 }
 
 void DFlash2Runtime::EndAuxCapture(MuseGlimmerBnb4Backend& target) noexcept {
-    target.dflash2_capture_ = {};
+    EndMuseCapture(target);
 }
 
 void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state,
@@ -2942,6 +3166,8 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
     if (cap_rows > 0) {
         if (q4_head_target_ && q4_stages_.size() > 1) {
             MergePeerAuxTapsToTail(*q4_head_target_, src, cap_rows, /*use_l0_decode_path=*/false);
+        } else if (muse_head_target_ && muse_stages_.size() > 1) {
+            MergeMusePeerAuxTapsToTail(*muse_head_target_, src, cap_rows);
         }
         draft_.AppendTargetContext(dctx, state, src, start_pos + cap_off, cap_rows);
     }
@@ -2950,6 +3176,9 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
         aux_capture_tmp_ = Tensor{};
     }
     for (auto& st : q4_stages_) {
+        st->stage_aux_tmp = Tensor{};
+    }
+    for (auto& st : muse_stages_) {
         st->stage_aux_tmp = Tensor{};
     }
     stats_.prefill_ctx_ms += elapsed_ms(tc0, Clock::now());
