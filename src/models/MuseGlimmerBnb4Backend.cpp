@@ -285,6 +285,62 @@ void MuseGlimmerBnb4Backend::free_host_embed_buffers() noexcept {
     embed_h2d_event_ = sycl::event{};
 }
 
+bool MuseGlimmerBnb4Backend::ensure_pp_decode_slots(Context& ctx) {
+    const std::size_t n = pp_peers_.size();
+    if (n == 0 || !pp_transport_) return false;
+    const std::size_t want_bytes = StageHiddenBytes(1);
+    if (pp_decode_slots_.size() == n) {
+        bool ok = true;
+        for (const auto& s : pp_decode_slots_) {
+            if (!s.host || s.bytes != want_bytes) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    free_pp_decode_slots();
+    auto& actx = ctx.aurex();
+    auto zctx = actx.ze_context();
+    if (!zctx || want_bytes == 0) return false;
+    pp_decode_slots_.resize(n);
+    ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+    for (std::size_t p = 0; p < n; ++p) {
+        void* ptr = nullptr;
+        const ze_result_t rc = zeMemAllocHost(zctx, &hd, want_bytes, 64, &ptr);
+        if (rc != ZE_RESULT_SUCCESS || !ptr) {
+            AILA_LOG_WARN("[MuseGlimmer PP] zeMemAllocHost decode relay slot failed (0x%x); using transport",
+                          static_cast<unsigned>(rc));
+            free_pp_decode_slots();
+            return false;
+        }
+        pp_decode_slots_[p] = PpDecodeSlot{ptr, want_bytes};
+    }
+    return true;
+}
+
+void MuseGlimmerBnb4Backend::free_pp_decode_slots() noexcept {
+    if (pp_decode_slots_.empty()) return;
+    if (context_) {
+        try {
+            auto& actx = context_->aurex();
+            if (actx.ze_compute_queue()) {
+                (void)zeCommandQueueSynchronize(actx.ze_compute_queue(), UINT64_MAX);
+            }
+            for (auto& peer : pp_peers_) {
+                if (peer.ctx && peer.ctx->has_aurex() && peer.ctx->aurex().ze_compute_queue()) {
+                    (void)zeCommandQueueSynchronize(peer.ctx->aurex().ze_compute_queue(), UINT64_MAX);
+                }
+            }
+            auto zctx = actx.ze_context();
+            if (zctx) {
+                for (auto& s : pp_decode_slots_) {
+                    if (s.host) { zeMemFree(zctx, s.host); s.host = nullptr; }
+                    s.bytes = 0;
+                }
+            }
+        } catch (...) {}
+    }
+    pp_decode_slots_.clear();
+}
+
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
     // Same teardown order as load(): drain the head context, release the host
     // embedding buffers, abort the boundary transport so follower workers
@@ -302,6 +358,7 @@ MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
         pp_transport_.reset();
     }
     defaultSession_.reset();
+    free_pp_decode_slots();
     pp_peers_.clear();
 }
 
@@ -490,7 +547,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         pp_transport_.reset();
     }
     defaultSession_.reset();
+    free_pp_decode_slots();
     pp_peers_.clear();
+    last_l0_argmax_rows_ = 0;
     sessionOwner_.reset();
     layers_.clear();
     qk_norm_ones_ = Tensor();
@@ -1717,7 +1776,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& sessi
 }
 
 Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
-                                        const int* token_ids_device, int seq_len) {
+                                        const int* token_ids_device, int seq_len,
+                                        const int* host_token_ids,
+                                        bool skip_logits_d2d_if_l0_argmax,
+                                        bool keep_logits_on_tail_stage) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -1730,10 +1792,14 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
         throw std::invalid_argument("MuseGlimmerBnb4Backend::Forward: token IDs must be non-null");
     }
     if (is_pipeline_head()) {
-        return ForwardPipelineHead(ctx, session, token_ids_device, seq_len);
+        return ForwardPipelineHead(ctx, session, token_ids_device, seq_len,
+                                   host_token_ids, skip_logits_d2d_if_l0_argmax,
+                                   keep_logits_on_tail_stage);
     }
     ForwardStage(ctx, session, token_ids_device, seq_len, /*input_is_hidden=*/false,
-                 /*emit_logits=*/stage_cfg_.is_last_stage());
+                 /*emit_logits=*/stage_cfg_.is_last_stage(),
+                 /*emit_all_rows_logits=*/false, /*advance_session=*/true,
+                 /*explicit_start_pos=*/-1, host_token_ids, nullptr, nullptr);
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});
     return logitsView_;
@@ -1749,7 +1815,12 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                                           const int* token_ids_device, int rows,
                                           bool input_is_hidden, bool emit_logits,
                                           bool emit_all_rows_logits, bool advance_session,
-                                          int explicit_start_pos) {
+                                          int explicit_start_pos,
+                                          const int* host_token_ids,
+                                          const L0DecodeRelay* relay,
+                                          bool* used_l0) {
+    if (used_l0) *used_l0 = false;
+    last_l0_argmax_rows_ = 0;
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -1809,13 +1880,23 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
 
     if (decode && !emit_all_rows_logits && !dflash_capture && !g_debug_hidden_callback) {
         if (TryForwardL0DecodeStage(ctx, session, token_ids_device, input_is_hidden,
-                                   emit_logits, start_pos)) {
+                                   emit_logits, start_pos, host_token_ids, relay)) {
+            if (used_l0) *used_l0 = true;
             if (advance_session) {
                 session.advance(rows);
             }
             return;
         }
     }
+
+    // Eager fallback: if a caller expected the baked L0 relay to copy hidden
+    // rows into buf_.hidden, perform the H2D copy now before reading them.
+    if (relay && relay->in_hidden_dev && relay->slot_host && relay->bytes > 0) {
+        ctx.memcpy_h2d(buf_.hidden.data(), relay->slot_host, relay->bytes);
+    }
+    // Every path past here submits work onto ctx.queue() (SYCL), so the next
+    // L0 replay must drain ctx.queue() once before launching ze_compute_queue.
+    mark_sycl_dirty(session);
 
     bf16* hidden_rows = buf_.hidden.data_as<bf16>();
     for (int row_begin = 0; row_begin < rows; row_begin += chunk_cap) {
@@ -1931,7 +2012,12 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
 // [rows, hidden] BF16 across each stage boundary and pull the tail logits back
 // to the head context (the shape the engine/session API consumes).
 Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& session,
-                                                    const int* tokenIdsDevice, int count) {
+                                                    const int* tokenIdsDevice, int count,
+                                                    const int* host_token_ids,
+                                                    bool skip_logits_d2d_if_l0_argmax,
+                                                    bool keep_logits_on_tail_stage) {
+    last_l0_argmax_rows_ = 0;
+    ctx.clear_precomputed_argmax();
     if (session.peer_sessions_.size() != pp_peers_.size()) {
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
@@ -1971,15 +2057,44 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         }
     }
     const int scratch_rows = std::min(count, kMaxPrefillRowsPerChunk);
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+
+    // Baked L0 decode relay (2-stage shared-context fast path): eliminates both
+    // 13.3 KB blocking SYCL Send/Recv submissions per decode token.
+    const bool relay_capable =
+        (count == 1) && (pp_peers_.size() == 1) && pp_transport_ &&
+        pp_transport_->UsesSharedContext(0) &&
+        aila::env::read_flag("AILA_MUSE_PP_L0_RELAY", true) &&
+        !g_debug_hidden_callback &&
+        CanUseL0DecodeStage(/*input_is_hidden=*/false, /*emit_logits=*/false) &&
+        ensure_pp_decode_slots(ctx);
+
+    L0DecodeRelay head_relay{};
+    L0DecodeRelay peer_relay{};
+    if (relay_capable) {
+        auto& peer0 = pp_peers_[0];
+        peer0.backend->ensure_runtime_buffers(*peer0.ctx, 1, 1);
+        head_relay.slot_host = pp_decode_slots_[0].host;
+        head_relay.out_hidden_dev = buf_.hidden.data();
+        head_relay.bytes = hidden_bytes;
+        peer_relay.slot_host = pp_decode_slots_[0].host;
+        peer_relay.in_hidden_dev = peer0.backend->StageHiddenData();
+        peer_relay.bytes = hidden_bytes;
+    }
+
     // Every stage runs with advance_session == false: the KV length is
     // committed only after the whole pipeline succeeded, so a follower failure
     // can never leave stage 0 ahead of the other stages.
+    bool head_used_l0 = false;
     ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
                  /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
-                 /*advance_session=*/false);
-    const std::size_t hidden_bytes = StageHiddenBytes(count);
+                 /*advance_session=*/false, /*explicit_start_pos=*/-1,
+                 host_token_ids, relay_capable ? &head_relay : nullptr,
+                 &head_used_l0);
+    const bool use_baked_relay = relay_capable && head_used_l0;
     Context* cur_ctx = &ctx;
     void* cur_hidden = buf_.hidden.data();
+    Session* cur_sess = &session;
     try {
         for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
             auto& peer = pp_peers_[p];
@@ -1988,31 +2103,70 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
             // scratch stays capped at the internal chunk size.
             peer.backend->ensure_runtime_buffers(*peer.ctx, count, scratch_rows);
 
-            aila::multigpu::TransferMeta meta{};
-            meta.rows = count;
-            meta.start_pos = head_start;
-            meta.hidden_bytes = hidden_bytes;
-            meta.sequence_id = static_cast<uint64_t>(head_start);
-            pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx, cur_hidden,
-                                hidden_bytes, nullptr, 0, meta);
-            (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
-                                      peer.backend->StageHiddenData(), hidden_bytes,
-                                      nullptr, 0);
-            peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
-                                       /*input_is_hidden=*/true,
-                                       /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage(),
-                                       /*emit_all_rows_logits=*/false,
-                                       /*advance_session=*/false,
-                                       /*explicit_start_pos=*/head_start);
+            if (use_baked_relay) {
+                peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
+                                           /*input_is_hidden=*/true,
+                                           /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage(),
+                                           /*emit_all_rows_logits=*/false,
+                                           /*advance_session=*/false,
+                                           /*explicit_start_pos=*/head_start,
+                                           nullptr, &peer_relay, nullptr);
+            } else {
+                aila::multigpu::TransferMeta meta{};
+                meta.rows = count;
+                meta.start_pos = head_start;
+                meta.hidden_bytes = hidden_bytes;
+                meta.sequence_id = static_cast<uint64_t>(head_start);
+                pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx, cur_hidden,
+                                    hidden_bytes, nullptr, 0, meta);
+                mark_sycl_dirty(*cur_sess);
+                (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
+                                          peer.backend->StageHiddenData(), hidden_bytes,
+                                          nullptr, 0);
+                mark_sycl_dirty(peer_sess);
+                peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
+                                           /*input_is_hidden=*/true,
+                                           /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage(),
+                                           /*emit_all_rows_logits=*/false,
+                                           /*advance_session=*/false,
+                                           /*explicit_start_pos=*/head_start);
+            }
             cur_ctx = peer.ctx.get();
             cur_hidden = peer.backend->StageHiddenData();
+            cur_sess = &peer_sess;
         }
 
         auto& tail = pp_peers_.back();
-        const std::size_t logit_bytes =
-            static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
-        pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
-                                          ctx, buf_.logits.data(), logit_bytes);
+        auto& tail_sess = *session.peer_sessions_.back();
+        last_l0_argmax_ = tail.backend->last_l0_argmax_;
+        last_l0_argmax_rows_ = tail.backend->last_l0_argmax_rows_;
+        const bool skip_d2d =
+            skip_logits_d2d_if_l0_argmax && count == 1 &&
+            last_l0_argmax_rows_ == 1 && !keep_logits_on_tail_stage;
+        std::size_t d2d_bytes = 0;
+        if (skip_d2d) {
+            ctx.set_precomputed_argmax(buf_.logits.data(), cfg_.vocab_size,
+                                       last_l0_argmax_[0].index);
+            tail.backend->last_l0_argmax_rows_ = 0;
+        } else {
+            ctx.clear_precomputed_argmax();
+            const std::size_t logit_bytes =
+                static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
+            d2d_bytes = logit_bytes;
+            pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
+                                              ctx, buf_.logits.data(), logit_bytes);
+            mark_sycl_dirty(tail_sess);
+            mark_sycl_dirty(session);
+        }
+        if (count == 1 && aila::env::read_flag("AILA_MUSE_PROFILE_PP_RELAY", false)) {
+            const std::size_t send_bytes = use_baked_relay ? 0 : (hidden_bytes * pp_peers_.size());
+            const std::size_t recv_bytes = send_bytes;
+            AILA_LOG_INFO("[MuseGlimmer PP Relay] head_l0=%d relay_baked=%d send_bytes=%zu "
+                          "recv_bytes=%zu d2d_bytes=%zu skip_d2d=%d argmax_rows=%d",
+                          head_used_l0 ? 1 : 0, use_baked_relay ? 1 : 0,
+                          send_bytes, recv_bytes, d2d_bytes,
+                          skip_d2d ? 1 : 0, last_l0_argmax_rows_);
+        }
         // Commit point: every stage moves its KV length together.
         session.advance(count);
         for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
@@ -2082,6 +2236,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                     (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
                                               st.backend->StageHiddenData(), hidden_bytes,
                                               nullptr, 0);
+                    mark_sycl_dirty(*peer_sess);
                     const bool last_chunk = (c == num_chunks - 1);
                     // The follower's KV length is committed by the head once
                     // every chunk of every stage succeeded.
@@ -2103,6 +2258,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                         pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
                                             st.backend->StageHiddenData(), hidden_bytes,
                                             nullptr, 0, meta);
+                        mark_sycl_dirty(*peer_sess);
                     }
                 }
             } catch (...) {
@@ -2132,6 +2288,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
             meta.sequence_id = static_cast<uint64_t>(base_start + offset);
             pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
                                 nullptr, 0, meta);
+            mark_sycl_dirty(session);
         }
     } catch (...) {
         first_error = std::current_exception();
@@ -2158,8 +2315,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     auto& tail = pp_peers_.back();
     const std::size_t logit_bytes =
         static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
+    ctx.clear_precomputed_argmax();
     pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
                                       ctx, buf_.logits.data(), logit_bytes);
+    mark_sycl_dirty(*session.peer_sessions_.back());
+    mark_sycl_dirty(session);
     // Commit point: every stage moves its KV length together.
     session.advance(count);
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
@@ -2178,6 +2338,19 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
     }
     if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
     return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
+}
+
+Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_device,
+                                        int seq_len, const ForwardOptions& options) {
+    if (seq_len <= 0 || !token_ids_device) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::forward: token IDs must be non-null and seq_len positive");
+    }
+    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
+    return Forward(ctx, *defaultSession_, token_ids_device, seq_len,
+                   options.host_token_ids,
+                   options.skip_logits_d2d_if_l0_argmax,
+                   options.keep_logits_on_tail_stage);
 }
 
 bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
@@ -2365,7 +2538,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     // startPos[row] of every layer before reading it, so a later forward
     // overwrites that slot before any attention sees it and the caches stay
     // consistent without a rollback.
-    for (auto* session : sessions) session->advance(1);
+    for (auto* session : sessions) {
+        mark_sycl_dirty(*session);
+        session->advance(1);
+    }
     logitsView_ = Tensor::view(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);

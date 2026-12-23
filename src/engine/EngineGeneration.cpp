@@ -1418,6 +1418,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 while (available_tokens < chunk_end) {
                     int current_index = available_tokens - 1;
                     ForwardOptions step_options = forward_options;
+                    step_options.skip_logits_d2d_if_l0_argmax = !tuned_cfg.do_sample;
                     if (current_index < chunk_begin) {
                         step_options.host_token_ids = &host_tokens[static_cast<size_t>(current_index)];
                     }
@@ -1500,6 +1501,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 // next_token, so the decode step needs no device readback.
                 ForwardOptions decode_opts{SnapshotPolicy::None, true};
                 decode_opts.host_token_ids = &next_token;
+                decode_opts.skip_logits_d2d_if_l0_argmax = !tuned_cfg.do_sample;
 
                 while (generated_count < max_new_tokens) {
                     if (is_stop_token(current_token)) {

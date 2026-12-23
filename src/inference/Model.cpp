@@ -1270,6 +1270,15 @@ private:
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
                             static_cast<int>(tokenIds.size()), options);
+                    } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        const bool hasBannedTokens = sampling && sampling->bannedTokenIds && !sampling->bannedTokenIds->empty();
+                        const bool skipD2D =
+                            (tokenIds.size() == 1 && sampling != nullptr &&
+                             !sampling->config.do_sample && !hasBannedTokens && !captureLogits);
+                        forwardedLogits = &ModelBackend().Forward(
+                            context, *cache, slot.tokenIds.data_as<int>(),
+                            static_cast<int>(tokenIds.size()),
+                            tokenIds.data(), skipD2D, /*keep_logits_on_tail_stage=*/false);
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
@@ -2013,6 +2022,12 @@ public:
                     } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         std::array<int32_t, MaxDecodeBatchSize> l0Ids{};
                         if (ModelBackend().ConsumeLastBatchGraphArgmax(static_cast<int>(batchCount), l0Ids.data())) {
+                            for (size_t i = 0; i < batchCount; ++i) results[i].tokenId = l0Ids[i];
+                            usedL0Argmax = true;
+                        }
+                    } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        std::array<int32_t, MaxDecodeBatchSize> l0Ids{};
+                        if (ModelBackend().ConsumeLastL0ArgmaxRows(static_cast<int>(batchCount), l0Ids.data())) {
                             for (size_t i = 0; i < batchCount; ++i) results[i].tokenId = l0Ids[i];
                             usedL0Argmax = true;
                         }

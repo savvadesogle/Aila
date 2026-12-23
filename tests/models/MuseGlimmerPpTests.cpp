@@ -652,6 +652,214 @@ void run_b3_prefill_pipeline_checks(const std::string& modelDir, const Golden& g
     std::cout << "[PPTest] B3 prefill pipeline checks PASSED\n";
 }
 
+void run_b2_relay_and_argmax_checks(const std::string& modelDir, const Golden& golden,
+                                    const RunResult& reference) {
+    std::cout << "[PPTest] B2 relay/argmax/SyclDirty checks...\n";
+    auto decodeBf16 = [&](Context& ctx, const void* ptr, int count) -> std::vector<float> {
+        std::vector<uint16_t> bits(static_cast<size_t>(count));
+        ctx.memcpy_d2h(bits.data(), ptr, bits.size() * sizeof(uint16_t));
+        std::vector<float> out(bits.size());
+        for (size_t i = 0; i < bits.size(); ++i) {
+            const uint32_t raw = static_cast<uint32_t>(bits[i]) << 16;
+            float val = 0.0f;
+            std::memcpy(&val, &raw, sizeof(val));
+            out[i] = val;
+        }
+        return out;
+    };
+
+    auto loadDirect = [&](Context& ctx, MuseGlimmerBnb4Backend& backend,
+                          std::unique_ptr<ModelWeights>& outWeights) {
+        ModelSpec spec;
+        std::string loadErr;
+        require(aila::modelspec::load_from_dir(modelDir, spec, &loadErr),
+                "B2 ModelSpec::load_from_dir failed: " + loadErr);
+        // Keep ModelWeights alive for the lifetime of the backend: InitNf4FusedRows
+        // keeps pointers into source quant_map/absmax tensors.
+        outWeights = std::make_unique<ModelWeights>(
+            LoadModelWeightsLazy(modelDir, ctx, /*include_visual=*/false));
+        require(backend.load(ctx, *outWeights, spec, /*max_seq_len=*/1024, &loadErr),
+                "B2 direct backend load failed: " + loadErr);
+    };
+
+    auto runDirectGreedy = [&](Context& ctx, MuseGlimmerBnb4Backend& backend,
+                               int steps, bool useHostToken, bool skipD2D,
+                               int prefillMicroChunk,
+                               std::vector<float>* outStep1Logits) -> std::vector<int> {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", std::to_string(prefillMicroChunk));
+        backend.reset();
+
+        const int pLen = static_cast<int>(golden.promptIds.size());
+        Tensor devPrompt = Tensor::allocate(ctx, {pLen}, aila::DType::s32);
+        ctx.memcpy_h2d(devPrompt.data(), golden.promptIds.data(), static_cast<size_t>(pLen) * sizeof(int));
+        ForwardOptions prefillOpts{};
+        Tensor& prefillLogits = backend.forward(ctx, devPrompt.data_as<int>(), pLen, prefillOpts);
+        const auto prefillHost = decodeBf16(ctx, prefillLogits.data(), golden.vocabSize);
+        int tok = argmax_logits(prefillHost);
+        std::vector<int> tokens;
+        tokens.push_back(tok);
+
+        Tensor devTok = Tensor::allocate(ctx, {1}, aila::DType::s32);
+        for (int step = 1; step < steps; ++step) {
+            // Write token asynchronously when useHostToken is true so no accidental
+            // synchronous H2D/D2H token cache masks a missing SyclDirty_ sync.
+            if (useHostToken) {
+                ctx.memcpy_h2d_async(devTok.data(), &tok, sizeof(int));
+            } else {
+                ctx.memcpy_h2d(devTok.data(), &tok, sizeof(int));
+            }
+            ForwardOptions opts{};
+            opts.host_token_ids = useHostToken ? &tok : nullptr;
+            opts.skip_logits_d2d_if_l0_argmax = skipD2D;
+            Tensor& logits = backend.forward(ctx, devTok.data_as<int>(), 1, opts);
+            if (skipD2D) {
+                int l0Tok = -1;
+                require(backend.ConsumeLastL0Argmax(&l0Tok),
+                        "B2 skipD2D expected ConsumeLastL0Argmax to succeed");
+                int cachedTok = -1;
+                require(ctx.consume_precomputed_argmax(logits.data(), golden.vocabSize, &cachedTok),
+                        "B2 skipD2D expected precomputed argmax on context");
+                require(l0Tok == cachedTok,
+                        "B2 ConsumeLastL0Argmax and precomputed argmax disagree");
+                tok = l0Tok;
+            } else {
+                const auto hostLogits = decodeBf16(ctx, logits.data(), golden.vocabSize);
+                if (step == 1 && outStep1Logits) *outStep1Logits = hostLogits;
+                tok = argmax_logits(hostLogits);
+                int l0Tok = -1;
+                if (backend.ConsumeLastL0Argmax(&l0Tok)) {
+                    require(l0Tok == tok,
+                            "B2 tail L0 argmax mismatch vs host argmax at step " + std::to_string(step));
+                }
+            }
+            tokens.push_back(tok);
+        }
+        return tokens;
+    };
+
+    // 1. shared_ctx=1: relay ON vs OFF (16 steps), SYCL->L0 race (micro=0 & micro=7),
+    //    skipD2D argmax equivalence, profile log, SetExecutionPolicy & reload safety.
+    std::vector<int> sharedOffTokens;
+    std::vector<int> sharedOnTokens;
+    {
+        ScopedEnvVar envShared("AILA_PP_SHARED_CTX");
+        ScopedEnvVar envRelay("AILA_MUSE_PP_L0_RELAY");
+        ScopedEnvVar envArgmax("AILA_MUSE_L0_HEAD_ARGMAX");
+        ScopedEnvVar envProfile("AILA_MUSE_PROFILE_PP_RELAY");
+
+        set_env("AILA_PP_SHARED_CTX", "1");
+        set_env("AILA_MUSE_L0_HEAD_ARGMAX", "1");
+        set_env("AILA_MUSE_PROFILE_PP_RELAY", "1");
+
+        Context ctx;
+        MuseGlimmerBnb4Backend backend;
+        std::unique_ptr<ModelWeights> weights;
+        loadDirect(ctx, backend, weights);
+
+        // Relay OFF baseline (16 steps)
+        set_env("AILA_MUSE_PP_L0_RELAY", "0");
+        std::vector<float> offStep1;
+        sharedOffTokens = runDirectGreedy(ctx, backend, 16, /*useHostToken=*/true,
+                                          /*skipD2D=*/false, /*micro=*/0, &offStep1);
+
+        // Relay ON (16 steps) + immediate post-prefill decode race check (micro=0)
+        set_env("AILA_MUSE_PP_L0_RELAY", "1");
+        std::vector<float> onStep1;
+        sharedOnTokens = runDirectGreedy(ctx, backend, 16, /*useHostToken=*/true,
+                                         /*skipD2D=*/false, /*micro=*/0, &onStep1);
+        require(sharedOnTokens == sharedOffTokens,
+                "B2 relay ON vs OFF greedy tokens diverged (16 steps)");
+        const float relayDiff = max_abs_diff(onStep1, offStep1);
+        const float refDiff = max_abs_diff(onStep1, reference.decodeLogits);
+        std::cout << "[PPTest] B2 relay ON vs OFF step1 max_abs_diff=" << std::fixed
+                  << std::setprecision(6) << relayDiff << " vs_ref=" << refDiff << "\n";
+        require(relayDiff <= 0.05f, "B2 relay ON vs OFF step1 logits diverged > 0.05");
+        require(refDiff <= 0.05f, "B2 relay ON step1 logits diverged from single-device > 0.05");
+
+        // Pipelined prefill (micro=7) -> immediate L0 decode with host_token_ids:
+        // compare relay ON vs relay OFF on the same micro=7 tiling to catch any
+        // missing SyclDirty_ sync without BF16 chunk-boundary tie flips.
+        set_env("AILA_MUSE_PP_L0_RELAY", "0");
+        std::vector<float> pipeOffStep1;
+        const auto pipeOffTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                   /*skipD2D=*/false, /*micro=*/7, &pipeOffStep1);
+        set_env("AILA_MUSE_PP_L0_RELAY", "1");
+        std::vector<float> pipeStep1;
+        const auto pipeTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                /*skipD2D=*/false, /*micro=*/7, &pipeStep1);
+        require(pipeTokens == pipeOffTokens,
+                "B2 micro=7->L0 decode relay ON vs OFF token mismatch");
+        require(max_abs_diff(pipeStep1, pipeOffStep1) <= 0.001f,
+                "B2 micro=7->L0 decode relay ON vs OFF step1 logits diverged");
+        require(max_abs_diff(pipeStep1, onStep1) <= 0.05f,
+                "B2 micro=7->L0 decode step1 logits diverged > 0.05 from micro=0");
+
+        // skip_logits_d2d_if_l0_argmax=true matches non-skipped greedy tokens
+        set_env("AILA_MUSE_PROFILE_PP_RELAY", "1");
+        const auto skipTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                /*skipD2D=*/true, /*micro=*/0, nullptr);
+        for (size_t i = 0; i < skipTokens.size(); ++i) {
+            require(skipTokens[i] == sharedOnTokens[i],
+                    "B2 skipD2D greedy token mismatch at step " + std::to_string(i));
+        }
+
+        // Cross-check with AILA_MUSE_L0_HEAD_ARGMAX=0
+        set_env("AILA_MUSE_PROFILE_PP_RELAY", "0");
+        set_env("AILA_MUSE_L0_HEAD_ARGMAX", "0");
+        const auto noArgmaxTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                    /*skipD2D=*/false, /*micro=*/0, nullptr);
+        for (size_t i = 0; i < noArgmaxTokens.size(); ++i) {
+            require(noArgmaxTokens[i] == sharedOnTokens[i],
+                    "B2 L0_HEAD_ARGMAX=0 greedy token mismatch at step " + std::to_string(i));
+        }
+
+        // SetExecutionPolicy invalidates L0 plan and rebuilds cleanly after relay
+        set_env("AILA_MUSE_L0_HEAD_ARGMAX", "1");
+        aila::ExecutionPolicy pol = backend.GetExecutionPolicy();
+        pol.bf16_gemv = !pol.bf16_gemv;
+        backend.SetExecutionPolicy(pol);
+        const auto afterPolTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                    /*skipD2D=*/true, /*micro=*/0, nullptr);
+        for (size_t i = 0; i < afterPolTokens.size(); ++i) {
+            require(afterPolTokens[i] == sharedOnTokens[i],
+                    "B2 post-SetExecutionPolicy relay token mismatch at step " + std::to_string(i));
+        }
+
+        // Reload safety after relay frees old slots and rebuilds cleanly
+        std::unique_ptr<ModelWeights> reloadedWeights;
+        loadDirect(ctx, backend, reloadedWeights);
+        weights = std::move(reloadedWeights);
+        const auto afterReloadTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                       /*skipD2D=*/true, /*micro=*/0, nullptr);
+        for (size_t i = 0; i < afterReloadTokens.size(); ++i) {
+            require(afterReloadTokens[i] == sharedOnTokens[i],
+                    "B2 post-reload relay token mismatch at step " + std::to_string(i));
+        }
+    }
+
+    // 2. shared_ctx=0 fallback parity (Windows default).
+    {
+        ScopedEnvVar envShared("AILA_PP_SHARED_CTX");
+        ScopedEnvVar envRelay("AILA_MUSE_PP_L0_RELAY");
+        ScopedEnvVar envArgmax("AILA_MUSE_L0_HEAD_ARGMAX");
+        set_env("AILA_PP_SHARED_CTX", "0");
+        set_env("AILA_MUSE_PP_L0_RELAY", "1");
+        set_env("AILA_MUSE_L0_HEAD_ARGMAX", "1");
+        Context ctx;
+        MuseGlimmerBnb4Backend backend;
+        std::unique_ptr<ModelWeights> weights;
+        loadDirect(ctx, backend, weights);
+        const auto fallbackTokens = runDirectGreedy(ctx, backend, 8, /*useHostToken=*/true,
+                                                    /*skipD2D=*/true, /*micro=*/0, nullptr);
+        for (size_t i = 0; i < fallbackTokens.size(); ++i) {
+            require(fallbackTokens[i] == sharedOnTokens[i],
+                    "B2 shared_ctx=0 fallback token mismatch at step " + std::to_string(i));
+        }
+    }
+    std::cout << "[PPTest] B2 relay/argmax/SyclDirty checks PASSED\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -762,6 +970,7 @@ int main(int argc, char** argv) {
             run_virtual_or_env_pp_checks(modelDirectory, golden, reference);
             run_tied_head_follower_check(modelDirectory, golden);
             run_b3_prefill_pipeline_checks(modelDirectory, golden);
+            run_b2_relay_and_argmax_checks(modelDirectory, golden, reference);
         } catch (const std::exception& error) {
             const std::string what = error.what();
             if (realPass &&

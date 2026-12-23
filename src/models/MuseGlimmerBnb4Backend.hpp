@@ -11,6 +11,7 @@
 #include "engine/Types.hpp"
 #include "PipelineParallel.hpp"
 
+#include <aurex/ops_hc_moe.hpp>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -180,6 +181,10 @@ public:
         int currentLen_ = 0;
         int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
+        // True after any SYCL work touches this session's Context; drained once
+        // before replaying a Level Zero command list (Context::synchronize only
+        // waits on the SYCL queue, not ze_compute_queue).
+        bool SyclDirty_ = false;
         // Follower-stage sessions created by the pipeline head (one per peer).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
@@ -190,6 +195,8 @@ public:
     bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
               int max_seq_len, std::string* error_message) override;
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len,
+                    const ForwardOptions& options) override;
     void reset() override;
     bool truncate_kv_cache(int new_len) override;
     int get_current_context_len() const override {
@@ -249,7 +256,22 @@ public:
     // The returned logits belong to the execution slot and must be consumed
     // before the next forward call (including calls through the legacy API).
     Tensor& Forward(Context& ctx, Session& session,
-                    const int* tokenIdsDevice, int count);
+                    const int* tokenIdsDevice, int count,
+                    const int* host_token_ids = nullptr,
+                    bool skip_logits_d2d_if_l0_argmax = false,
+                    bool keep_logits_on_tail_stage = false);
+    bool ConsumeLastL0Argmax(int* out_token_id) noexcept {
+        if (last_l0_argmax_rows_ != 1) return false;
+        if (out_token_id) *out_token_id = last_l0_argmax_[0].index;
+        last_l0_argmax_rows_ = 0;
+        return true;
+    }
+    bool ConsumeLastL0ArgmaxRows(int rows, int32_t* out_ids) noexcept {
+        if (rows <= 0 || last_l0_argmax_rows_ != rows) return false;
+        for (int i = 0; i < rows; ++i) out_ids[i] = last_l0_argmax_[static_cast<size_t>(i)].index;
+        last_l0_argmax_rows_ = 0;
+        return true;
+    }
     // Default session for the legacy single-session API (EngineGeneration
     // DFlash 2 path and diagnostics); created lazily and owned by the backend.
     Session& DefaultSession(Context& ctx);
@@ -361,12 +383,33 @@ private:
     // (`advance_session == false` + explicit `start_pos`).
     // `emit_all_rows_logits` (single-stage DFlash 2 verify only) replaces the
     // last-row epilogue with all-rows final norm + lm_head + epilogue.
+    struct L0DecodeRelay {
+        void* slot_host = nullptr;
+        void* in_hidden_dev = nullptr;
+        void* out_hidden_dev = nullptr;
+        std::size_t bytes = 0;
+    };
+    struct PpDecodeSlot {
+        void* host = nullptr;
+        std::size_t bytes = 0;
+    };
+
+    void mark_sycl_dirty(Session& s) noexcept { s.SyclDirty_ = true; }
+    bool ensure_pp_decode_slots(Context& ctx);
+    void free_pp_decode_slots() noexcept;
+
     void ForwardStage(Context& ctx, Session& session, const int* token_ids_device,
                       int rows, bool input_is_hidden, bool emit_logits,
                       bool emit_all_rows_logits = false, bool advance_session = true,
-                      int explicit_start_pos = -1);
+                      int explicit_start_pos = -1,
+                      const int* host_token_ids = nullptr,
+                      const L0DecodeRelay* relay = nullptr,
+                      bool* used_l0 = nullptr);
     Tensor& ForwardPipelineHead(Context& ctx, Session& session,
-                                const int* tokenIdsDevice, int count);
+                                const int* tokenIdsDevice, int count,
+                                const int* host_token_ids = nullptr,
+                                bool skip_logits_d2d_if_l0_argmax = false,
+                                bool keep_logits_on_tail_stage = false);
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
                                         const int* tokenIdsDevice, int count,
                                         int micro_chunk);
@@ -389,11 +432,14 @@ private:
                               const void* data, size_t count);
     bool CanUseL0DecodeStage(bool input_is_hidden, bool emit_logits) const;
     bool BuildL0DecodePlan(Context& ctx, Session& session,
-                           bool input_is_hidden, bool emit_logits);
+                           bool input_is_hidden, bool emit_logits,
+                           const L0DecodeRelay* relay = nullptr);
     bool TryForwardL0DecodeStage(Context& ctx, Session& session,
                                  const int* token_ids_device,
                                  bool input_is_hidden, bool emit_logits,
-                                 int start_pos);
+                                 int start_pos,
+                                 const int* host_token_ids = nullptr,
+                                 const L0DecodeRelay* relay = nullptr);
     static void InvalidateL0DecodePlan(Session& session) noexcept;
 
     MuseGlimmerTextConfig cfg_{};
@@ -471,5 +517,8 @@ private:
         int device_index = 0;
     };
     std::vector<PeerStage> pp_peers_;
+    std::vector<PpDecodeSlot> pp_decode_slots_;
     std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
+    std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
+    int last_l0_argmax_rows_ = 0;
 };

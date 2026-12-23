@@ -149,6 +149,15 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
     int32_t* d_token_id = nullptr;
     int32_t* h_token_id = nullptr;
     float* attn_partials = nullptr;
+    int32_t* d_argmax_scratch = nullptr;
+    aurex::ArgmaxMarginResult* d_argmax_out = nullptr;
+    aurex::ArgmaxMarginResult* h_argmax_out = nullptr;
+    bool head_argmax_enabled = false;
+    void* relay_in_host = nullptr;
+    void* relay_out_host = nullptr;
+    void* relay_in_dev = nullptr;
+    void* relay_out_dev = nullptr;
+    std::size_t relay_bytes = 0;
 
     bool input_is_hidden = false;
     bool emit_logits = false;
@@ -174,7 +183,7 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
     ~L0DecodePlan() {
         if (actx && actx->ze_compute_queue() && ev_done) {
             try {
-                (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), 5000000000ULL);
+                (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX);
             } catch (...) {}
         }
         if (cl) { zeCommandListDestroy(cl); cl = nullptr; }
@@ -188,6 +197,9 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
             if (d_token_id) { zeMemFree(zctx, d_token_id); d_token_id = nullptr; }
             if (h_token_id) { zeMemFree(zctx, h_token_id); h_token_id = nullptr; }
             if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
+            if (d_argmax_scratch) { zeMemFree(zctx, d_argmax_scratch); d_argmax_scratch = nullptr; }
+            if (d_argmax_out) { zeMemFree(zctx, d_argmax_out); d_argmax_out = nullptr; }
+            if (h_argmax_out) { zeMemFree(zctx, h_argmax_out); h_argmax_out = nullptr; }
         }
     }
 };
@@ -259,7 +271,8 @@ bool MuseGlimmerBnb4Backend::CanUseL0DecodeStage(bool input_is_hidden, bool emit
 }
 
 bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
-                                               bool input_is_hidden, bool emit_logits) {
+                                               bool input_is_hidden, bool emit_logits,
+                                               const L0DecodeRelay* relay) {
     auto& actx = ctx.aurex();
     if (!actx.ze_compute_queue() || !actx.ze_context() || !actx.ze_device()) return false;
 
@@ -351,8 +364,21 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
     plan->key_logits = logits_ptr;
     plan->key_k0 = session.kv(0).k.data();
     plan->key_v0 = session.kv(0).v.data();
+    plan->relay_in_host = (relay && relay->in_hidden_dev && relay->slot_host && relay->bytes > 0)
+        ? relay->slot_host : nullptr;
+    plan->relay_out_host = (relay && relay->out_hidden_dev && relay->slot_host && relay->bytes > 0)
+        ? relay->slot_host : nullptr;
+    plan->relay_in_dev = plan->relay_in_host ? relay->in_hidden_dev : nullptr;
+    plan->relay_out_dev = plan->relay_out_host ? relay->out_hidden_dev : nullptr;
+    plan->relay_bytes = (plan->relay_in_host || plan->relay_out_host) ? relay->bytes : 0;
 
-    // 0. Upload per-step control block (and Stage 0 embedding row / token id).
+    // 0. Optional baked PP relay H2D (follower stage) + per-step control block.
+    if (plan->relay_in_host && plan->relay_in_dev && plan->relay_bytes > 0) {
+        l0_check(zeCommandListAppendMemoryCopy(
+                     cl, plan->relay_in_dev, plan->relay_in_host, plan->relay_bytes,
+                     nullptr, 0, nullptr),
+                 "relay H2D");
+    }
     l0_check(zeCommandListAppendMemoryCopy(
                  cl, plan->d_ctrl, plan->h_ctrl, sizeof(aurex::GraphControl), nullptr, 0, nullptr),
              "copy d_ctrl");
@@ -503,6 +529,28 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         ops::append_muse_logits_scale_softcap_bf16_l0(
             actx, cl, logits_ptr, static_cast<int64_t>(V),
             cfg_.output_multiplier, cfg_.final_logit_softcapping);
+        const bool want_argmax = aila::env::read_flag("AILA_MUSE_L0_HEAD_ARGMAX", true);
+        if (want_argmax) {
+            plan->d_argmax_scratch = static_cast<int32_t*>(alloc_dev(320 * sizeof(int32_t)));
+            plan->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
+                alloc_dev(sizeof(aurex::ArgmaxMarginResult)));
+            plan->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(
+                alloc_host(sizeof(aurex::ArgmaxMarginResult)));
+            std::memset(plan->h_argmax_out, 0, sizeof(aurex::ArgmaxMarginResult));
+            plan->head_argmax_enabled = true;
+            l0_barrier(cl);
+            aurex::detail::append_argmax_margin_rows_bf16_l0(
+                actx, cl, logits_ptr, plan->d_argmax_scratch,
+                plan->d_argmax_out, plan->h_argmax_out, /*rows=*/1, V);
+        }
+    }
+
+    if (plan->relay_out_host && plan->relay_out_dev && plan->relay_bytes > 0) {
+        l0_barrier(cl);
+        l0_check(zeCommandListAppendMemoryCopy(
+                     cl, plan->relay_out_host, plan->relay_out_dev, plan->relay_bytes,
+                     nullptr, 0, nullptr),
+                 "relay D2H");
     }
 
     l0_barrier(cl, plan->ev_done);
@@ -511,18 +559,35 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
     ++session.l0PlanCompileCount_;
 
     AILA_LOG_INFO("[MuseGlimmer L0Decode] compiled stage layers=[%d,%d) input_hidden=%d emit_logits=%d "
-                   "host_embed=%d head=%s",
+                   "host_embed=%d head=%s relay_in=%d relay_out=%d argmax=%d",
                    l_begin, l_end, input_is_hidden ? 1 : 0, emit_logits ? 1 : 0,
                    (!input_is_hidden && embed_host_.valid()) ? 1 : 0,
-                   lm_head_nf4_enabled_ ? "nf4" : (lm_head_q8_enabled_ ? "q8" : "bf16"));
+                   lm_head_nf4_enabled_ ? "nf4" : (lm_head_q8_enabled_ ? "q8" : "bf16"),
+                   session.l0_plan_->relay_in_host ? 1 : 0,
+                   session.l0_plan_->relay_out_host ? 1 : 0,
+                   session.l0_plan_->head_argmax_enabled ? 1 : 0);
     return true;
 }
 
 bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& session,
                                                      const int* token_ids_device,
                                                      bool input_is_hidden, bool emit_logits,
-                                                     int start_pos) {
+                                                     int start_pos,
+                                                     const int* host_token_ids,
+                                                     const L0DecodeRelay* relay) {
     if (!CanUseL0DecodeStage(input_is_hidden, emit_logits)) return false;
+
+    void* const want_relay_in_host = (relay && relay->in_hidden_dev && relay->slot_host && relay->bytes > 0)
+        ? relay->slot_host : nullptr;
+    void* const want_relay_out_host = (relay && relay->out_hidden_dev && relay->slot_host && relay->bytes > 0)
+        ? relay->slot_host : nullptr;
+    void* const want_relay_in_dev = want_relay_in_host ? relay->in_hidden_dev : nullptr;
+    void* const want_relay_out_dev = want_relay_out_host ? relay->out_hidden_dev : nullptr;
+    const std::size_t want_relay_bytes = (want_relay_in_host || want_relay_out_host) ? relay->bytes : 0;
+
+    const bool want_head_argmax =
+        emit_logits && stage_cfg_.is_last_stage() &&
+        aila::env::read_flag("AILA_MUSE_L0_HEAD_ARGMAX", true);
 
     auto& actx = ctx.aurex();
     const bool need_rebuild =
@@ -530,6 +595,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
         session.l0_plan_->actx != &actx ||
         session.l0_plan_->input_is_hidden != input_is_hidden ||
         session.l0_plan_->emit_logits != emit_logits ||
+        session.l0_plan_->head_argmax_enabled != want_head_argmax ||
         session.l0_plan_->policy_epoch != policy_epoch_ ||
         session.l0_plan_->key_hidden != buf_.hidden.data() ||
         session.l0_plan_->key_normed != buf_.normed.data() ||
@@ -540,12 +606,17 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
         session.l0_plan_->key_gate != buf_.gate.data() ||
         session.l0_plan_->key_logits != buf_.logits.data() ||
         session.l0_plan_->key_k0 != session.kv(0).k.data() ||
-        session.l0_plan_->key_v0 != session.kv(0).v.data();
+        session.l0_plan_->key_v0 != session.kv(0).v.data() ||
+        session.l0_plan_->relay_in_host != want_relay_in_host ||
+        session.l0_plan_->relay_out_host != want_relay_out_host ||
+        session.l0_plan_->relay_in_dev != want_relay_in_dev ||
+        session.l0_plan_->relay_out_dev != want_relay_out_dev ||
+        session.l0_plan_->relay_bytes != want_relay_bytes;
 
     if (need_rebuild) {
         session.l0_plan_.reset();
         try {
-            if (!BuildL0DecodePlan(ctx, session, input_is_hidden, emit_logits)) {
+            if (!BuildL0DecodePlan(ctx, session, input_is_hidden, emit_logits, relay)) {
                 return false;
             }
         } catch (const std::exception& e) {
@@ -559,10 +630,16 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
     plan.h_ctrl->step = start_pos;
     plan.h_ctrl->seq_len = start_pos + 1;
 
+    bool drained_sycl = false;
     if (!input_is_hidden) {
-        // Blocking 4-byte readback also drains any prior SYCL work on ctx.queue().
         int32_t tok = 0;
-        ctx.memcpy_d2h(&tok, token_ids_device, sizeof(int32_t));
+        if (host_token_ids != nullptr) {
+            tok = host_token_ids[0];
+            ctx.clear_cached_device_token();
+        } else if (!ctx.consume_cached_device_token(token_ids_device, &tok)) {
+            ctx.memcpy_d2h(&tok, token_ids_device, sizeof(int32_t));
+            drained_sycl = true;
+        }
         if (plan.host_embed) {
             const int64_t vocab_rows = embed_host_.shape[0];
             if (tok < 0 || tok >= vocab_rows) {
@@ -575,15 +652,25 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
         } else {
             *plan.h_token_id = tok;
         }
-    } else {
-        // Ensure incoming PP boundary hidden buffer written on SYCL queue is complete.
+    }
+
+    // Context::synchronize() drains only ctx.queue(), never ze_compute_queue;
+    // drain once whenever SYCL work touched this session since the last L0 replay.
+    if (session.SyclDirty_ && !drained_sycl) {
         ctx.synchronize();
     }
+    session.SyclDirty_ = false;
 
     l0_check(zeEventHostReset(plan.ev_done), "zeEventHostReset");
     ze_command_queue_handle_t comp_q = actx.ze_compute_queue();
     l0_check(zeCommandQueueExecuteCommandLists(comp_q, 1, &plan.cl, nullptr),
              "zeCommandQueueExecuteCommandLists");
     l0_check(zeEventHostSynchronize(plan.ev_done, UINT64_MAX), "zeEventHostSynchronize");
+    if (plan.head_argmax_enabled && plan.h_argmax_out) {
+        last_l0_argmax_[0] = plan.h_argmax_out[0];
+        last_l0_argmax_rows_ = 1;
+    } else {
+        last_l0_argmax_rows_ = 0;
+    }
     return true;
 }
