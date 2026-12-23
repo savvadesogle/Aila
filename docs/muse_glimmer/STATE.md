@@ -3,6 +3,37 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15` (приёмник `fix/mg15-p0`) | после мержа `1dbf93f`+STATE | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `5ffbe2d` | origin `savvadesogle/Aurex` — запушено |
+
+Пара `Aila` (`fix/mg15-p0` → `feat/muse-glimmer-15`) ↔ `Aurex@5ffbe2d` — **всегда указывать оба sha**: Aila собирается из исходников Aurex.
+
+### Итоги Фазы B (24.12, `INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `-Runs 3`)
+
+| этап | `26,26` Q8 `p=80` | `26,26` Q8 `p=1700` | `30,22` NF4 `p=80` | `30,22` NF4 `p=1700` | prefill / TTFT |
+|---|---|---|---|---|---|
+| Базлайн Coddy (`38c50f8`+A1+A2) | `24.07` | `22.08` | `25.18` | `23.08` | warmup `14.69s`, TTFT `p=1700` `17.15s` |
+| **B3** (`22085f7`, `micro_chunk=512`) | — | — | — | — | TTFT `15.10s` (`26,26`) / `15.37s` (`30,22`) |
+| **B1** (`d0464dc`, GQA-16 split-K) | `23.92` | `22.41` | `24.95` | `23.23` (`16K: 19.20→19.93`) | — |
+| **B5** (`Aurex 024654e` / `Aila 5ceeb3c`) | — | — | `24.97` | `23.40` | warmup **`0.96s` (15.3×)**, TTFT **`2.10s` (7.2×)** / `2.31s` (6.7×) |
+| **B2** (`372ff2f` + `ec7ddec`, L0 relay+argmax) | `24.72` | `23.12` | `25.79` | `24.11` | `send=0 recv=0 d2d=0` (`−0.94..−1.08 ms/tok`) |
+| **B4-5** (`Aurex 5ffbe2d`, block_store Y) | `24.87` | `23.20` | `25.91` | `24.25` | `−0.15..−0.24 ms/tok` |
+| **B4-1..4+S1** (`a96ca68`, L0 micro-opts) | **`24.96`** | **`23.34`** | **`26.02`** (пик `26.11`) | **`24.35`** | warmup **`0.91s` (16.1×)** |
+
+- **Качество `INT4Sym (0,1)` vs `BNB-NF4 (2,3)` (`--backend auto`, `compare_quality.py`, 192 tok):** `en_math` `23.95 vs 21.46 tok/s` (prefix `0.541`), `ru_tech` `23.75 vs 22.89`, `json_code` `24.26 vs 23.11`, `fact_en` `23.77 vs 22.59` — все 4 промпта когерентны, `INT4Sym` быстрее на `+3.8..+11.6%` end-to-end. Лог: `logs\bench\int4sym_vs_nf4_quality.json`.
+- **Ревью:** `B1-review.md` (OK), `B2-review.md` (CHANGES REQUESTED → закрыто в `ec7ddec`), `B3-review.md` (OK), `B4-review.md` (PASS, M2 закрыт в `1dbf93f`), `B5-review.md` (PASS).
+- **Дополнительно закрыты (1dbf93f):** `A3d` (`!is_standard_nf4_qmap_`), `A6c` (`--lora` guard для `aila_int4sym` + `docs/MuseGlimmer_A770.md`), строгий `read_int_raw`, `B4 M2`.
+- **Gemini Notebook (`Intel DG2 / Arc A770 Optimization Docs`, 138 источников):** добавлен `sycl_ext_oneapi_matrix.asciidoc` rev 13 + свежие доки oneAPI 2025–2026 (`C:\aila\_research\reports\dg2-oneapi-docs-update.md`).
+- **Остаётся в бэклоге:** Phase A (`A2b`, `A3c`, `A6b`) и Phase C (`C1–C1f` DFlash-2 на PP=2, `C2` батчинг `B=2..4` / ping-pong, `C3` AllReduce микробенч).
+
+*(Ниже — архивный снимок от 23.12.)*
+
+---
+
 ## Где мы (обновлено 2026-12-23, оркестратор Coddy)
 
 | репо | ветка | HEAD | push |
