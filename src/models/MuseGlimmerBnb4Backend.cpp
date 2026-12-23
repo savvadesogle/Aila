@@ -1288,24 +1288,11 @@ void MuseGlimmerBnb4Backend::apply_logits_epilogue(Context& ctx, int rows) {
 
 void MuseGlimmerBnb4Backend::apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16_t,
                                                            Tensor& logits_f32_t, int rows) {
+    (void)logits_f32_t;
     const int64_t n = static_cast<int64_t>(rows) * cfg_.vocab_size;
-    const auto logits_bf16_view = aurex::TensorView::make_1d(
-        logits_bf16_t.data(), n, aurex::DType::BF16);
-    const auto logits_f32_view = aurex::TensorView::make_1d(
-        logits_f32_t.data(), n, aurex::DType::F32);
-    // Reference order: bf16 lm_head output -> f32 -> * output_multiplier ->
-    // softcap -> bf16. Both prefill and decode (single and batched) use it.
-    aurex::cast_tensor(ctx.aurex(), logits_bf16_view, logits_f32_view);
-    if (cfg_.final_logit_softcapping > 0.0f) {
-        ops::logits_scale_softcap_inplace(ctx, logits_f32_t,
-                                          cfg_.output_multiplier,
-                                          cfg_.final_logit_softcapping,
-                                          static_cast<int>(n));
-    } else {
-        aurex::scale_f32(ctx.aurex(), logits_f32_view, cfg_.output_multiplier, 0.0f,
-                         logits_f32_view);
-    }
-    aurex::cast_tensor(ctx.aurex(), logits_f32_view, logits_bf16_view);
+    // Fused fp32 epilogue: bf16 -> f32 * output_multiplier -> optional softcap -> bf16.
+    ops::logits_scale_softcap_bf16_inplace(
+        ctx, logits_bf16_t, cfg_.output_multiplier, cfg_.final_logit_softcapping, n);
 }
 
 void MuseGlimmerBnb4Backend::ensure_verify_logits(Context& ctx, int rows) {

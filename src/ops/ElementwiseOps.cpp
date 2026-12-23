@@ -879,6 +879,39 @@ void logits_scale_softcap_inplace(Context& ctx, Tensor& logits, float multiplier
         });
 }
 
+void logits_scale_softcap_bf16_inplace(Context& ctx, Tensor& logits_bf16,
+                                       float multiplier, float cap, int64_t n) {
+    if (n <= 0) return;
+    if (logits_bf16.dtype() != aila::DType::bf16) {
+        throw std::invalid_argument(
+            "logits_scale_softcap_bf16_inplace: logits must be bf16");
+    }
+    bf16* ptr = static_cast<bf16*>(logits_bf16.data());
+    const bool use_cap = (cap > 0.0f);
+    const bool vec8_ok = ((n & 7) == 0) &&
+                         ((reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0);
+    if (vec8_ok) {
+        using vec8 = sycl::vec<bf16, 8>;
+        const size_t groups = static_cast<size_t>(n / 8);
+        ctx.queue().parallel_for(sycl::range<1>(groups), [=](sycl::id<1> idx) {
+            vec8 v = *reinterpret_cast<const vec8*>(ptr + idx[0] * 8);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float x = static_cast<float>(v[k]) * multiplier;
+                v[k] = bf16(use_cap ? (sycl::tanh(x / cap) * cap) : x);
+            }
+            *reinterpret_cast<vec8*>(ptr + idx[0] * 8) = v;
+        });
+        return;
+    }
+    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)),
+        [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const float x = static_cast<float>(ptr[i]) * multiplier;
+            ptr[i] = bf16(use_cap ? (sycl::tanh(x / cap) * cap) : x);
+        });
+}
+
 void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols) {
     if (rows <= 0 || cols <= 0) return;
     if (bias.dtype() == aila::DType::bf16) {

@@ -10,6 +10,7 @@
 // last-token hidden state after every layer with golden.json hidden.*.
 #include "../../src/models/MuseGlimmerBnb4Backend.hpp"
 #include "../../src/memory/SessionMemory.hpp"
+#include "../../src/ops/AttentionOps.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1588,6 +1589,126 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     }
 
     test_backend_reload_and_legacy_truncate(modelDirectory, golden);
+
+    // --- Real-geometry direct ring SDPA parity (head_dim=128, window=2048) ---
+    std::cout << "[RUN] Real-geometry attention_decode_ring_bf16 parity (pos=2047/2048/4096/8192)"
+              << std::endl;
+    {
+        constexpr int kHeads = 32;
+        constexpr int kKvHeads = 2;
+        constexpr int kHeadDim = 128;
+        constexpr int kWindow = 2048;
+        constexpr int kRingRows = 2 * kWindow;
+        constexpr int kHeadsPerKv = kHeads / kKvHeads;
+        const float attnScale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+        auto to_bf16_bits = [](float v) -> uint16_t {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            bits += 0x7FFFu + ((bits >> 16) & 1u);
+            return static_cast<uint16_t>(bits >> 16);
+        };
+        auto from_bf16_bits = [](uint16_t h) -> float {
+            const uint32_t bits = static_cast<uint32_t>(h) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &bits, sizeof(v));
+            return v;
+        };
+
+        std::vector<uint16_t> qHost(static_cast<size_t>(kHeads) * kHeadDim);
+        std::vector<uint16_t> gateHost(static_cast<size_t>(kHeads) * kHeadDim);
+        std::vector<uint16_t> kHost(static_cast<size_t>(kKvHeads) * kRingRows * kHeadDim);
+        std::vector<uint16_t> vHost(static_cast<size_t>(kKvHeads) * kRingRows * kHeadDim);
+        uint32_t rng = 0x13572468u;
+        auto next_val = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return ((static_cast<int32_t>(rng >> 8) & 0xFFFF) - 32768) / 32768.0f;
+        };
+        for (auto& x : qHost) x = to_bf16_bits(next_val());
+        for (auto& x : gateHost) x = to_bf16_bits(next_val());
+        for (auto& x : kHost) x = to_bf16_bits(next_val());
+        for (auto& x : vHost) x = to_bf16_bits(next_val());
+
+        Context ringCtx;
+        Tensor qDev = Tensor::allocate(ringCtx, {1, kHeads * kHeadDim}, aila::DType::bf16);
+        Tensor gDev = Tensor::allocate(ringCtx, {1, kHeads * kHeadDim}, aila::DType::bf16);
+        Tensor kDev = Tensor::allocate(ringCtx, {kKvHeads, kRingRows, kHeadDim}, aila::DType::bf16);
+        Tensor vDev = Tensor::allocate(ringCtx, {kKvHeads, kRingRows, kHeadDim}, aila::DType::bf16);
+        Tensor oDev = Tensor::allocate(ringCtx, {1, kHeads * kHeadDim}, aila::DType::bf16);
+        ringCtx.memcpy_h2d(qDev.data(), qHost.data(), qHost.size() * 2);
+        ringCtx.memcpy_h2d(gDev.data(), gateHost.data(), gateHost.size() * 2);
+        ringCtx.memcpy_h2d(kDev.data(), kHost.data(), kHost.size() * 2);
+        ringCtx.memcpy_h2d(vDev.data(), vHost.data(), vHost.size() * 2);
+
+        for (int pos : {2047, 2048, 4096, 8192}) {
+            const int vis = std::min(pos + 1, kWindow);
+            const int firstPos = pos + 1 - vis;
+            ops::attention_decode_ring_bf16(
+                ringCtx, qDev, kDev, vDev, oDev, &gDev,
+                kHeads, kKvHeads, kHeadDim, firstPos, vis, kRingRows);
+            std::vector<uint16_t> outBits(static_cast<size_t>(kHeads) * kHeadDim);
+            ringCtx.memcpy_d2h(outBits.data(), oDev.data(), outBits.size() * 2);
+
+            float maxAbs = 0.0f;
+            for (int h = 0; h < kHeads; ++h) {
+                const int kv = h / kHeadsPerKv;
+                std::vector<float> scores(static_cast<size_t>(vis));
+                float maxScore = -1e30f;
+                for (int t = 0; t < vis; ++t) {
+                    const int slot = (firstPos + t) % kRingRows;
+                    const size_t kBase = (static_cast<size_t>(kv) * kRingRows + slot) * kHeadDim;
+                    float dot = 0.0f;
+                    for (int d = 0; d < kHeadDim; ++d) {
+                        dot += from_bf16_bits(qHost[h * kHeadDim + d]) *
+                               from_bf16_bits(kHost[kBase + d]);
+                    }
+                    const float s = dot * attnScale;
+                    scores[t] = s;
+                    if (s > maxScore) maxScore = s;
+                }
+                float sumExp = 0.0f;
+                for (int t = 0; t < vis; ++t) {
+                    scores[t] = std::exp(scores[t] - maxScore);
+                    sumExp += scores[t];
+                }
+                for (int d = 0; d < kHeadDim; ++d) {
+                    float acc = 0.0f;
+                    for (int t = 0; t < vis; ++t) {
+                        const int slot = (firstPos + t) % kRingRows;
+                        const size_t vBase = (static_cast<size_t>(kv) * kRingRows + slot) * kHeadDim;
+                        acc += (scores[t] / sumExp) * from_bf16_bits(vHost[vBase + d]);
+                    }
+                    const float g = from_bf16_bits(gateHost[h * kHeadDim + d]);
+                    const float ref = acc * (1.0f / (1.0f + std::exp(-g)));
+                    const float got = from_bf16_bits(outBits[h * kHeadDim + d]);
+                    maxAbs = std::max(maxAbs, std::fabs(got - ref));
+                }
+            }
+            std::cout << "[INFO] Ring SDPA D=128 pos=" << pos << " (first=" << firstPos
+                      << ", vis=" << vis << "): max_abs_diff=" << maxAbs << std::endl;
+            expect(maxAbs <= 0.01f, "Ring SDPA D=128 mismatch at pos=" + std::to_string(pos));
+        }
+
+        // Fused BF16 logits epilogue parity check (output_multiplier=1/sqrt(26), cap=20).
+        constexpr int64_t kVocabCheck = 202048;
+        std::vector<uint16_t> lHost(kVocabCheck);
+        for (int64_t i = 0; i < kVocabCheck; ++i) lHost[i] = to_bf16_bits(next_val() * 30.0f);
+        Tensor lDev = Tensor::allocate(ringCtx, {1, kVocabCheck}, aila::DType::bf16);
+        ringCtx.memcpy_h2d(lDev.data(), lHost.data(), lHost.size() * 2);
+        const float mult = 0.19611613513818404f;
+        const float cap = 20.0f;
+        ops::logits_scale_softcap_bf16_inplace(ringCtx, lDev, mult, cap, kVocabCheck);
+        std::vector<uint16_t> lOut(kVocabCheck);
+        ringCtx.memcpy_d2h(lOut.data(), lDev.data(), lOut.size() * 2);
+        float maxEp = 0.0f;
+        for (int64_t i = 0; i < kVocabCheck; ++i) {
+            const float ref = cap * std::tanh(from_bf16_bits(lHost[i]) * mult / cap);
+            maxEp = std::max(maxEp, std::fabs(from_bf16_bits(lOut[i]) - ref));
+        }
+        std::cout << "[INFO] Fused BF16 logits epilogue (vocab=202048): max_abs_diff="
+                  << maxEp << std::endl;
+        expect(maxEp <= 0.05f, "Fused BF16 logits epilogue mismatch");
+    }
 }
 
 std::string environment_value(const char* name) {

@@ -641,6 +641,13 @@ namespace ops {
     void logits_scale_softcap_inplace(Context& ctx, Tensor& logits,
                                       float multiplier, float cap, int n);
 
+    // Fused in-place BF16 logits epilogue computed in FP32:
+    //   cap > 0  : x = bf16(cap * tanh(float(x) * multiplier / cap))
+    //   cap <= 0 : x = bf16(float(x) * multiplier)
+    // Replaces the 3-launch cast(bf16->f32) -> scale_softcap -> cast(f32->bf16) chain.
+    void logits_scale_softcap_bf16_inplace(Context& ctx, Tensor& logits_bf16,
+                                           float multiplier, float cap, int64_t n);
+
     // Bias add: input[row, col] += bias[col] (in-place)
     void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols);
 
