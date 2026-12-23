@@ -373,6 +373,7 @@ public:
             ? ModelFamily::Qwen3Dense
             : this->options.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
             : this->options.backend == "diffusion_gemma_nf4" ? ModelFamily::DiffusionGemma
+            : this->options.backend == "muse_glimmer_nf4" ? ModelFamily::MuseGlimmer
             : ModelFamily::Qwen35Hybrid;
         persistentLoaded = this->options.persistentConfigLoaded;
         if (this->options.hasInitialSavedConfig) {
@@ -5196,6 +5197,7 @@ int RunHttpServer(const ServerOptions& options,
                             else if (options.backend == "qwen35_nf4") wModel = wClient->LoadQwen35(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else if (options.backend == "qwen35_bf16") wModel = wClient->LoadQwen35Bf16(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else if (options.backend == "qwen4exp_nf4") wModel = wClient->LoadQwen4Exp(options.modelDirectory.u8string(), wModelOpts, 10min);
+                            else if (options.backend == "muse_glimmer_nf4") wModel = wClient->LoadMuseGlimmer(options.modelDirectory.u8string(), wModelOpts, 10min);
                             else throw std::invalid_argument("Unsupported server model backend: " + options.backend);
 
                             if (loadedTokenizer->vocab_size() <= 0 || static_cast<uint32_t>(loadedTokenizer->vocab_size()) > wModel->Info().vocabSize)

@@ -310,6 +310,15 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             }
             if (detail) *detail = "DiffusionGemma server backend requires bitsandbytes 4-bit NF4 weights";
             return std::nullopt;
+        case ModelFamily::MuseGlimmer:
+            if (spec.is_bitsandbytes_4bit()) {
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4";
+                }
+                return std::string("muse_glimmer_nf4");
+            }
+            if (detail) *detail = "Muse Glimmer server backend requires bitsandbytes 4-bit NF4 weights";
+            return std::nullopt;
         case ModelFamily::Qwen3ASR:
             if (detail) *detail = "model_type=" + spec.model_type;
             return std::string("qwen3_asr");
@@ -381,6 +390,7 @@ std::string DefaultFallbackModelId(std::string_view backend) {
     if (backend == "qwen35_nf4" || backend == "qwen35_bf16") return "qwen3.5";
     if (backend == "qwen4exp_nf4") return "qwen4exp";
     if (backend == "diffusion_gemma_nf4") return "diffusion-gemma";
+    if (backend == "muse_glimmer_nf4") return "muse-glimmer";
     if (backend == "qwen3_asr") return "qwen3-asr";
     if (backend == "qwen3_forced_aligner") return "qwen3-forced-aligner";
     if (backend == "qwen3_tts") return "qwen3-tts";
@@ -462,6 +472,7 @@ bool IsValidHost(std::string_view value) noexcept {
 bool IsConcreteBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
            value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "diffusion_gemma_nf4" ||
+           value == "muse_glimmer_nf4" ||
            value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" ||
            value == "yolo26";
 }
@@ -723,7 +734,7 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, muse_glimmer_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -1502,7 +1513,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--config", {}, CliArgKind::Required, "--config PATH",
      "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
-     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, muse_glimmer_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
      "HTTP model name (default: sanitized model directory name; fallback per backend)"},
     {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
@@ -2382,7 +2393,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidBackend(options.configuredBackend)) {
         throw std::invalid_argument(
-            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, muse_glimmer_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
     }
 
     if (options.tui && !options.enableWebUi) {

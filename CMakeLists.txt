@@ -312,6 +312,7 @@ set(CORE_OPS_SOURCES
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
     src/models/Qwen3Backend.cpp
+    src/models/MuseGlimmerBnb4Backend.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
@@ -927,6 +928,19 @@ target_link_libraries(AilaQwen3SessionTests PRIVATE AilaLib)
 add_test(NAME AilaQwen3SessionTests COMMAND AilaQwen3SessionTests)
 set_tests_properties(AilaQwen3SessionTests PROPERTIES
     LABELS "gpu;inference" RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+add_executable(AilaMuseGlimmerSessionTests tests/inference/MuseGlimmerSessionTests.cpp)
+target_compile_definitions(AilaMuseGlimmerSessionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+if(MSVC)
+    target_compile_options(AilaMuseGlimmerSessionTests PRIVATE /fp:precise)
+else()
+    target_compile_options(AilaMuseGlimmerSessionTests PRIVATE -fno-fast-math)
+endif()
+target_link_libraries(AilaMuseGlimmerSessionTests PRIVATE AilaLib)
+add_test(NAME AilaMuseGlimmerSessionTests COMMAND AilaMuseGlimmerSessionTests)
+set_tests_properties(AilaMuseGlimmerSessionTests PROPERTIES
+    LABELS "gpu;inference;muse_glimmer" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 600)
 
 add_executable(AilaQwen3SchedulerTests tests/inference/Qwen3SchedulerTests.cpp)

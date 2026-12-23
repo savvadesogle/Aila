@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "../models/MuseGlimmerBnb4Backend.hpp"
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
@@ -99,7 +100,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             const bool allow_bf16_compute =
                 (spec.family == ModelFamily::DiffusionGemma || spec.family == ModelFamily::Qwen4Exp ||
-                 spec.family == ModelFamily::Qwen35Hybrid) &&
+                 spec.family == ModelFamily::Qwen35Hybrid || spec.family == ModelFamily::MuseGlimmer) &&
                 quant.bnb_4bit_compute_dtype == "bfloat16";
             if (quant.bnb_4bit_compute_dtype != "float16" &&
                 !allow_bf16_compute) {
@@ -139,8 +140,22 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             if (spec.family == ModelFamily::DiffusionGemma) {
                 return true;
             }
+            if (spec.family == ModelFamily::MuseGlimmer) {
+                const auto& muse = spec.muse_glimmer_text;
+                if (muse.hidden_size <= 0 || muse.num_hidden_layers <= 0 ||
+                    muse.num_attention_heads <= 0 || muse.num_key_value_heads <= 0 ||
+                    muse.head_dim <= 0 || muse.vocab_size <= 0 ||
+                    muse.num_attention_heads % muse.num_key_value_heads != 0 ||
+                    muse.max_position_embeddings <= 0) {
+                    if (error_message) {
+                        *error_message = "Unsupported Muse Glimmer text dimensions";
+                    }
+                    return false;
+                }
+                return true;
+            }
             if (error_message) {
-                *error_message = "bitsandbytes quantized inference is currently supported only for Qwen3 dense and Qwen3.5 hybrid text models";
+                *error_message = "bitsandbytes quantized inference is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, DiffusionGemma and Muse Glimmer text models";
             }
             return false;
         };
@@ -150,6 +165,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         {
             std::string spec_error;
             if (!aila::modelspec::load_from_dir(model_dir, model_spec_, &spec_error)) {
+                if (model_spec_.model_type == "muse_glimmer") {
+                    set_error(EngineErrorCode::InvalidArgument, spec_error);
+                    AILA_LOG_ERROR("[ModelSpec] %s", spec_error.c_str());
+                    return false;
+                }
                 AILA_LOG_WARN("[ModelSpec] %s (fallback to legacy qwen3 defaults)", spec_error.c_str());
                 model_spec_.family = ModelFamily::Qwen3Dense;
                 model_spec_.qwen3 = config_;
@@ -246,6 +266,24 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               config_.hidden_size, config_.num_hidden_layers,
                               config_.vocab_size,
                               model_spec_.diffusion_gemma.canvas_length);
+            } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
+                const auto& muse_cfg = model_spec_.muse_glimmer_text;
+                config_.hidden_size = muse_cfg.hidden_size;
+                config_.num_hidden_layers = muse_cfg.num_hidden_layers;
+                config_.num_attention_heads = muse_cfg.num_attention_heads;
+                config_.num_key_value_heads = muse_cfg.num_key_value_heads;
+                config_.head_dim = muse_cfg.head_dim;
+                config_.intermediate_size = muse_cfg.intermediate_size;
+                config_.vocab_size = muse_cfg.vocab_size;
+                config_.max_position_embeddings = muse_cfg.max_position_embeddings;
+                config_.rope_theta = muse_cfg.rope_theta;
+                config_.rms_norm_eps = muse_cfg.rms_norm_eps;
+                config_.tie_word_embeddings = muse_cfg.tie_word_embeddings;
+                config_.bos_token_id = muse_cfg.bos_token_id;
+                config_.eos_token_id = muse_cfg.eos_token_id;
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=muse_glimmer text_hidden=%d layers=%d vocab=%d",
+                              model_spec_.model_type.c_str(),
+                              config_.hidden_size, config_.num_hidden_layers, config_.vocab_size);
             } else {
                 config_ = model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",
@@ -388,6 +426,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
         } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
             backend_ = std::make_unique<Qwen35HybridBackend>();
+        } else if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            backend_ = std::make_unique<MuseGlimmerBnb4Backend>();
         } else {
             backend_ = std::make_unique<Qwen3Backend>();
         }

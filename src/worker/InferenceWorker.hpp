@@ -7,6 +7,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -49,6 +50,14 @@ public:
     // fail only at load time behind a default throw.
     virtual std::shared_ptr<InferenceModel> LoadQwen4Exp(
         const std::string& directory, InferenceModelOptions options) = 0;
+    // Muse Glimmer NF4 dense text execution. Not pure: a factory that omits it
+    // only fails when a muse_glimmer_nf4 model load is requested.
+    virtual std::shared_ptr<InferenceModel> LoadMuseGlimmer(
+        const std::string& directory, InferenceModelOptions options) {
+        (void)directory;
+        (void)options;
+        throw std::runtime_error("This model factory does not support Muse Glimmer");
+    }
     // Called on the lifecycle executor after resource destruction. A recorded
     // asynchronous error must propagate even when a destructor could not throw.
     virtual std::string RuntimeFaultMessage() const { return {}; }

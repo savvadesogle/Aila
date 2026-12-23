@@ -44,6 +44,25 @@ inline SessionMemoryReservation qwen3_session_memory(const Qwen3Config& config, 
     return {bytes, 0};
 }
 
+// Muse Glimmer 1.5 text sessions keep one BF16 K/V cache per decoder layer and
+// allocate the full context capacity: the sliding window is a mask over that
+// cache (MuseGlimmerBnb4Backend::Session mirrors Qwen3/KVCache), so both sliding and full
+// layers reserve [num_key_value_heads, capacity, head_dim] K and V. A ring /
+// window-sized sliding-layer pool would shrink this by roughly
+// (layers - full_layers) * (capacity - sliding_window) and is planned for the
+// VRAM optimisation round. kvOffload is accepted for signature parity with the
+// hybrid reservation and currently reserves nothing: no host KV mirror exists.
+inline SessionMemoryReservation muse_glimmer_session_memory(
+    const MuseGlimmerTextConfig& config, int capacity, bool kvOffload = false) {
+    (void)kvOffload;
+    size_t bytes = 4; // K and V, each BF16.
+    for (int dimension : {config.num_hidden_layers, config.num_key_value_heads,
+                          config.head_dim, capacity}) {
+        bytes = checked_memory_product(bytes, positive_memory_dimension(dimension));
+    }
+    return {bytes, 0};
+}
+
 inline SessionMemoryReservation qwen35_session_memory(
     const Qwen35TextConfig& config, int capacity, size_t maxSnapshots, bool kvOffloadEnabled = false) {
     const size_t layers = positive_memory_dimension(config.num_hidden_layers);

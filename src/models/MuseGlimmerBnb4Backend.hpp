@@ -1,0 +1,197 @@
+#pragma once
+
+#include "IModelBackend.hpp"
+#include "../core/ExecutionPolicy.hpp"
+#include "../core/Tensor.hpp"
+#include "../memory/KVCache.hpp"
+#include "../ops/Ops.hpp"
+#include "../ops/Projection.hpp"
+#include "engine/Types.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Per-layer bindings of the Muse Glimmer 1.5 dense NF4 text stack.
+//
+// Everything here is fixed at load time; the projections keep their mutable
+// execution state inside the single backend execution slot, so a Session only
+// owns KV state and no weight or scratch memory.
+struct MuseGlimmerLayer {
+    // Centered RMSNorm block weights, synthesized as (1 + w) in bf16 at load
+    // time so the kernels apply x * rsqrt(mean(x^2) + eps) * (1 + w).
+    Tensor* input_ln_weight = nullptr;      // eps = rms_norm_eps
+    Tensor* pre_ff_ln_weight = nullptr;     // eps = rms_norm_eps
+    Tensor* post_attn_ln_weight = nullptr;  // eps = post_norm_eps
+    Tensor* post_ff_ln_weight = nullptr;    // eps = post_norm_eps
+
+    // Weightless QK-norm weights (bf16 ones): the checkpoint has no q_norm or
+    // k_norm tensors. Q is additionally scaled by qk_scale_factor, K is not.
+    Tensor* q_norm_weight = nullptr;
+    Tensor* k_norm_weight = nullptr;
+
+    Projection qkv_proj;        // fused NF4 [q | k | v]
+    Projection attn_gate_proj;  // NF4 self_attn.gate_proj (attention output gate)
+    Projection o_proj;          // NF4 self_attn.o_proj
+    Projection gate_up_proj;    // fused NF4 [mlp.gate | mlp.up]
+    Projection down_proj;       // NF4 mlp.down_proj
+
+    bool sliding = false;   // sliding_attention layer (causal + window)
+    float ropeTheta = 0.0f; // 0 = NoPE (full_attention layer)
+    int cacheIndex = 0;
+};
+
+// Dense (non-MoE) Muse Glimmer 1.5 text backend: bitsandbytes NF4 uint8
+// projections + BF16 norms, embedding and untied lm_head.
+//
+// Math (see modeling_muse_glimmer.py / mg15_ref/muse_ref.py):
+//   h = weightless RMSNorm(embed[token])
+//   per layer: centered input norm (1e-5) -> gated GQA attention with
+//     weightless QK norm (Q * 3.87), RoPE on sliding layers only, sliding
+//     window 2048 on sliding layers, sigmoid(attn_gate) * attn_out ->
+//     o_proj -> centered post-attention norm (1e-8) + residual ->
+//     centered pre-FFN norm (1e-5) -> SwiGLU MLP -> centered post-FFN
+//     norm (1e-8) + residual
+//   h = weighted RMSNorm(h, 1e-5) -> lm_head -> x / sqrt(26) -> softcap 20
+class MuseGlimmerBnb4Backend : public IModelBackend {
+    struct SessionOwner {};
+
+public:
+    // Session resources are independent; the backend's projections, scratch
+    // and logits remain one execution slot. Callers serialize all operations,
+    // keep Context/model resources alive, and drain the queue before destroying
+    // a Session. No weights or execution buffers are copied into a Session.
+    class Session {
+    public:
+        ~Session();
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+        Session(Session&&) = delete;
+        Session& operator=(Session&&) = delete;
+
+        int CurrentLength() const { return cache_.current_length(); }
+        int Capacity() const { return cache_.max_length(); }
+        std::size_t CacheBytes() const { return cacheBytes_; }
+
+    private:
+        friend class MuseGlimmerBnb4Backend;
+        Session(Context& ctx, const MuseGlimmerTextConfig& config, int capacity,
+                std::shared_ptr<const SessionOwner> owner);
+
+        Context* context_ = nullptr;
+        std::shared_ptr<const SessionOwner> owner_;
+        KVCache cache_;
+        std::size_t cacheBytes_ = 0;
+    };
+
+    MuseGlimmerBnb4Backend() = default;
+    ~MuseGlimmerBnb4Backend() override;
+
+    bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+              int max_seq_len, std::string* error_message) override;
+    Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
+    void reset() override;
+    bool truncate_kv_cache(int new_len) override;
+    int get_current_context_len() const override {
+        return defaultSession_ ? defaultSession_->CurrentLength() : 0;
+    }
+    int max_seq_len() const override { return max_seq_len_; }
+    int vocab_size() const override { return cfg_.vocab_size; }
+    ModelFamily family() const override { return ModelFamily::MuseGlimmer; }
+
+    // Explicit sessions require BF16 KV (AILA_KV_QUANT=0), like every other
+    // shared-model backend.
+    std::unique_ptr<Session> CreateSession(Context& ctx);
+    // The returned logits belong to the execution slot and must be consumed
+    // before the next forward call (including calls through the legacy API).
+    Tensor& Forward(Context& ctx, Session& session,
+                    const int* tokenIdsDevice, int count);
+    // One token for each distinct Session, in the supplied row order. B=1
+    // retains Forward's original decode path; B=2..4 shares each layer's
+    // projection weight reads while attention, KV writes and the position of
+    // every row stay per Session. The returned contiguous [B, vocab] BF16 view
+    // uses the execution slot. Validate the whole group before submission.
+    bool SupportsDecodeBatch() const noexcept;
+    Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
+                               const int* deviceTokenIds);
+    void Reset(Session& session);
+    // Returns the restored length. Invalid lengths leave the Session intact.
+    int Truncate(Session& session, int newLength);
+
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
+private:
+    struct Buffers {
+        Tensor hidden;        // [cap, hidden]
+        Tensor normed;        // [cap, hidden]
+        Tensor qkv;           // [cap, q_dim + 2 * kv_dim]
+        Tensor q;             // [cap, q_dim]
+        Tensor k;             // [cap, kv_dim]
+        Tensor v;             // [cap, kv_dim]
+        Tensor attn_gate;     // [cap, q_dim] self_attn.gate_proj output
+        Tensor attn_out;      // [cap, q_dim]
+        Tensor proj_out;      // [cap, hidden] o_proj / down_proj output
+        Tensor norm_scratch;  // [cap, hidden] post_norm_residual scratch
+        Tensor gate_up;       // [cap, 2 * ff_dim]
+        Tensor gate;          // [cap, ff_dim]
+        Tensor up;            // [cap, ff_dim]
+        Tensor logits;        // [4, vocab] bf16, returned to the caller
+        Tensor logits_f32;    // [4, vocab] f32, epilogue working copy
+        // Multi-token prompt workspace, grown lazily. The decode path never
+        // touches it. See ensure_prefill_workspace for the memory note.
+        Tensor mask;          // [q_cap, kv_cap] f32
+        // Sliding-window prefill slice: at most sliding_window + chunk rows,
+        // never the whole context.
+        Tensor k_full;        // [kv_cap, kv_dim] bf16
+        Tensor v_full;        // [kv_cap, kv_dim] bf16
+        // attention_decode and attention_prefill_masked both ignore their
+        // scores_buf argument today (the mask / causal flag drives softmax), so
+        // one element keeps the contract without a per-head score matrix.
+        Tensor scores_placeholder;  // [1] f32
+    };
+
+    void ValidateSession(const Session& session) const;
+    void execute_layer(Context& ctx, MuseGlimmerLayer& layer, int layerIndex,
+                       Session& session, int start_pos, int rows, bool decode);
+    void apply_logits_epilogue(Context& ctx, int rows);
+    void ensure_runtime_buffers(Context& ctx, int seq_len);
+    void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
+
+    MuseGlimmerTextConfig cfg_{};
+    int hidden_size_ = 0;
+    int ff_dim_ = 0;
+    int max_seq_len_ = 0;
+    int q_dim_ = 0;
+    int kv_dim_ = 0;
+    int fused_qkv_dim_ = 0;  // q_dim_ + 2 * kv_dim_
+
+    Context* context_ = nullptr;
+    std::shared_ptr<const SessionOwner> sessionOwner_;
+    std::unique_ptr<Session> defaultSession_;
+    bool explicitSessionsCreated_ = false;
+
+    std::vector<MuseGlimmerLayer> layers_;
+    // Owns the synthesized constant norm weights bound from layers_.
+    std::vector<Tensor> fused_weights_;
+    ProjectionScratch linear_scratch_;
+
+    Tensor* embed_weight_ = nullptr;
+    Tensor* final_norm_weight_ = nullptr;
+    Linear lm_head_;
+
+    Buffers buf_;
+    // View over buf_.logits with the current call's [rows, vocab] shape.
+    Tensor logitsView_;
+
+    int runtime_seq_capacity_ = 0;
+    int mask_q_capacity_ = 0;
+    int mask_kv_capacity_ = 0;
+    int kv_full_capacity_ = 0;
+
+    aila::ExecutionPolicy policy_{};
+    bool has_explicit_policy_ = false;
+};

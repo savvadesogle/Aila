@@ -8,6 +8,7 @@
 #include "models/Qwen3Backend.hpp"
 #include "models/Qwen35HybridBackend.hpp"
 #include "models/Qwen4ExpBnb4Backend.hpp"
+#include "models/MuseGlimmerBnb4Backend.hpp"
 #include "models/DFlash2Runtime.hpp"
 #include "models/Qwen4ExpMtpRuntime.hpp"
 #include "models/Qwen4ExpStateDigest.hpp"
@@ -372,7 +373,8 @@ public:
             // Check the whole cache before its first allocation, so a rejected
             // session neither partially allocates KV nor raises the peak.
             model->device->context.check_device_allocation(model->sessionReservationBytes);
-            if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
+            if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
+                          std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                 initializedCache = ModelBackend().CreateSession(
                     model->device->context, options.maxRecurrentSnapshots);
             } else {
@@ -1196,7 +1198,8 @@ private:
             }
             {
                 ExecutionScope submitted(device.trace.get(), ExecutionStage::BackendForward);
-                if constexpr (!std::is_same_v<Backend, Qwen3Backend>) {
+                if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
+                              std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                     if (sampling && sampling->legacyPrefillLogits) {
                         // The old Hybrid ABI samples row zero from its multi-row
                         // continuation output. Keep that compatibility choice
@@ -2373,6 +2376,11 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadQwen4ExpNf4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::Qwen4Exp);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerNf4(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::Load(
     std::shared_ptr<DeviceRuntime> runtime,
     const std::string& modelDirectory,
@@ -2383,6 +2391,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     }
     const bool hybrid = family == ModelFamily::Qwen35Hybrid;
     const bool qwen4exp = family == ModelFamily::Qwen4Exp;
+    const bool muse = family == ModelFamily::MuseGlimmer;
     const std::string dflash2Dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
     bool enableDFlash2 = !dflash2Dir.empty() && (qwen4exp || hybrid);
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
@@ -2404,7 +2413,12 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::InvalidArgument,
                     hybrid ? "Qwen3.5 shared sessions require BF16 KV; set AILA_VLM_KV_QUANT=0"
                            : qwen4exp ? "Qwen4Exp shared sessions require BF16 KV; set AILA_KV_QUANT=0"
+                           : muse ? "Muse Glimmer shared sessions require BF16 KV; set AILA_KV_QUANT=0"
                            : "Qwen3 shared sessions require BF16 KV; set AILA_KV_QUANT=0");
+    }
+    if (muse && options.allowQuantizedKv) {
+        throw Error(ErrorCode::InvalidArgument,
+                    "Muse Glimmer shared sessions require BF16 KV; int8 KV is not supported");
     }
     auto loaded = std::make_shared<detail::LoadedModelState>();
     loaded->device = runtime->state;
@@ -2422,6 +2436,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                                            : "This shared-model loader requires unquantized Qwen3 BF16")
                     : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4"
                     : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4"
+                    : muse ? "This shared-model loader requires Muse Glimmer NF4"
                            : "This shared-model loader requires Qwen3 NF4");
     }
     aila::memory::SessionMemoryReservation reservation;
@@ -2453,6 +2468,20 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             reservation = aila::memory::qwen4exp_session_memory(
                 config, options.maxSequenceLength, options.maxRecurrentSnapshots,
                 kvElementBytes);
+            loaded->vocabSize = config.vocab_size;
+        } else if (muse) {
+            const auto& config = spec.muse_glimmer_text;
+            if (config.hidden_size <= 0 || config.num_hidden_layers <= 0 ||
+                config.num_attention_heads <= 0 || config.num_key_value_heads <= 0 ||
+                config.head_dim <= 0 || config.vocab_size <= 0 ||
+                config.num_attention_heads % config.num_key_value_heads != 0 ||
+                config.max_position_embeddings <= 0) {
+                throw Error(ErrorCode::InvalidArgument, "Invalid Muse Glimmer model dimensions");
+            }
+            options.maxSequenceLength = std::min(options.maxSequenceLength, config.max_position_embeddings);
+            // Dense NF4 text with BF16 KV only; no recurrent snapshots or host mirrors.
+            reservation = aila::memory::muse_glimmer_session_memory(
+                config, options.maxSequenceLength);
             loaded->vocabSize = config.vocab_size;
         } else {
             const auto& config = spec.qwen3;
@@ -2559,6 +2588,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                     options.maxSessions, twoChatCache));
             loaded->backend = std::move(q4eBackend);
         }
+        else if (muse) loaded->backend = std::make_unique<MuseGlimmerBnb4Backend>();
         else loaded->backend = std::make_unique<Qwen3Backend>();
         if (!loaded->backend->load(context, *loaded->weights, spec, options.maxSequenceLength, &error)) {
             throw Error(ErrorCode::UnsupportedModel, error);
@@ -2858,6 +2888,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             if (failure.empty()) {
                 AILA_LOG_INFO("[Model Warmup] family=%s prefill_ms=%.1f decode_ms=%.1f total_ms=%.1f",
                               hybrid ? (denseWeights ? "qwen35_bf16" : "qwen35_nf4")
+                                     : muse ? "muse_glimmer_nf4"
                                      : (denseWeights ? "qwen3_bf16" : "qwen3_nf4"),
                               prefill_ms, decode_ms, total_ms);
             } else {
@@ -2877,6 +2908,10 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
         return std::make_shared<SessionState>(std::move(backend));
     } else if (state->spec.family == ModelFamily::Qwen4Exp) {
         auto backend = std::make_unique<detail::ModelSessionBackend<Qwen4ExpBnb4Backend>>(state);
+        backend->Initialize();
+        return std::make_shared<SessionState>(std::move(backend));
+    } else if (state->spec.family == ModelFamily::MuseGlimmer) {
+        auto backend = std::make_unique<detail::ModelSessionBackend<MuseGlimmerBnb4Backend>>(state);
         backend->Initialize();
         return std::make_shared<SessionState>(std::move(backend));
     } else {

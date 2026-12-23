@@ -1,0 +1,908 @@
+#include "MuseGlimmerBnb4Backend.hpp"
+#include "profile/Profiling.hpp"
+#include "utils/EnvUtils.hpp"
+
+#include <aurex/aurex.hpp>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+namespace {
+
+int round_up_seq(int v, int granularity) {
+    return ((v + granularity - 1) / granularity) * granularity;
+}
+
+// Copies cache rows [slice_start, slice_start + slice_len) into a dense
+// [slice_len, kv_heads * head_dim] buffer. Used only by the sliding-window
+// prefill path, where the visible prefix is a bounded tail slice.
+void gather_kv_from_cache(Context& ctx, Tensor& dst, const Tensor& cache,
+                          int slice_start, int slice_len, int kv_heads,
+                          int head_dim, int max_seq_len) {
+    bf16* dst_ptr = static_cast<bf16*>(dst.data());
+    const bf16* cache_ptr = static_cast<const bf16*>(cache.data());
+    const int kv_dim = kv_heads * head_dim;
+    ctx.queue().parallel_for(
+        sycl::range<1>(static_cast<size_t>(slice_len) * kv_dim),
+        [=](sycl::id<1> idx) {
+            const int e = static_cast<int>(idx[0]);
+            const int d = e % head_dim;
+            const int h = (e / head_dim) % kv_heads;
+            const int j = e / kv_dim;
+            dst_ptr[e] = cache_ptr[static_cast<size_t>(h) * max_seq_len * head_dim +
+                                   static_cast<size_t>(slice_start + j) * head_dim + d];
+        });
+}
+
+// Additive f32 mask for a sliding_attention chunk over the KV slice that starts
+// at slice_start. A key is visible when it is causal (kv <= q) and inside the
+// window tail (kv > q - window), which is exactly the reference mask.
+void fill_sliding_mask(Context& ctx, Tensor& mask, int q_len, int slice_len,
+                       int start_pos, int slice_start, int window) {
+    float* mask_ptr = static_cast<float*>(mask.data());
+    ctx.queue().parallel_for(
+        sycl::range<2>(static_cast<size_t>(q_len), static_cast<size_t>(slice_len)),
+        [=](sycl::id<2> idx) {
+            const int q = static_cast<int>(idx[0]);
+            const int j = static_cast<int>(idx[1]);
+            const int abs_q = start_pos + q;
+            const int abs_kv = slice_start + j;
+            const bool allowed = abs_kv <= abs_q && abs_kv > abs_q - window;
+            mask_ptr[static_cast<size_t>(q) * slice_len + j] =
+                allowed ? 0.0f : -1.0e30f;
+        });
+}
+
+} // namespace
+
+MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
+                                         const MuseGlimmerTextConfig& config,
+                                         int capacity,
+                                         std::shared_ptr<const SessionOwner> owner)
+    : context_(&ctx), owner_(std::move(owner)) {
+    // KVCache is typed on Qwen3Config; only the three KV geometry fields are
+    // read by init_with_quantized. Muse Glimmer sessions always use BF16 KV.
+    Qwen3Config kv_config{};
+    kv_config.num_hidden_layers = config.num_hidden_layers;
+    kv_config.num_key_value_heads = config.num_key_value_heads;
+    kv_config.head_dim = config.head_dim;
+    cache_.init_with_quantized(ctx, kv_config, capacity, /*quantized=*/false);
+    for (int i = 0; i < config.num_hidden_layers; ++i) {
+        cacheBytes_ += cache_.k_cache(i).size_bytes();
+        cacheBytes_ += cache_.v_cache(i).size_bytes();
+    }
+}
+
+MuseGlimmerBnb4Backend::Session::~Session() {
+    if (context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
+}
+
+MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
+    defaultSession_.reset();
+    if (context_) {
+        try { context_->synchronize(); } catch (...) {}
+    }
+}
+
+std::unique_ptr<MuseGlimmerBnb4Backend::Session>
+MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
+    if (!sessionOwner_) {
+        throw std::logic_error("MuseGlimmerBnb4Backend::CreateSession: model is not loaded");
+    }
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::CreateSession: context does not match the loaded model");
+    }
+    const bool kv_quant = policy_.kv_quant ||
+        (!has_explicit_policy_ && aila::env::read_flag("AILA_KV_QUANT", false));
+    if (kv_quant) {
+        throw std::invalid_argument(
+            "Muse Glimmer shared sessions require BF16 KV; set AILA_KV_QUANT=0");
+    }
+    auto session = std::unique_ptr<Session>(
+        new Session(ctx, cfg_, max_seq_len_, sessionOwner_));
+    explicitSessionsCreated_ = true;
+    return session;
+}
+
+void MuseGlimmerBnb4Backend::ValidateSession(const Session& session) const {
+    if (!sessionOwner_) {
+        throw std::logic_error("MuseGlimmerBnb4Backend: model is not loaded");
+    }
+    if (session.owner_ != sessionOwner_ || session.context_ != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend: session does not belong to this loaded model");
+    }
+}
+
+bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
+                                  const ModelSpec& spec, int max_seq_len,
+                                  std::string* error_message) {
+    auto set_error = [&](const std::string& message) {
+        if (error_message) *error_message = message;
+    };
+
+    if (explicitSessionsCreated_) {
+        set_error("MuseGlimmerBnb4Backend: cannot reload a model after explicit sessions have been created");
+        return false;
+    }
+    if (spec.family != ModelFamily::MuseGlimmer) {
+        set_error("MuseGlimmerBnb4Backend: invalid model family");
+        return false;
+    }
+    if (!spec.is_bitsandbytes_4bit()) {
+        set_error("MuseGlimmerBnb4Backend: requires bitsandbytes NF4 weights");
+        return false;
+    }
+    if (spec.quantization.bnb_4bit_quant_type != "nf4") {
+        set_error("MuseGlimmerBnb4Backend: only nf4 quantisation is supported");
+        return false;
+    }
+    if (max_seq_len <= 0) {
+        set_error("MuseGlimmerBnb4Backend: max_seq_len must be positive");
+        return false;
+    }
+
+    const MuseGlimmerTextConfig& cfg = spec.muse_glimmer_text;
+    if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
+        cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+        cfg.head_dim <= 0 || cfg.vocab_size <= 0 ||
+        cfg.num_hidden_layers <= 0 ||
+        cfg.num_attention_heads % cfg.num_key_value_heads != 0) {
+        set_error("MuseGlimmerBnb4Backend: invalid model dimensions");
+        return false;
+    }
+    if (cfg.attention_bias) {
+        set_error("MuseGlimmerBnb4Backend: attention bias is not supported");
+        return false;
+    }
+    if ((cfg.head_dim & 1) != 0) {
+        set_error("MuseGlimmerBnb4Backend: head_dim must be even for RoPE");
+        return false;
+    }
+    if (cfg.rms_norm_eps <= 0.0f || cfg.post_norm_eps <= 0.0f) {
+        set_error("MuseGlimmerBnb4Backend: normalization eps must be positive");
+        return false;
+    }
+    if (!(cfg.qk_scale_factor > 0.0f)) {
+        set_error("MuseGlimmerBnb4Backend: qk_scale_factor must be positive");
+        return false;
+    }
+    if (cfg.layer_types.size() > static_cast<size_t>(cfg.num_hidden_layers)) {
+        set_error("Muse Glimmer has more layer types than decoder layers");
+        return false;
+    }
+    if (cfg.layer_rope_theta.size() > static_cast<size_t>(cfg.num_hidden_layers)) {
+        set_error("Muse Glimmer has more layer rope thetas than decoder layers");
+        return false;
+    }
+
+    // Reload is still supported for the legacy facade before any explicit
+    // Session is published. Discard every binding and allocation from the old
+    // execution slot only after its queue has finished.
+    if (context_) context_->synchronize();
+    defaultSession_.reset();
+    sessionOwner_.reset();
+    layers_.clear();
+    fused_weights_.clear();
+    linear_scratch_ = ProjectionScratch();
+    lm_head_ = Linear();
+    logitsView_ = Tensor();
+    buf_ = Buffers();
+    runtime_seq_capacity_ = 0;
+    mask_q_capacity_ = 0;
+    mask_kv_capacity_ = 0;
+    kv_full_capacity_ = 0;
+    embed_weight_ = nullptr;
+    final_norm_weight_ = nullptr;
+    context_ = &ctx;
+    if (!has_explicit_policy_) {
+        policy_ = aila::ExecutionPolicy::Resolve();
+    }
+
+    cfg_ = cfg;
+    max_seq_len_ = max_seq_len;
+    hidden_size_ = cfg.hidden_size;
+    q_dim_ = cfg.num_attention_heads * cfg.head_dim;
+    kv_dim_ = cfg.num_key_value_heads * cfg.head_dim;
+    fused_qkv_dim_ = q_dim_ + 2 * kv_dim_;
+    ff_dim_ = cfg.intermediate_size;
+
+    const std::string text_prefix = "model.language_model.";
+
+    // --- Tensor validation / transformation helpers ---
+    auto require_bf16 = [&](const std::string& name, int64_t rows, int64_t cols) -> Tensor* {
+        if (!weights.has(name)) {
+            set_error("Muse Glimmer: missing tensor " + name);
+            return nullptr;
+        }
+        Tensor& tensor = weights.get(name);
+        if (tensor.dtype() != aila::DType::bf16) {
+            set_error("Muse Glimmer: tensor must be BF16: " + name);
+            return nullptr;
+        }
+        if ((rows > 0 || cols > 0) && (tensor.ndim() != 2 ||
+                                      tensor.shape(0) != rows || tensor.shape(1) != cols)) {
+            set_error("Muse Glimmer: tensor " + name + " must have shape [" +
+                      std::to_string(rows) + ", " + std::to_string(cols) + "]");
+            return nullptr;
+        }
+        return &tensor;
+    };
+
+    // Muse Glimmer block RMSNorm weights are centered: the model multiplies by
+    // (1 + w) with w initialized to zeros, so the kernel weight is synthesized
+    // as bf16(1 + w).
+    auto centered_norm_weight = [&](const std::string& name) -> Tensor* {
+        Tensor* src = require_bf16(name, 0, 0);
+        if (!src) return nullptr;
+        if (src->ndim() != 1 || src->shape(0) != hidden_size_) {
+            set_error("Muse Glimmer: RMSNorm weight " + name + " must have shape [" +
+                      std::to_string(hidden_size_) + "]");
+            return nullptr;
+        }
+        const size_t n = static_cast<size_t>(src->numel());
+        std::vector<bf16> host(n);
+        ctx.memcpy_d2h(host.data(), src->data(), n * sizeof(bf16));
+        for (size_t i = 0; i < n; ++i) {
+            host[i] = bf16(static_cast<float>(host[i]) + 1.0f);
+        }
+        Tensor dst = Tensor::allocate(ctx, src->shape(), aila::DType::bf16);
+        ctx.memcpy_h2d(dst.data(), host.data(), n * sizeof(bf16));
+        weights.replace(name, std::move(dst));
+        return &weights.get(name);
+    };
+
+    // Weightless QK-norm: the checkpoint has no q_norm/k_norm tensors, so the
+    // kernel is given constant bf16 ones (the RMSNorm weight) and Q is scaled
+    // by qk_scale_factor separately.
+    auto constant_norm_weight = [&](float value) -> Tensor* {
+        std::vector<bf16> host(static_cast<size_t>(cfg.head_dim), bf16(value));
+        Tensor tensor = Tensor::allocate(ctx, {static_cast<int64_t>(cfg.head_dim)},
+                                         aila::DType::bf16);
+        ctx.memcpy_h2d(tensor.data(), host.data(), host.size() * sizeof(bf16));
+        fused_weights_.push_back(std::move(tensor));
+        return &fused_weights_.back();
+    };
+
+    auto erase_weight = [&](const std::string& name) {
+        if (weights.has(name)) weights.erase(name);
+    };
+    auto erase_bnb_weight = [&](const std::string& name) {
+        erase_weight(name);
+        erase_weight(name + ".quant_state.bitsandbytes__nf4");
+        erase_weight(name + ".absmax.bitsandbytes__nf4");
+        erase_weight(name + ".nested_absmax.bitsandbytes__nf4");
+        erase_weight(name + ".nested_quant_map.bitsandbytes__nf4");
+    };
+    auto init_quant_proj = [&](const std::string& name, Projection& proj,
+                               int64_t expected_in, int64_t expected_out) -> bool {
+        Bnb4BitWeightRef ref;
+        std::string local_error;
+        if (!LoadBnb4BitWeightRef(ctx, weights, name, ref, &local_error)) {
+            set_error(local_error);
+            return false;
+        }
+        if (ref.logical_in_features() != expected_in ||
+            ref.logical_out_features() != expected_out) {
+            set_error("Muse Glimmer: weight " + name + " has logical shape [" +
+                      std::to_string(ref.logical_out_features()) + ", " +
+                      std::to_string(ref.logical_in_features()) + "], expected [" +
+                      std::to_string(expected_out) + ", " + std::to_string(expected_in) + "]");
+            return false;
+        }
+        if (!proj.InitNf4(ctx, ref, &local_error)) {
+            set_error(local_error);
+            return false;
+        }
+        return true;
+    };
+    auto transpose_weight = [&](const std::string& name) -> Tensor* {
+        Tensor& src = weights.get(name);
+        const int64_t out_f = src.shape(0);
+        const int64_t in_f = src.shape(1);
+        Tensor dst = Tensor::allocate(ctx, {in_f, out_f}, src.dtype());
+        ops::transpose(ctx, src, dst);
+        ctx.synchronize();
+        weights.replace(name, std::move(dst));
+        return &weights.get(name);
+    };
+
+    // --- Embedding (BF16, [vocab, hidden]) ---
+    embed_weight_ = require_bf16(text_prefix + "embed_tokens.weight",
+                                 cfg.vocab_size, hidden_size_);
+    if (!embed_weight_) return false;
+    AILA_LOG_INFO("[MuseGlimmer] embed_tokens loaded (bf16)");
+
+    // --- Decoder layers ---
+    layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
+    // Constant QK-norm weights are kept alive in fused_weights_; reserve so the
+    // vector never reallocates while Tensor* bindings point into it.
+    fused_weights_.reserve(static_cast<size_t>(cfg.num_hidden_layers) * 2 + 4);
+
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        auto& layer = layers_[static_cast<size_t>(i)];
+        const std::string prefix = text_prefix + "layers." + std::to_string(i) + ".";
+
+        layer.input_ln_weight = centered_norm_weight(prefix + "input_layernorm.weight");
+        layer.pre_ff_ln_weight = centered_norm_weight(prefix + "pre_feedforward_layernorm.weight");
+        layer.post_attn_ln_weight = centered_norm_weight(prefix + "post_attention_layernorm.weight");
+        layer.post_ff_ln_weight = centered_norm_weight(prefix + "post_feedforward_layernorm.weight");
+        if (!layer.input_ln_weight || !layer.pre_ff_ln_weight ||
+            !layer.post_attn_ln_weight || !layer.post_ff_ln_weight) {
+            return false;
+        }
+        layer.q_norm_weight = constant_norm_weight(1.0f);
+        layer.k_norm_weight = constant_norm_weight(1.0f);
+
+        layer.cacheIndex = i;
+        layer.sliding = cfg.is_sliding_layer(i) && cfg.sliding_window > 0;
+        if (cfg.has_rope_for_layer(i)) {
+            // The reference builds one shared rotary embedding from the global
+            // rope_theta and only treats layer_rope_theta == 0 as a NoPE switch.
+            layer.ropeTheta = cfg.rope_theta > 0.0f
+                ? cfg.rope_theta
+                : cfg.layer_rope_theta[static_cast<size_t>(i)];
+        } else {
+            layer.ropeTheta = 0.0f;
+        }
+
+        Projection q_proj, k_proj, v_proj;
+        if (!init_quant_proj(prefix + "self_attn.q_proj.weight", q_proj, hidden_size_, q_dim_) ||
+            !init_quant_proj(prefix + "self_attn.k_proj.weight", k_proj, hidden_size_, kv_dim_) ||
+            !init_quant_proj(prefix + "self_attn.v_proj.weight", v_proj, hidden_size_, kv_dim_)) {
+            return false;
+        }
+        std::string fused_error;
+        if (!layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)) {
+            set_error(fused_error);
+            return false;
+        }
+        if (!init_quant_proj(prefix + "self_attn.gate_proj.weight", layer.attn_gate_proj,
+                             hidden_size_, q_dim_) ||
+            !init_quant_proj(prefix + "self_attn.o_proj.weight", layer.o_proj,
+                             q_dim_, hidden_size_)) {
+            return false;
+        }
+
+        Projection gate_proj, up_proj;
+        if (!init_quant_proj(prefix + "mlp.gate_proj.weight", gate_proj, hidden_size_, ff_dim_) ||
+            !init_quant_proj(prefix + "mlp.up_proj.weight", up_proj, hidden_size_, ff_dim_) ||
+            !init_quant_proj(prefix + "mlp.down_proj.weight", layer.down_proj,
+                             ff_dim_, hidden_size_)) {
+            return false;
+        }
+        if (!layer.gate_up_proj.InitNf4FusedRows(ctx, gate_proj, up_proj, &fused_error)) {
+            set_error(fused_error);
+            return false;
+        }
+
+        // Individual BNB4 tensors fused into the row-fused projections are no
+        // longer referenced (keep quant_map — fused linears still use it).
+        ctx.synchronize();
+        erase_bnb_weight(prefix + "self_attn.q_proj.weight");
+        erase_bnb_weight(prefix + "self_attn.k_proj.weight");
+        erase_bnb_weight(prefix + "self_attn.v_proj.weight");
+        erase_bnb_weight(prefix + "mlp.gate_proj.weight");
+        erase_bnb_weight(prefix + "mlp.up_proj.weight");
+    }
+    AILA_LOG_INFO("[MuseGlimmer] %d decoder layers loaded (nf4, %d sliding)",
+                  cfg.num_hidden_layers,
+                  [&] {
+                      int sliding = 0;
+                      for (const auto& layer : layers_) sliding += layer.sliding ? 1 : 0;
+                      return sliding;
+                  }());
+
+    // --- Final weighted RMSNorm (plain w, eps = rms_norm_eps) ---
+    final_norm_weight_ = require_bf16(text_prefix + "norm.weight", 0, 0);
+    if (!final_norm_weight_) return false;
+    if (final_norm_weight_->ndim() != 1 || final_norm_weight_->shape(0) != hidden_size_) {
+        set_error("Muse Glimmer: final norm weight must have shape [" +
+                  std::to_string(hidden_size_) + "]");
+        return false;
+    }
+
+    // --- LM head (untied BF16 [vocab, hidden]) ---
+    std::string lm_head_name;
+    if (weights.has("lm_head.weight")) {
+        lm_head_name = "lm_head.weight";
+    } else if (weights.has(text_prefix + "lm_head.weight")) {
+        lm_head_name = text_prefix + "lm_head.weight";
+    }
+    if (!lm_head_name.empty()) {
+        if (!require_bf16(lm_head_name, cfg.vocab_size, hidden_size_)) return false;
+        Tensor* lm_w = transpose_weight(lm_head_name);
+        lm_head_.init(ctx, *lm_w, hidden_size_, cfg.vocab_size, /*preprocessed=*/true);
+        AILA_LOG_INFO("[MuseGlimmer] lm_head loaded (untied dense bf16)");
+    } else {
+        // Tied fallback: reuse the BF16 embedding table.
+        if (require_bf16(text_prefix + "embed_tokens.weight",
+                        cfg.vocab_size, hidden_size_) == nullptr) {
+            return false;
+        }
+        Tensor dst = Tensor::allocate(ctx, {static_cast<int64_t>(hidden_size_),
+                                            static_cast<int64_t>(cfg.vocab_size)},
+                                      aila::DType::bf16);
+        ops::transpose(ctx, *embed_weight_, dst);
+        ctx.synchronize();
+        weights.put("lm_head.weight_preprocessed", std::move(dst));
+        lm_head_.init(ctx, weights.get("lm_head.weight_preprocessed"),
+                      hidden_size_, cfg.vocab_size, /*preprocessed=*/true);
+        AILA_LOG_INFO("[MuseGlimmer] lm_head (tied with embed_tokens)");
+    }
+
+    // --- Persistent buffers ---
+    buf_.logits = Tensor::allocate(
+        ctx, {4, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::bf16);
+    buf_.logits_f32 = Tensor::allocate(
+        ctx, {4, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::f32);
+    buf_.scores_placeholder = Tensor::allocate(ctx, {1}, aila::DType::f32);
+
+    runtime_seq_capacity_ = 0;
+    ensure_runtime_buffers(ctx, 1);
+
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.attn_gate_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    sessionOwner_ = std::make_shared<const SessionOwner>();
+    AILA_LOG_INFO("[MuseGlimmer] Model fully loaded and initialized (nf4)");
+    return true;
+}
+
+void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+    policy_ = policy;
+    has_explicit_policy_ = true;
+    for (auto& layer : layers_) {
+        layer.qkv_proj.ApplyPolicy(policy_);
+        layer.attn_gate_proj.ApplyPolicy(policy_);
+        layer.o_proj.ApplyPolicy(policy_);
+        layer.gate_up_proj.ApplyPolicy(policy_);
+        layer.down_proj.ApplyPolicy(policy_);
+    }
+    lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+}
+
+void MuseGlimmerBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
+    if (seq_len <= runtime_seq_capacity_) return;
+
+    // Another Session may have just submitted work using these allocations.
+    // Tensor replacement frees USM immediately, so growth must drain first.
+    if (buf_.hidden.valid()) ctx.synchronize();
+
+    const int H = hidden_size_;
+    // Decode batches contain independent rows: B may exceed a very small
+    // per-Session context capacity.
+    const int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
+
+    buf_.hidden = Tensor::allocate(ctx, {new_cap, H});
+    buf_.normed = Tensor::allocate(ctx, {new_cap, H});
+    buf_.qkv = Tensor::allocate(ctx, {new_cap, fused_qkv_dim_});
+    buf_.q = Tensor::allocate(ctx, {new_cap, q_dim_});
+    buf_.k = Tensor::allocate(ctx, {new_cap, kv_dim_});
+    buf_.v = Tensor::allocate(ctx, {new_cap, kv_dim_});
+    buf_.attn_gate = Tensor::allocate(ctx, {new_cap, q_dim_});
+    buf_.attn_out = Tensor::allocate(ctx, {new_cap, q_dim_});
+    buf_.proj_out = Tensor::allocate(ctx, {new_cap, H});
+    buf_.norm_scratch = Tensor::allocate(ctx, {new_cap, H});
+    buf_.gate_up = Tensor::allocate(ctx, {new_cap, 2 * ff_dim_});
+    buf_.gate = Tensor::allocate(ctx, {new_cap, ff_dim_});
+    buf_.up = Tensor::allocate(ctx, {new_cap, ff_dim_});
+
+    runtime_seq_capacity_ = new_cap;
+    AILA_LOG_INFO("[MuseGlimmer] Runtime buffers resized: seq_cap=%d", runtime_seq_capacity_);
+}
+
+void MuseGlimmerBnb4Backend::ensure_prefill_workspace(Context& ctx, int q_len,
+                                                     int kv_slice_len) {
+    if (kv_slice_len <= 0) return;
+    const bool need_mask = q_len > mask_q_capacity_ || kv_slice_len > mask_kv_capacity_;
+    const bool need_kv = kv_slice_len > kv_full_capacity_;
+    if (!need_mask && !need_kv) return;
+
+    if (buf_.mask.valid() || buf_.k_full.valid()) ctx.synchronize();
+
+    if (need_mask) {
+        const int q_cap = std::max(q_len, round_up_seq(q_len, 64));
+        const int kv_cap = std::max(kv_slice_len,
+                                    std::max(mask_kv_capacity_, round_up_seq(kv_slice_len, 256)));
+        buf_.mask = Tensor::allocate(ctx, {q_cap, kv_cap}, aila::DType::f32);
+        mask_q_capacity_ = q_cap;
+        mask_kv_capacity_ = kv_cap;
+    }
+    if (need_kv) {
+        const int kv_cap = std::max(kv_slice_len, round_up_seq(kv_slice_len, 256));
+        buf_.k_full = Tensor::allocate(ctx, {kv_cap, kv_dim_});
+        buf_.v_full = Tensor::allocate(ctx, {kv_cap, kv_dim_});
+        kv_full_capacity_ = kv_cap;
+    }
+    AILA_LOG_INFO("[MuseGlimmer] Prefill workspace resized: mask=[%d,%d] kv_slice_cap=%d",
+                  mask_q_capacity_, mask_kv_capacity_, kv_full_capacity_);
+}
+
+void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer,
+                                           int layerIndex, Session& session,
+                                           int start_pos, int rows, bool decode) {
+    Tensor& k_cache = session.cache_.k_cache(layerIndex);
+    Tensor& v_cache = session.cache_.v_cache(layerIndex);
+    const int cacheCapacity = session.cache_.max_length();
+    const int H = hidden_size_;
+    const int headDim = cfg_.head_dim;
+    const int nHeads = cfg_.num_attention_heads;
+    const int nKv = cfg_.num_key_value_heads;
+    const int FF = ff_dim_;
+
+    // 1. Centered input RMSNorm (1 + w already synthesized, eps = rms_norm_eps).
+    ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
+                  buf_.normed, rows, H);
+
+    // 2. QKV and the attention output gate share the same normalized input.
+    layer.qkv_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.qkv, rows);
+    layer.attn_gate_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.attn_gate, rows);
+
+    if (decode) {
+        bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
+        Tensor q_view = Tensor::view(ctx, qkv_ptr, {1, static_cast<int64_t>(q_dim_)});
+        Tensor k_view = Tensor::view(ctx, qkv_ptr + q_dim_, {1, static_cast<int64_t>(kv_dim_)});
+        Tensor v_view = Tensor::view(ctx, qkv_ptr + q_dim_ + kv_dim_,
+                                     {1, static_cast<int64_t>(kv_dim_)});
+        // Weightless QK-norm + RoPE (theta == 0 keeps the NoPE layers unrotated)
+        // + KV cache write. The Q rotation is linear, so scaling Q afterwards by
+        // qk_scale_factor matches the reference order; K is not scaled.
+        ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
+                                        *layer.q_norm_weight, *layer.k_norm_weight,
+                                        k_cache, v_cache, start_pos,
+                                        nHeads, nKv, headDim, cfg_.rms_norm_eps,
+                                        headDim, layer.ropeTheta, /*interleaved=*/false);
+        ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+        const ops::DecodeAttnWindow window{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
+        // gate_buf applies sigmoid(gate) to every head before o_proj.
+        ops::attention_decode(ctx, q_view, k_cache, v_cache, buf_.attn_out,
+                              buf_.scores_placeholder, nHeads, nKv, headDim,
+                              start_pos + 1, /*exact_partials_buf=*/nullptr,
+                              /*gate_buf=*/&buf_.attn_gate,
+                              nullptr, 0, nullptr, 0, nullptr, nullptr, &window);
+    } else {
+        ops::split_qkv(ctx, buf_.qkv, buf_.q, buf_.k, buf_.v, rows, q_dim_, kv_dim_);
+        ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps,
+                           rows, nHeads, headDim);
+        ops::head_rms_norm(ctx, buf_.k, *layer.k_norm_weight, cfg_.rms_norm_eps,
+                           rows, nKv, headDim);
+        ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
+                                headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
+        ops::scale_inplace(ctx, buf_.q, cfg_.qk_scale_factor, rows * q_dim_);
+        ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+        ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+
+        const int kv_len = start_pos + rows;
+        if (!layer.sliding || kv_len <= cfg_.sliding_window) {
+            // Pure causal attention over the cache we just wrote.
+            ops::attention_prefill_cached(ctx, buf_.q, k_cache, v_cache, buf_.attn_out,
+                                          buf_.scores_placeholder, rows, start_pos,
+                                          nHeads, nKv, headDim, cacheCapacity,
+                                          &buf_.attn_gate);
+        } else {
+            // Sliding window: only the tail slice [q - window + 1, q] is visible,
+            // so the mask and the gathered KV span at most window + rows keys.
+            const int slice_start = std::max(0, start_pos - cfg_.sliding_window + 1);
+            const int slice_len = kv_len - slice_start;
+            Tensor k_slice = Tensor::view(ctx, buf_.k_full.data(),
+                                          {slice_len, static_cast<int64_t>(kv_dim_)});
+            Tensor v_slice = Tensor::view(ctx, buf_.v_full.data(),
+                                          {slice_len, static_cast<int64_t>(kv_dim_)});
+            Tensor mask_view = Tensor::view(ctx, buf_.mask.data(),
+                                            {rows, static_cast<int64_t>(slice_len)},
+                                            aila::DType::f32);
+            gather_kv_from_cache(ctx, k_slice, k_cache, slice_start, slice_len,
+                                 nKv, headDim, cacheCapacity);
+            gather_kv_from_cache(ctx, v_slice, v_cache, slice_start, slice_len,
+                                 nKv, headDim, cacheCapacity);
+            fill_sliding_mask(ctx, mask_view, rows, slice_len, start_pos,
+                              slice_start, cfg_.sliding_window);
+            const float attnScale = 1.0f / std::sqrt(static_cast<float>(headDim));
+            ops::attention_prefill_masked(ctx, buf_.q, k_slice, v_slice, mask_view,
+                                          buf_.attn_out, buf_.scores_placeholder,
+                                          rows, slice_len, nHeads, nKv, headDim,
+                                          attnScale, &buf_.attn_gate);
+        }
+    }
+
+    // 3. o_proj + centered post-attention norm (eps = post_norm_eps) applied to
+    //    the sublayer output before the residual add.
+    layer.o_proj.Forward(ctx, linear_scratch_, buf_.attn_out, buf_.proj_out, rows);
+    ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
+                            cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+
+    // 4. Centered pre-FFN norm (eps = rms_norm_eps).
+    ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
+                  buf_.normed, rows, H);
+
+    // 5. SwiGLU MLP: down(silu(gate(x)) * up(x)).
+    if (!layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows)) {
+        layer.gate_up_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.gate_up, rows);
+        if (rows == 1) {
+            ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
+        } else {
+            ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, rows, FF);
+            ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, rows * FF);
+        }
+    }
+    layer.down_proj.Forward(ctx, linear_scratch_, buf_.gate, buf_.proj_out, rows);
+
+    // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add.
+    ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
+                            cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+}
+
+void MuseGlimmerBnb4Backend::apply_logits_epilogue(Context& ctx, int rows) {
+    const int64_t n = static_cast<int64_t>(rows) * cfg_.vocab_size;
+    const auto logits_bf16 = aurex::TensorView::make_1d(
+        buf_.logits.data(), n, aurex::DType::BF16);
+    const auto logits_f32 = aurex::TensorView::make_1d(
+        buf_.logits_f32.data(), n, aurex::DType::F32);
+    // Reference order: bf16 lm_head output -> f32 -> * output_multiplier ->
+    // softcap -> bf16. Both prefill and decode (single and batched) use it.
+    aurex::cast_tensor(ctx.aurex(), logits_bf16, logits_f32);
+    if (cfg_.final_logit_softcapping > 0.0f) {
+        ops::logits_scale_softcap_inplace(ctx, buf_.logits_f32,
+                                          cfg_.output_multiplier,
+                                          cfg_.final_logit_softcapping,
+                                          static_cast<int>(n));
+    } else {
+        aurex::scale_f32(ctx.aurex(), logits_f32, cfg_.output_multiplier, 0.0f, logits_f32);
+    }
+    aurex::cast_tensor(ctx.aurex(), logits_f32, logits_bf16);
+}
+
+Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
+                                        const int* token_ids_device, int seq_len) {
+    ValidateSession(session);
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::Forward: context does not match the loaded model");
+    }
+    if (seq_len <= 0) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::Forward: seq_len must be positive");
+    }
+    if (!token_ids_device) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::Forward: token IDs must be non-null");
+    }
+
+    auto& kvCache = session.cache_;
+    const int start_pos = kvCache.current_length();
+    // Subtract before adding to reject oversized counts without signed overflow.
+    if (seq_len > session.Capacity() - start_pos) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::Forward: context window exceeded (start_pos=" +
+            std::to_string(start_pos) + ", seq_len=" + std::to_string(seq_len) +
+            ", capacity=" + std::to_string(session.Capacity()) + ")");
+    }
+
+    const int rows = seq_len;
+    const bool decode = (rows == 1);
+    const int kv_len = start_pos + rows;
+    const int H = hidden_size_;
+
+    ensure_runtime_buffers(ctx, rows);
+    if (!decode) {
+        // Sliding layers need a bounded workspace only once the context no
+        // longer fits the window; full layers never touch it.
+        const int kv_slice_len = (cfg_.sliding_window > 0 && kv_len > cfg_.sliding_window)
+            ? kv_len - std::max(0, start_pos - cfg_.sliding_window + 1)
+            : 0;
+        ensure_prefill_workspace(ctx, rows, kv_slice_len);
+    }
+
+    // Embedding lookup followed by the weightless RMSNorm that becomes the
+    // residual stream the first layer reads.
+    ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, rows, buf_.normed, H);
+    ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, rows, H);
+
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        execute_layer(ctx, layers_[i], static_cast<int>(i), session, start_pos, rows, decode);
+    }
+
+    // The LM head only consumes the last row: normalize just that row.
+    Tensor last_hidden = Tensor::view(
+        ctx, buf_.hidden.data_as<bf16>() + static_cast<size_t>(rows - 1) * H,
+        {1, static_cast<int64_t>(H)});
+    Tensor last_normed = Tensor::view(ctx, buf_.normed.data(),
+                                      {1, static_cast<int64_t>(H)});
+    ops::rms_norm(ctx, last_hidden, *final_norm_weight_, cfg_.rms_norm_eps,
+                  last_normed, 1, H);
+
+    Tensor logits_row = Tensor::view(ctx, buf_.logits.data(),
+                                     {1, static_cast<int64_t>(cfg_.vocab_size)});
+    lm_head_.forward(ctx, last_normed, logits_row, 1);
+    apply_logits_epilogue(ctx, 1);
+
+    kvCache.advance(rows);
+    logitsView_ = Tensor::view(ctx, buf_.logits.data(),
+                               {1, static_cast<int64_t>(cfg_.vocab_size)});
+    return logitsView_;
+}
+
+Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_device,
+                                        int seq_len) {
+    if (seq_len <= 0 || !token_ids_device) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::forward: token IDs must be non-null and seq_len positive");
+    }
+    if (!defaultSession_) defaultSession_ = CreateSession(ctx);
+    return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
+}
+
+bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
+    return sessionOwner_ != nullptr;
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
+    Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
+    if (sessions.empty() || sessions.size() > 4) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: batch size must be 1..4");
+    }
+    if (!deviceTokenIds) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: token IDs must be non-null");
+    }
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
+    }
+
+    const int batchSize = static_cast<int>(sessions.size());
+    const int H = hidden_size_;
+    const int headDim = cfg_.head_dim;
+    const int nHeads = cfg_.num_attention_heads;
+    const int nKv = cfg_.num_key_value_heads;
+    const int FF = ff_dim_;
+
+    std::array<int, 4> positions{};
+    for (int row = 0; row < batchSize; ++row) {
+        if (!sessions[static_cast<size_t>(row)]) {
+            throw std::invalid_argument(
+                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: Session must be non-null");
+        }
+        ValidateSession(*sessions[static_cast<size_t>(row)]);
+        for (int earlier = 0; earlier < row; ++earlier) {
+            if (sessions[static_cast<size_t>(earlier)] == sessions[static_cast<size_t>(row)]) {
+                throw std::invalid_argument(
+                    "MuseGlimmerBnb4Backend::ForwardDecodeBatch: duplicate Session");
+            }
+        }
+        positions[static_cast<size_t>(row)] = sessions[static_cast<size_t>(row)]->CurrentLength();
+        if (positions[static_cast<size_t>(row)] >=
+            sessions[static_cast<size_t>(row)]->Capacity()) {
+            throw std::invalid_argument(
+                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context window exceeded");
+        }
+    }
+    if (batchSize == 1) {
+        return Forward(ctx, *sessions.front(), deviceTokenIds, 1);
+    }
+
+    ensure_runtime_buffers(ctx, batchSize);
+
+    auto row_view = [&](Tensor& tensor, int row, int width) {
+        auto* pointer = tensor.data_as<bf16>() + static_cast<size_t>(row) * width;
+        return Tensor::view(ctx, pointer, {1, static_cast<int64_t>(width)});
+    };
+
+    ops::embedding_lookup(ctx, *embed_weight_, deviceTokenIds, batchSize, buf_.normed, H);
+    ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, batchSize, H);
+
+    for (size_t li = 0; li < layers_.size(); ++li) {
+        auto& layer = layers_[li];
+        const int layerIndex = static_cast<int>(li);
+
+        // Projections read each weight once for all rows; attention, RoPE and
+        // the KV write stay per Session because every row has its own position.
+        ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
+                      buf_.normed, batchSize, H);
+        layer.qkv_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed, buf_.qkv, batchSize);
+        layer.attn_gate_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed,
+                                               buf_.attn_gate, batchSize);
+
+        const ops::DecodeAttnWindow window{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
+        for (int row = 0; row < batchSize; ++row) {
+            auto& cache = sessions[static_cast<size_t>(row)]->cache_;
+            Tensor& kCache = cache.k_cache(layerIndex);
+            Tensor& vCache = cache.v_cache(layerIndex);
+            bf16* qkv_row = buf_.qkv.data_as<bf16>() +
+                            static_cast<size_t>(row) * fused_qkv_dim_;
+            Tensor q_view = Tensor::view(ctx, qkv_row, {1, static_cast<int64_t>(q_dim_)});
+            Tensor k_view = Tensor::view(ctx, qkv_row + q_dim_,
+                                         {1, static_cast<int64_t>(kv_dim_)});
+            Tensor v_view = Tensor::view(ctx, qkv_row + q_dim_ + kv_dim_,
+                                         {1, static_cast<int64_t>(kv_dim_)});
+            const int startPos = positions[static_cast<size_t>(row)];
+            ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
+                                            *layer.q_norm_weight, *layer.k_norm_weight,
+                                            kCache, vCache, startPos,
+                                            nHeads, nKv, headDim, cfg_.rms_norm_eps,
+                                            headDim, layer.ropeTheta, /*interleaved=*/false);
+            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+            Tensor gate_view = row_view(buf_.attn_gate, row, q_dim_);
+            Tensor out_view = row_view(buf_.attn_out, row, q_dim_);
+            ops::attention_decode(ctx, q_view, kCache, vCache, out_view,
+                                  buf_.scores_placeholder, nHeads, nKv, headDim,
+                                  startPos + 1, /*exact_partials_buf=*/nullptr,
+                                  /*gate_buf=*/&gate_view, nullptr, 0, nullptr, 0,
+                                  nullptr, nullptr, &window);
+        }
+
+        layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out,
+                                       buf_.proj_out, batchSize);
+        ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
+                                cfg_.post_norm_eps, buf_.norm_scratch, batchSize, H);
+        ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
+                      buf_.normed, batchSize, H);
+        if (!layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, batchSize)) {
+            for (int row = 0; row < batchSize; ++row) {
+                auto normalized = row_view(buf_.normed, row, H);
+                auto gate = row_view(buf_.gate, row, FF);
+                auto gateUp = row_view(buf_.gate_up, row, 2 * FF);
+                layer.gate_up_proj.Forward(ctx, linear_scratch_, normalized, gateUp, 1);
+                ops::fused_gate_up_swiglu(ctx, gateUp, gate, FF);
+            }
+        }
+        layer.down_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.gate,
+                                          buf_.proj_out, batchSize);
+        ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
+                                cfg_.post_norm_eps, buf_.norm_scratch, batchSize, H);
+    }
+
+    ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
+                  buf_.normed, batchSize, H);
+    Tensor logits_rows = Tensor::view(
+        ctx, buf_.logits.data(),
+        {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    lm_head_.ForwardDecodeRows(ctx, buf_.normed, logits_rows, batchSize);
+    apply_logits_epilogue(ctx, batchSize);
+
+    // Publish logical lengths only after every row's complete forward has
+    // been submitted. The caller drains/handles asynchronous device failures.
+    for (auto* session : sessions) session->cache_.advance(1);
+    logitsView_ = Tensor::view(
+        ctx, buf_.logits.data(),
+        {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    return logitsView_;
+}
+
+void MuseGlimmerBnb4Backend::reset() {
+    if (defaultSession_) Reset(*defaultSession_);
+}
+
+bool MuseGlimmerBnb4Backend::truncate_kv_cache(int new_len) {
+    if (new_len < 0) return false;
+    // Keep the legacy no-op behavior when asked to truncate beyond the end.
+    if (defaultSession_ && new_len < defaultSession_->CurrentLength()) {
+        Truncate(*defaultSession_, new_len);
+    }
+    return true;
+}
+
+void MuseGlimmerBnb4Backend::Reset(Session& session) {
+    ValidateSession(session);
+    session.cache_.reset();
+}
+
+int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
+    ValidateSession(session);
+    if (newLength < 0 || newLength > session.CurrentLength()) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::Truncate: length must be between zero and the current length");
+    }
+    session.cache_.truncate(newLength);
+    return session.CurrentLength();
+}

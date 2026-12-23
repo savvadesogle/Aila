@@ -67,8 +67,8 @@ struct ModelOptions {
     bool allowQuantizedKv = false;
 };
 
-// Shared text execution supports Qwen3 NF4/BF16, Qwen3.5 NF4/BF16 and Qwen4Exp NF4. Other
-// model/storage capabilities continue through the existing Engine facade.
+// Shared text execution supports Qwen3 NF4/BF16, Qwen3.5 NF4/BF16, Qwen4Exp NF4 and
+// Muse Glimmer NF4. Other model/storage capabilities continue through the existing Engine facade.
 // Weights and fused projections are loaded once. Their mutable oneDNN
 // bindings/activations stay in one execution slot, guarded by DeviceRuntime.
 class LoadedModel final {
@@ -90,6 +90,10 @@ public:
         const std::string& modelDirectory,
         ModelOptions options = {});
     static std::shared_ptr<LoadedModel> LoadQwen4ExpNf4(
+        std::shared_ptr<DeviceRuntime> runtime,
+        const std::string& modelDirectory,
+        ModelOptions options = {});
+    static std::shared_ptr<LoadedModel> LoadMuseGlimmerNf4(
         std::shared_ptr<DeviceRuntime> runtime,
         const std::string& modelDirectory,
         ModelOptions options = {});
