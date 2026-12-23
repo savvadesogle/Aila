@@ -136,6 +136,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             const auto& quant = spec.quantization;
+            if (spec.family == ModelFamily::MuseGlimmer &&
+                quant.quant_method == "aila_int4sym") {
+                return true;
+            }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
                     *error_message = "Only bitsandbytes 4-bit checkpoints are supported in the quantized path";

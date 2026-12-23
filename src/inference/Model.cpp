@@ -2442,8 +2442,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::InvalidArgument, error);
     }
     const auto& spec = loaded->spec;
+    const bool muse_int4sym = muse && spec.quantization.quant_method == "aila_int4sym";
     if (spec.family != family || (denseWeights ? spec.is_quantized() :
-        (!spec.is_bitsandbytes_4bit() || spec.quantization.bnb_4bit_quant_type != "nf4"))) {
+        (!muse_int4sym && (!spec.is_bitsandbytes_4bit() || spec.quantization.bnb_4bit_quant_type != "nf4")))) {
         throw Error(ErrorCode::UnsupportedModel,
                     denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
                                            : "This shared-model loader requires unquantized Qwen3 BF16")

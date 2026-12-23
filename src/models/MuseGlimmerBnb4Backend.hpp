@@ -48,6 +48,21 @@ struct MuseGlimmerLayer {
     Projection gate_up_proj;    // fused NF4 [mlp.gate | mlp.up]
     Projection down_proj;       // NF4 mlp.down_proj
 
+    // Optional Aurex INT4Sym (U8 packed + BF16/F32 scales) path.
+    struct Int4SymProj {
+        Tensor packed;
+        Tensor scales;
+        int in_features = 0;
+        int out_features = 0;
+        int group_size = 64;
+        bool valid() const { return packed.valid() && scales.valid(); }
+    };
+    Int4SymProj int4_qkv_proj;
+    Int4SymProj int4_attn_gate_proj;
+    Int4SymProj int4_o_proj;
+    Int4SymProj int4_gate_up_proj;
+    Int4SymProj int4_down_proj;
+
     bool sliding = false;   // sliding_attention layer (causal + window)
     float ropeTheta = 0.0f; // 0 = NoPE (full_attention layer)
     int cacheIndex = 0;
@@ -377,6 +392,7 @@ private:
     static void InvalidateL0DecodePlan(Session& session) noexcept;
 
     MuseGlimmerTextConfig cfg_{};
+    bool is_int4sym_ = false;
     int hidden_size_ = 0;
     int ff_dim_ = 0;
     int max_seq_len_ = 0;

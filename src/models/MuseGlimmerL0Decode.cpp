@@ -42,6 +42,37 @@ bool bnb4_proj_l0_eligible(const Projection& proj) {
     return true;
 }
 
+bool int4_proj_l0_eligible(const MuseGlimmerLayer::Int4SymProj& p) {
+    if (!p.valid()) return false;
+    if (p.group_size != 64 || p.in_features <= 0 || (p.in_features % 256) != 0) return false;
+    return true;
+}
+
+void append_int4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                         const MuseGlimmerLayer::Int4SymProj& p, void* x_ptr, void* y_ptr) {
+    const auto w_v = aurex::TensorView::make_2d(
+        const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+    const auto s_v = aurex::TensorView::make_2d(
+        const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+        p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+    const auto x_v = aurex::TensorView::make_1d(x_ptr, p.in_features, aurex::DType::BF16);
+    const auto y_v = aurex::TensorView::make_1d(y_ptr, p.out_features, aurex::DType::BF16);
+    aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+}
+
+void append_int4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
+                                   const MuseGlimmerLayer::Int4SymProj& p, void* x_ptr,
+                                   void* y_ptr, int ff_dim) {
+    const auto w_v = aurex::TensorView::make_2d(
+        const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+    const auto s_v = aurex::TensorView::make_2d(
+        const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+        p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+    const auto x_v = aurex::TensorView::make_1d(x_ptr, p.in_features, aurex::DType::BF16);
+    const auto y_v = aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16);
+    aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+}
+
 void append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                          const Bnb4BitLinear& lin, void* x_ptr, void* y_ptr) {
     const int N = lin.out_features();
@@ -183,11 +214,19 @@ bool MuseGlimmerBnb4Backend::CanUseL0DecodeStage(bool input_is_hidden, bool emit
             !layer.q_norm_weight || !layer.k_norm_weight) {
             return false;
         }
-        if (!bnb4_proj_l0_eligible(layer.qkv_proj) ||
-            !bnb4_proj_l0_eligible(layer.attn_gate_proj) ||
-            !bnb4_proj_l0_eligible(layer.o_proj) ||
-            !bnb4_proj_l0_eligible(layer.gate_up_proj) ||
-            !bnb4_proj_l0_eligible(layer.down_proj)) {
+        if (is_int4sym_) {
+            if (!int4_proj_l0_eligible(layer.int4_qkv_proj) ||
+                !int4_proj_l0_eligible(layer.int4_attn_gate_proj) ||
+                !int4_proj_l0_eligible(layer.int4_o_proj) ||
+                !int4_proj_l0_eligible(layer.int4_gate_up_proj) ||
+                !int4_proj_l0_eligible(layer.int4_down_proj)) {
+                return false;
+            }
+        } else if (!bnb4_proj_l0_eligible(layer.qkv_proj) ||
+                   !bnb4_proj_l0_eligible(layer.attn_gate_proj) ||
+                   !bnb4_proj_l0_eligible(layer.o_proj) ||
+                   !bnb4_proj_l0_eligible(layer.gate_up_proj) ||
+                   !bnb4_proj_l0_eligible(layer.down_proj)) {
             return false;
         }
     }
@@ -324,8 +363,13 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         const int window = layer.sliding ? cfg_.sliding_window : 0;
 
         // QKV and attention output gate share the same normalized input — no barrier between them!
-        append_bnb4_gemv_l0(actx, cl, *layer.qkv_proj.AsNf4(), normed_ptr, qkv_ptr);
-        append_bnb4_gemv_l0(actx, cl, *layer.attn_gate_proj.AsNf4(), normed_ptr, attn_gate_ptr);
+        if (layer.int4_qkv_proj.valid()) {
+            append_int4_gemv_l0(actx, cl, layer.int4_qkv_proj, normed_ptr, qkv_ptr);
+            append_int4_gemv_l0(actx, cl, layer.int4_attn_gate_proj, normed_ptr, attn_gate_ptr);
+        } else {
+            append_bnb4_gemv_l0(actx, cl, *layer.qkv_proj.AsNf4(), normed_ptr, qkv_ptr);
+            append_bnb4_gemv_l0(actx, cl, *layer.attn_gate_proj.AsNf4(), normed_ptr, attn_gate_ptr);
+        }
         l0_barrier(cl);
 
         // Weightless QK norm (q_norm already folds 3.87) + optional RoPE + KV cache write.
@@ -345,7 +389,11 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         l0_barrier(cl);
 
         // o_proj + fused (post-attention norm residual + pre-FFN RMSNorm).
-        append_bnb4_gemv_l0(actx, cl, *layer.o_proj.AsNf4(), attn_out_ptr, proj_out_ptr);
+        if (layer.int4_o_proj.valid()) {
+            append_int4_gemv_l0(actx, cl, layer.int4_o_proj, attn_out_ptr, proj_out_ptr);
+        } else {
+            append_bnb4_gemv_l0(actx, cl, *layer.o_proj.AsNf4(), attn_out_ptr, proj_out_ptr);
+        }
         l0_barrier(cl);
         ops::append_muse_post_norm_residual_and_rmsnorm_bf16_l0(
             actx, cl, hidden_ptr, proj_out_ptr,
@@ -355,9 +403,17 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         l0_barrier(cl);
 
         // Fused gate_up+SwiGLU -> down_proj -> fused post-FFN norm residual (+ next norm).
-        append_bnb4_gate_up_swiglu_l0(actx, cl, *layer.gate_up_proj.AsNf4(), normed_ptr, gate_ptr, FF);
+        if (layer.int4_gate_up_proj.valid()) {
+            append_int4_gate_up_swiglu_l0(actx, cl, layer.int4_gate_up_proj, normed_ptr, gate_ptr, FF);
+        } else {
+            append_bnb4_gate_up_swiglu_l0(actx, cl, *layer.gate_up_proj.AsNf4(), normed_ptr, gate_ptr, FF);
+        }
         l0_barrier(cl);
-        append_bnb4_gemv_l0(actx, cl, *layer.down_proj.AsNf4(), gate_ptr, proj_out_ptr);
+        if (layer.int4_down_proj.valid()) {
+            append_int4_gemv_l0(actx, cl, layer.int4_down_proj, gate_ptr, proj_out_ptr);
+        } else {
+            append_bnb4_gemv_l0(actx, cl, *layer.down_proj.AsNf4(), gate_ptr, proj_out_ptr);
+        }
         l0_barrier(cl);
         if (i + 1 < l_end) {
             const auto& next_layer = layers_[static_cast<size_t>(i + 1)];

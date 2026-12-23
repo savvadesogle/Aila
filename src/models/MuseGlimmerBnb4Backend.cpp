@@ -353,13 +353,16 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         set_error("MuseGlimmerBnb4Backend: invalid model family");
         return false;
     }
-    if (!spec.is_bitsandbytes_4bit()) {
-        set_error("MuseGlimmerBnb4Backend: requires bitsandbytes NF4 weights");
-        return false;
-    }
-    if (spec.quantization.bnb_4bit_quant_type != "nf4") {
-        set_error("MuseGlimmerBnb4Backend: only nf4 quantisation is supported");
-        return false;
+    const bool is_spec_int4sym = (spec.quantization.quant_method == "aila_int4sym");
+    if (!is_spec_int4sym) {
+        if (!spec.is_bitsandbytes_4bit()) {
+            set_error("MuseGlimmerBnb4Backend: requires bitsandbytes NF4 or aila_int4sym weights");
+            return false;
+        }
+        if (spec.quantization.bnb_4bit_quant_type != "nf4") {
+            set_error("MuseGlimmerBnb4Backend: only nf4 quantisation is supported");
+            return false;
+        }
     }
     if (max_seq_len <= 0) {
         set_error("MuseGlimmerBnb4Backend: max_seq_len must be positive");
@@ -487,6 +490,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     embed_host_ = {};
     final_norm_weight_ = nullptr;
     context_ = &ctx;
+    is_int4sym_ = false;
     if (!has_explicit_policy_) {
         policy_ = aila::ExecutionPolicy::Resolve();
     }
@@ -630,6 +634,81 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         }
         return true;
     };
+    // Auto-detect Aurex INT4Sym checkpoint (U8 packed weights + BF16/F32 ".scales").
+    {
+        const std::string probe_scales = text_prefix + "layers.0.self_attn.q_proj.scales";
+        is_int4sym_ = weights.has(probe_scales) || weights.has_host(probe_scales);
+    }
+    auto load_int4sym_proj = [&](const std::string& name, MuseGlimmerLayer::Int4SymProj& dst,
+                                 int64_t expected_in, int64_t expected_out) -> bool {
+        const std::string base = name.substr(0, name.size() - std::strlen(".weight"));
+        const std::string s_name = base + ".scales";
+        ensure_uploaded(name);
+        ensure_uploaded(s_name);
+        if (!weights.has(name) || !weights.has(s_name)) {
+            set_error("Muse Glimmer INT4Sym: missing tensor " + name + " or " + s_name);
+            return false;
+        }
+        Tensor& wp = weights.get(name);
+        Tensor& sc = weights.get(s_name);
+        if (wp.dtype() != aila::DType::u8 || wp.ndim() != 2 ||
+            wp.shape(0) != expected_out || wp.shape(1) * 2 != expected_in) {
+            set_error("Muse Glimmer INT4Sym: unexpected packed weight shape/dtype for " + name);
+            return false;
+        }
+        if ((sc.dtype() != aila::DType::bf16 && sc.dtype() != aila::DType::f32) ||
+            sc.ndim() != 2 || sc.shape(0) != expected_out || sc.shape(1) <= 0 ||
+            (expected_in % sc.shape(1)) != 0) {
+            set_error("Muse Glimmer INT4Sym: unexpected scales shape/dtype for " + s_name);
+            return false;
+        }
+        dst.packed = Tensor::allocate(ctx, wp.shape(), wp.dtype());
+        ctx.queue().memcpy(dst.packed.data(), wp.data(), wp.size_bytes());
+        dst.scales = Tensor::allocate(ctx, sc.shape(), sc.dtype());
+        ctx.queue().memcpy(dst.scales.data(), sc.data(), sc.size_bytes());
+        ctx.synchronize();
+        dst.in_features = static_cast<int>(expected_in);
+        dst.out_features = static_cast<int>(expected_out);
+        dst.group_size = static_cast<int>(expected_in / sc.shape(1));
+        erase_weight(name);
+        erase_weight(s_name);
+        return true;
+    };
+    auto fuse_int4sym_rows = [&](const std::vector<MuseGlimmerLayer::Int4SymProj*>& parts,
+                                 MuseGlimmerLayer::Int4SymProj& dst) -> bool {
+        if (parts.empty()) return false;
+        int64_t total_out = 0;
+        const int in_f = parts[0]->in_features;
+        const int gs = parts[0]->group_size;
+        const auto s_dt = parts[0]->scales.dtype();
+        for (const auto* p : parts) {
+            if (!p || !p->valid() || p->in_features != in_f ||
+                p->group_size != gs || p->scales.dtype() != s_dt) {
+                set_error("Muse Glimmer INT4Sym: incompatible projections for row fusion");
+                return false;
+            }
+            total_out += p->out_features;
+        }
+        const int64_t half_k = in_f / 2;
+        const int64_t n_grp = in_f / gs;
+        dst.packed = Tensor::allocate(ctx, {total_out, half_k}, aila::DType::u8);
+        dst.scales = Tensor::allocate(ctx, {total_out, n_grp}, s_dt);
+        size_t w_off = 0, s_off = 0;
+        for (const auto* p : parts) {
+            const size_t wb = p->packed.size_bytes();
+            const size_t sb = p->scales.size_bytes();
+            ctx.queue().memcpy(static_cast<uint8_t*>(dst.packed.data()) + w_off, p->packed.data(), wb);
+            ctx.queue().memcpy(static_cast<uint8_t*>(dst.scales.data()) + s_off, p->scales.data(), sb);
+            w_off += wb;
+            s_off += sb;
+        }
+        ctx.synchronize();
+        dst.in_features = in_f;
+        dst.out_features = static_cast<int>(total_out);
+        dst.group_size = gs;
+        return true;
+    };
+
     // --- Embedding (BF16, [vocab, hidden]), first stage only ---
     const bool large_model_embed = (hidden_size_ >= 4096 || cfg.num_hidden_layers >= 48);
     const bool use_host_embed = aila::env::read_flag("AILA_MUSE_HOST_EMBED", large_model_embed);
@@ -703,6 +782,27 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             layer.ropeTheta = 0.0f;
         }
 
+        if (is_int4sym_) {
+            MuseGlimmerLayer::Int4SymProj iq, ik, iv, ig, iu;
+            if (!load_int4sym_proj(prefix + "self_attn.q_proj.weight", iq, hidden_size_, q_dim_) ||
+                !load_int4sym_proj(prefix + "self_attn.k_proj.weight", ik, hidden_size_, kv_dim_) ||
+                !load_int4sym_proj(prefix + "self_attn.v_proj.weight", iv, hidden_size_, kv_dim_) ||
+                !fuse_int4sym_rows({&iq, &ik, &iv}, layer.int4_qkv_proj) ||
+                !load_int4sym_proj(prefix + "self_attn.gate_proj.weight", layer.int4_attn_gate_proj,
+                                   hidden_size_, q_dim_) ||
+                !load_int4sym_proj(prefix + "self_attn.o_proj.weight", layer.int4_o_proj,
+                                   q_dim_, hidden_size_) ||
+                !load_int4sym_proj(prefix + "mlp.gate_proj.weight", ig, hidden_size_, ff_dim_) ||
+                !load_int4sym_proj(prefix + "mlp.up_proj.weight", iu, hidden_size_, ff_dim_) ||
+                !fuse_int4sym_rows({&ig, &iu}, layer.int4_gate_up_proj) ||
+                !load_int4sym_proj(prefix + "mlp.down_proj.weight", layer.int4_down_proj,
+                                   ff_dim_, hidden_size_)) {
+                return false;
+            }
+            ctx.synchronize();
+            continue;
+        }
+
         Projection q_proj, k_proj, v_proj;
         if (!init_quant_proj(prefix + "self_attn.q_proj.weight", q_proj, hidden_size_, q_dim_) ||
             !init_quant_proj(prefix + "self_attn.k_proj.weight", k_proj, hidden_size_, kv_dim_) ||
@@ -742,9 +842,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         erase_bnb_weight(prefix + "mlp.gate_proj.weight");
         erase_bnb_weight(prefix + "mlp.up_proj.weight");
     }
-    AILA_LOG_INFO("[MuseGlimmer] Stage %d/%d: %d decoder layers loaded [%d,%d) (nf4, %d sliding)",
+    AILA_LOG_INFO("[MuseGlimmer] Stage %d/%d: %d decoder layers loaded [%d,%d) (%s, %d sliding)",
                   stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_end - stage_l_begin,
-                  stage_l_begin, stage_l_end,
+                  stage_l_begin, stage_l_end, is_int4sym_ ? "int4sym" : "nf4",
                   [&] {
                       int sliding = 0;
                       for (int i = stage_l_begin; i < stage_l_end; ++i) {
@@ -976,7 +1076,8 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                       pp_transport_->UsesSharedContext(0) ? 1 : 0);
     }
     sessionOwner_ = std::make_shared<const SessionOwner>();
-    AILA_LOG_INFO("[MuseGlimmer] Model fully loaded and initialized (nf4)");
+    AILA_LOG_INFO("[MuseGlimmer] Model fully loaded and initialized (%s)",
+                  is_int4sym_ ? "int4sym" : "nf4");
     return true;
 }
 
@@ -1103,9 +1204,33 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     ops::rms_norm(ctx, hidden_state, *layer.input_ln_weight, cfg_.rms_norm_eps,
                   buf_.normed, rows, H);
 
+    auto forward_proj = [&](Projection& nf4_proj, MuseGlimmerLayer::Int4SymProj& i4_proj,
+                            Tensor& in, Tensor& out) {
+        if (i4_proj.valid()) {
+            const auto w_v = aurex::TensorView::make_2d(
+                i4_proj.packed.data(), i4_proj.out_features, i4_proj.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                i4_proj.scales.data(), i4_proj.out_features, i4_proj.in_features / i4_proj.group_size,
+                i4_proj.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = (rows == 1)
+                ? aurex::TensorView::make_1d(in.data(), i4_proj.in_features, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(in.data(), rows, i4_proj.in_features, aurex::DType::BF16);
+            const auto y_v = (rows == 1)
+                ? aurex::TensorView::make_1d(out.data(), i4_proj.out_features, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(out.data(), rows, i4_proj.out_features, aurex::DType::BF16);
+            if (rows <= 4) {
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, i4_proj.group_size);
+            } else {
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size);
+            }
+            return;
+        }
+        nf4_proj.Forward(ctx, linear_scratch_, in, out, rows);
+    };
+
     // 2. QKV and the attention output gate share the same normalized input.
-    layer.qkv_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.qkv, rows);
-    layer.attn_gate_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.attn_gate, rows);
+    forward_proj(layer.qkv_proj, layer.int4_qkv_proj, buf_.normed, buf_.qkv);
+    forward_proj(layer.attn_gate_proj, layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate);
 
     if (decode) {
         bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
@@ -1258,7 +1383,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
 
     // 3. o_proj + centered post-attention norm (eps = post_norm_eps) applied to
     //    the sublayer output before the residual add.
-    layer.o_proj.Forward(ctx, linear_scratch_, buf_.attn_out, buf_.proj_out, rows);
+    forward_proj(layer.o_proj, layer.int4_o_proj, buf_.attn_out, buf_.proj_out);
     ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
                             cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 
@@ -1267,8 +1392,29 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                   buf_.normed, rows, H);
 
     // 5. SwiGLU MLP: down(silu(gate(x)) * up(x)).
-    if (!layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows)) {
-        layer.gate_up_proj.Forward(ctx, linear_scratch_, buf_.normed, buf_.gate_up, rows);
+    bool swiglu_done = false;
+    if (layer.int4_gate_up_proj.valid() && rows <= 4 &&
+        layer.int4_gate_up_proj.group_size == 64 &&
+        (layer.int4_gate_up_proj.in_features % 256) == 0) {
+        const auto& gu = layer.int4_gate_up_proj;
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(gu.packed.data()), gu.out_features, gu.in_features / 2, aurex::DType::U8);
+        const auto s_v = aurex::TensorView::make_2d(
+            const_cast<void*>(gu.scales.data()), gu.out_features, gu.in_features / gu.group_size,
+            gu.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(buf_.normed.data(), gu.in_features, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(buf_.normed.data(), rows, gu.in_features, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(buf_.gate.data(), FF, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(buf_.gate.data(), rows, FF, aurex::DType::BF16);
+        aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size);
+        swiglu_done = true;
+    } else if (!layer.int4_gate_up_proj.valid()) {
+        swiglu_done = layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows);
+    }
+    if (!swiglu_done) {
+        forward_proj(layer.gate_up_proj, layer.int4_gate_up_proj, buf_.normed, buf_.gate_up);
         if (rows == 1) {
             ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
         } else {
@@ -1276,7 +1422,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, rows * FF);
         }
     }
-    layer.down_proj.Forward(ctx, linear_scratch_, buf_.gate, buf_.proj_out, rows);
+    forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
 
     // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add.
     ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_ff_ln_weight,
@@ -1943,7 +2089,7 @@ bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
     // a follower stage owns only a slice of the layer stack (its own KV), so
     // every pipeline stage declines it and the engine keeps issuing single-row
     // relayed steps. Single-device sessions still batch B=1..4.
-    return sessionOwner_ != nullptr && !is_pipeline_stage();
+    return sessionOwner_ != nullptr && !is_pipeline_stage() && !is_int4sym_;
 }
 
 Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
