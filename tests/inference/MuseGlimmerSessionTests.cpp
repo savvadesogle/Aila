@@ -6,9 +6,11 @@
 // function pointer, null in production, that lets this test compare the
 // last-token hidden state after every layer with golden.json hidden.*.
 #include "../../src/models/MuseGlimmerBnb4Backend.hpp"
+#include "../../src/memory/SessionMemory.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +48,8 @@ constexpr int kFixtureVocab = 256;
 constexpr int kFixtureHidden = 128;
 constexpr int kFixtureLayers = 8;
 constexpr int kFixtureSlidingWindow = 8;
+constexpr int kFixtureKvHeads = 2;
+constexpr int kFixtureHeadDim = 32;
 constexpr int kPrefillChunkSize = 8;     // Equals sliding_window to cross a chunk boundary.
 // Chunk sizes exercised by the chunked-prefill parity sweep. 1, 3, 5 and 13 are
 // not aligned with the sliding window 8, so every window boundary is crossed
@@ -882,6 +886,90 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
            std::to_string(parity.expectedTop1) + " vs " + std::to_string(parity.actualTop1) + ")");
     expect(parity.cosine >= kMinCosine, "Last-token logits cosine similarity fell below 0.99");
 
+    // --- Sliding-window ring pool: context beyond 2 * window wraps cleanly --
+    // The fixture window is 8 tokens so a 40-token sequence exercises several
+    // ring wraps (ring rows = min(capacity, 2 * window) = 16) in prefill,
+    // chunked prefill and decode.
+    std::cout << "[RUN] Ring wrap: 40-token context (> 2*window) prefill/chunked/decode parity"
+              << std::endl;
+    {
+        const size_t extraSteps =
+            std::min<size_t>(golden.greedyGenerated.size(), 20);
+        Tokens longPrompt = golden.promptIds;
+        longPrompt.insert(longPrompt.end(), golden.greedyGenerated.begin(),
+                          golden.greedyGenerated.begin() +
+                              static_cast<ptrdiff_t>(extraSteps));
+        expect(longPrompt.size() > 2 * static_cast<size_t>(kFixtureSlidingWindow),
+               "fixture prompt+greedy is too short to wrap the sliding ring");
+        auto single = model->CreateSession();
+        const auto singleLogits = forward(single, longPrompt, "Ring single-shot long prompt");
+
+        // Chunked prefill across the ring wrap.
+        for (int chunkSize : {7, 13, 17, 23}) {
+            auto chunked = model->CreateSession();
+            size_t begin = 0;
+            std::vector<float> logits;
+            while (begin < longPrompt.size()) {
+                const size_t end =
+                    std::min(longPrompt.size(), begin + static_cast<size_t>(chunkSize));
+                Tokens piece(longPrompt.begin() + static_cast<ptrdiff_t>(begin),
+                             longPrompt.begin() + static_cast<ptrdiff_t>(end));
+                logits = forward(chunked, piece,
+                                 "Ring chunked prefill size " + std::to_string(chunkSize));
+                begin = end;
+            }
+            const auto parity = compare_logits(logits, singleLogits);
+            std::cout << "[INFO] Ring chunked prefill chunk=" << chunkSize
+                      << " vs single-shot: max_abs_diff=" << parity.maxAbsDiff
+                      << ", cosine=" << parity.cosine << ", argmax=" << parity.actualTop1
+                      << " (single-shot " << parity.expectedTop1 << ")" << std::endl;
+            expect(parity.maxAbsDiff <= 0.05f,
+                   "Ring chunked prefill size " + std::to_string(chunkSize) +
+                       " deviates from single-shot long prompt by more than 0.05");
+            expect(parity.actualTop1 == parity.expectedTop1,
+                   "Ring chunked prefill size " + std::to_string(chunkSize) +
+                       " changed the argmax token");
+        }
+
+        // Twenty decode steps through and beyond the ring wrap; checkpoints
+        // are compared with fresh single-shot prefills of the same prefix.
+        auto sweep = model->CreateSession();
+        (void)forward(sweep, golden.promptIds, "Ring sweep prompt prefill");
+        const size_t promptLen = golden.promptIds.size();
+        for (size_t step = 0; step < extraSteps; ++step) {
+            const auto stepLogits =
+                forward(sweep, {golden.greedyGenerated[step]}, "Ring sweep decode");
+            const size_t produced = promptLen + step + 1;
+            const bool checkpoint = step == 0 || step == 7 || step == 16 ||
+                                    step + 1 == extraSteps;
+            if (!checkpoint) continue;
+            Tokens prefix(longPrompt.begin(),
+                          longPrompt.begin() + static_cast<ptrdiff_t>(produced));
+            auto fresh = model->CreateSession();
+            const auto refLogits = forward(fresh, prefix, "Ring sweep prefix prefill");
+            const auto parity = compare_logits(stepLogits, refLogits);
+            std::cout << "[INFO] Ring decode step " << (step + 1) << " (context "
+                      << produced << ") vs prefix prefill: max_abs_diff="
+                      << parity.maxAbsDiff << ", cosine=" << parity.cosine << std::endl;
+            expect(parity.maxAbsDiff <= 0.05f,
+                   "Ring decode step " + std::to_string(step + 1) +
+                       " deviates from the prefix prefill by more than 0.05");
+            if (parity.actualTop1 != parity.expectedTop1) {
+                // A decode/prefill tie inside the bf16 noise floor is
+                // acceptable when our top-1 beats the prefix top-1 by no
+                // more than the golden tie-gap threshold.
+                const float tieGap =
+                    stepLogits[static_cast<size_t>(parity.actualTop1)] -
+                    stepLogits[static_cast<size_t>(parity.expectedTop1)];
+                std::cout << "[INFO] Ring decode step " << (step + 1)
+                          << " near-tie argmax gap=" << tieGap << std::endl;
+                expect(tieGap <= kMaxTieLogitGap,
+                       "Ring decode step " + std::to_string(step + 1) +
+                           " changed the argmax token decisively");
+            }
+        }
+    }
+
     std::cout << "[RUN] Greedy decode 20 tokens against golden greedy_generated_token_ids" << std::endl;
     Tokens generated;
     std::vector<float> logits = promptLogits;
@@ -1249,6 +1337,26 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         shortRow.reset();
     }
 
+    // --- Decode latency smoke: warmup + timed single-row decode steps ---------
+    {
+        auto perfSession = prefilled(golden.promptIds, "Decode perf prefill");
+        for (int i = 0; i < 4; ++i) {
+            (void)forward(perfSession, {batchTokenA}, "Decode perf warmup");
+        }
+        constexpr int kTimedSteps = 20;
+        const auto begin = std::chrono::steady_clock::now();
+        for (int i = 0; i < kTimedSteps; ++i) {
+            (void)forward(perfSession, {i % 2 == 0 ? batchTokenA : batchTokenB},
+                          "Decode perf step");
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - begin);
+        std::cout << "[INFO] Decode perf: " << kTimedSteps << " steps, "
+                  << std::fixed << std::setprecision(3)
+                  << (elapsed.count() / kTimedSteps) << " ms/token (d2h-synced per step)"
+                  << std::endl;
+    }
+
     // --- Memory ledger ---------------------------------------------------------
     const size_t currentBytes = runtime->Memory().currentBytes;
     expect(currentBytes >= session->CacheBytes(),
@@ -1271,6 +1379,98 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     expect(workspaceResidue < kMaxWorkspaceResidueBytes,
            "Persistent workspace after releasing the session is " +
                std::to_string(workspaceResidue) + " bytes");
+
+    // --- Ring KV accounting: reservation formula matches Session::CacheBytes ---
+    std::cout << "[RUN] Ring KV accounting (capacity 64 = 8 * window)" << std::endl;
+    {
+        MuseGlimmerTextConfig ringCfg{};
+        ringCfg.num_hidden_layers = kFixtureLayers;
+        ringCfg.num_key_value_heads = kFixtureKvHeads;
+        ringCfg.head_dim = kFixtureHeadDim;
+        ringCfg.sliding_window = kFixtureSlidingWindow;
+        ringCfg.layer_types = {
+            "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+            "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"};
+        constexpr int kSmallCapacity = 64;
+        const auto reservation =
+            aila::memory::muse_glimmer_session_memory(ringCfg, kSmallCapacity);
+        const size_t ringRows = static_cast<size_t>(
+            std::min(kSmallCapacity, 2 * kFixtureSlidingWindow));
+        const size_t rowBytes = 4ull * kFixtureKvHeads * kFixtureHeadDim;  // K + V, BF16
+        const size_t expectedBytes =
+            (6ull * ringRows + 2ull * static_cast<size_t>(kSmallCapacity)) * rowBytes;
+        expect(reservation.deviceBytes == expectedBytes,
+               "muse_glimmer_session_memory ring reservation mismatch");
+        ModelOptions smallOptions = options;
+        smallOptions.maxSequenceLength = kSmallCapacity;
+        auto smallModel = LoadedModel::LoadMuseGlimmerNf4(runtime, modelDirectory, smallOptions);
+        auto smallSession = smallModel->CreateSession();
+        expect(smallSession->CacheBytes() == reservation.deviceBytes,
+               "Session::CacheBytes differs from muse_glimmer_session_memory (ring accounting)");
+        expect(smallModel->SessionReservationBytes() == reservation.deviceBytes,
+               "LoadedModel reservation differs from muse_glimmer_session_memory (ring accounting)");
+        std::cout << "[INFO] Ring accounting: capacity=" << kSmallCapacity
+                  << " ring_rows=" << ringRows << " reservation=" << reservation.deviceBytes
+                  << " session cache=" << smallSession->CacheBytes() << std::endl;
+        smallSession.reset();
+        smallModel.reset();
+    }
+
+    // --- Context ceiling lifted: a 65536-token session fits the ring pool ----
+    std::cout << "[RUN] Ring pool lifts the 32768 context ceiling (65536)" << std::endl;
+    {
+        std::error_code error;
+        const auto source = std::filesystem::path(modelDirectory);
+        const auto tempDir = std::filesystem::temp_directory_path(error) /
+                             "aila_muse_glimmer_ring_65536";
+        if (error) throw std::runtime_error("No temp directory for the 65536 fixture copy");
+        std::filesystem::remove_all(tempDir, error);
+        std::filesystem::create_directories(tempDir, error);
+        expect(!error, "Could not create the 65536 fixture copy directory");
+        for (const auto& entry : std::filesystem::directory_iterator(source)) {
+            if (!entry.is_regular_file()) continue;
+            std::filesystem::copy_file(entry.path(), tempDir / entry.path().filename(),
+                                       std::filesystem::copy_options::overwrite_existing, error);
+            expect(!error, "Could not copy fixture file " +
+                               entry.path().filename().string());
+        }
+        const auto configPath = tempDir / "config.json";
+        std::ifstream input(configPath, std::ios::binary);
+        std::ostringstream configBuffer;
+        configBuffer << input.rdbuf();
+        std::string configText = configBuffer.str();
+        const std::string key = "\"max_position_embeddings\": 1024";
+        const size_t pos = configText.find(key);
+        expect(pos != std::string::npos,
+               "Fixture config.json has no expected max_position_embeddings line to patch");
+        configText.replace(pos, key.size(), "\"max_position_embeddings\": 65536");
+        {
+            std::ofstream output(configPath, std::ios::binary | std::ios::trunc);
+            output << configText;
+            expect(static_cast<bool>(output), "Could not write the patched 65536 config.json");
+        }
+        ModelOptions bigOptions = options;
+        bigOptions.maxSequenceLength = 65536;
+        bigOptions.maxSessions = 2;
+        auto bigModel = LoadedModel::LoadMuseGlimmerNf4(runtime, tempDir.string(), bigOptions);
+        expect(bigModel->MaxSequenceLength() == 65536,
+               "65536 context was clamped or rejected by the lifted ceiling");
+        auto bigSession = bigModel->CreateSession();
+        const size_t expectedBytes =
+            (6ull * static_cast<size_t>(2 * kFixtureSlidingWindow) +
+             2ull * 65536ull) *
+            4ull * kFixtureKvHeads * kFixtureHeadDim;
+        expect(bigSession->CacheBytes() == expectedBytes,
+               "65536 session cache size does not match the ring accounting");
+        expect(bigModel->SessionReservationBytes() == expectedBytes,
+               "65536 reservation does not match the ring accounting");
+        std::cout << "[INFO] 65536 context accepted: max_seq=" << bigModel->MaxSequenceLength()
+                  << " session cache=" << bigSession->CacheBytes()
+                  << " bytes (sliding ring + full pool)" << std::endl;
+        bigSession.reset();
+        bigModel.reset();
+        std::filesystem::remove_all(tempDir, error);
+    }
 }
 
 std::string environment_value(const char* name) {

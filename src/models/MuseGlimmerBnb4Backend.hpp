@@ -88,13 +88,17 @@ public:
     using PipelineStageConfig = aila::pp::PipelineStageConfig;
     using StageWorker = aila::pp::StageWorker;
 
-    // Full-context BF16 KV costs 2 (K+V) * 2 kv_heads * 128 head_dim * 2 bytes
-    // = 1024 B per layer per token; 52 layers => 53 248 B per token, i.e. a
-    // 32768-token context reserves ~1.74 GB of KV per Session before any
-    // scratch. The sliding-window ring KV cache for the 39 sliding layers that
-    // would make longer contexts affordable is planned for W5, so contexts
-    // above this ceiling are rejected at load and session creation.
-    static constexpr int kMaxContextTokens = 32768;
+    // Sliding-window ring KV pool: the 39 sliding_attention layers keep only a
+    // ring of min(capacity, 2 * sliding_window) rows per layer (one window is
+    // the live attention set; the second window preserves the rows a Truncate
+    // rewind of up to one window needs), while the 13 full_attention (NoPE)
+    // layers keep the full [0, capacity) pool. Per-token cost for long
+    // contexts is therefore 13 * 1024 B = 13 312 B/token plus a fixed
+    // 39 * 1024 B * 2 * 2048 B ring (about 164 MB) instead of 53 248 B/token.
+    // The ceiling matches the model's default max_position_embeddings; larger
+    // requests are rejected at load/session creation and the device budget is
+    // checked before any session allocation.
+    static constexpr int kMaxContextTokens = 1048576;
 
     // Session resources are independent; the backend's projections, scratch
     // and logits remain one execution slot. Callers serialize all operations,
@@ -108,8 +112,8 @@ public:
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const { return cache_.current_length(); }
-        int Capacity() const { return cache_.max_length(); }
+        int CurrentLength() const { return currentLen_; }
+        int Capacity() const { return capacity_; }
         // KV bytes owned by this stage (used by the per-stage memory reservation).
         std::size_t CacheBytes() const { return cacheBytes_; }
         // Own + follower-stage cache bytes (head sessions only).
@@ -117,12 +121,33 @@ public:
 
     private:
         friend class MuseGlimmerBnb4Backend;
+        // One layer's BF16 K/V pool. Full layers are [kv_heads, capacity,
+        // head_dim]; sliding layers are either the same linear layout when
+        // capacity <= 2 * sliding_window (no wrap possible) or a ring of
+        // [kv_heads, 2 * sliding_window, head_dim] rows addressed by
+        // pos % rows. `ring` marks the wrapped layout.
+        struct KvLayer {
+            Tensor k;
+            Tensor v;
+            int rows = 0;
+            int window = 0;
+            bool ring = false;
+        };
         Session(Context& ctx, const MuseGlimmerTextConfig& config, int capacity,
-                int cacheLayerCount, std::shared_ptr<const SessionOwner> owner);
+                int cacheLayerCount, int layerBegin,
+                std::shared_ptr<const SessionOwner> owner);
+
+        KvLayer& kv(std::size_t localIndex) { return kvLayers_[localIndex]; }
+        const KvLayer& kv(std::size_t localIndex) const { return kvLayers_[localIndex]; }
+        void advance(int count) { currentLen_ += count; }
+        void reset() { currentLen_ = 0; }
+        void truncate(int length) { currentLen_ = length; }
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
-        KVCache cache_;
+        std::vector<KvLayer> kvLayers_;
+        int capacity_ = 0;
+        int currentLen_ = 0;
         int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
         // Follower-stage sessions created by the pipeline head (one per peer).
@@ -241,6 +266,11 @@ private:
         // never the whole context.
         Tensor k_full;        // [kv_cap, kv_dim] bf16
         Tensor v_full;        // [kv_cap, kv_dim] bf16
+        // Sliding-window ring decode gather: visible keys/values
+        // [kv_heads, window, head_dim] ordered oldest -> newest, passed to
+        // attention_decode as a contiguous cache.
+        Tensor k_ring;        // [kv_heads, ring_cap, head_dim] bf16
+        Tensor v_ring;        // [kv_heads, ring_cap, head_dim] bf16
         // attention_decode and attention_prefill_masked both ignore their
         // scores_buf argument today (the mask / causal flag drives softmax), so
         // one element keeps the contract without a per-head score matrix.
@@ -263,6 +293,9 @@ private:
     void apply_logits_epilogue(Context& ctx, int rows);
     void ensure_runtime_buffers(Context& ctx, int seq_len);
     void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
+    // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
+    // head_dim] per K/V (rows = sliding_window).
+    void ensure_ring_scratch(Context& ctx, int rows);
     void capture_debug_hidden(Context& ctx, const char* label, int index,
                               const void* data, size_t count);
 
@@ -297,6 +330,7 @@ private:
     int mask_q_capacity_ = 0;
     int mask_kv_capacity_ = 0;
     int kv_full_capacity_ = 0;
+    int ring_scratch_rows_ = 0;
 
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;

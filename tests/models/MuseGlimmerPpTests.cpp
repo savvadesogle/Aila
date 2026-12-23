@@ -315,13 +315,22 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
     std::cout << "[PPTest] PP Reset/Truncate state operations consistent across stages\n";
     session->Reset();
 
-    // Per-stage session accounting: stage 0 owns 4 of the 8 layers.
+    // Per-stage session accounting: stage 0 owns 4 of the 8 layers (3 sliding
+    // + 1 full on the fixture pattern [S,S,S,F]x2).
     const std::size_t capacity = static_cast<std::size_t>(model->MaxSequenceLength());
-    // muse_glimmer_session_memory starts from 4 (K and V, each BF16).
+    // Fixture sliding_window=8: sliding layers keep min(capacity, 2*window)=16
+    // ring rows (window + one rewind window), full layers keep capacity.
+    constexpr std::size_t kFixtureWindow = 8;
+    const std::size_t ringRows = std::min(capacity, 2 * kFixtureWindow);
+    const std::size_t stageLayers = static_cast<std::size_t>(golden.numLayers / 2);
+    const std::size_t stageFull = stageLayers / 4;
+    const std::size_t stageSliding = stageLayers - stageFull;
+    // K and V, each BF16 (4 bytes per element-pair per kv head / head dim).
+    const std::size_t bytesPerRow =
+        4ull * static_cast<std::size_t>(golden.kvHeads) *
+        static_cast<std::size_t>(golden.headDim);
     const std::size_t expectedStageBytes =
-        4ull * static_cast<std::size_t>(golden.numLayers / 2) *
-        static_cast<std::size_t>(golden.kvHeads) * static_cast<std::size_t>(golden.headDim) *
-        capacity;
+        (stageSliding * ringRows + stageFull * capacity) * bytesPerRow;
     std::cout << "[PPTest] PP reservation=" << model->SessionReservationBytes()
               << " expected per-stage=" << expectedStageBytes
               << " session cache=" << session->CacheBytes()

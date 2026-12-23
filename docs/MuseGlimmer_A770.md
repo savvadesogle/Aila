@@ -17,7 +17,15 @@ Numeric behaviour differs from an fp32 reference by design: residual adds round 
 ## Memory Budget (Arc A770 16 GB)
 
 - **Weights**: roughly **13 GiB** for the NF4 text stack plus **5.4 GB** for the BF16 embedding / `lm_head`. That already exceeds the 16 GB of a single A770, which is why **one A770 is not sufficient** for Muse Glimmer 1.5-30B even after the ViT is released; serving the real model needs pipeline parallelism (`PP=2`) across a pair of GPUs.
-- **KV cache**: the current session keeps a full-context BF16 K/V pool for all 52 layers (`4 B × 52 layers × 2 KV heads × 128 head_dim = 53,248 B/token`), so a `32768`-token session reserves about **1.74 GB** of KV before scratch. A sliding-window ring cache for the 39 sliding layers (which would make longer contexts affordable) is planned for a later round; until then **context is capped at `32768` tokens** and longer requests are rejected at load/session creation.
+- **KV cache**: shared sessions use **BF16 KV** for 52 layers (`2 KV heads × 128 head_dim × 4 B = 1024 B/token/layer`). The 13 `full_attention` (NoPE) layers keep the full `[0, capacity)` context; the 39 `sliding_attention` layers (`window 2048`) keep a **ring of `min(capacity, 2 × 2048)` rows per layer** (one live window plus one rewind window so `Truncate` up to one window replays bit-identically), instead of the full pool. Session KV bytes are therefore:
+
+  | Context (`capacity`) | 13 full layers | 39 sliding ring layers (`2 × 2048` rows) | Total KV |
+  |---|---|---|---|
+  | 8 192 | 109.1 MB | 163.6 MB | 272.6 MB |
+  | 32 768 | 436.2 MB | 163.6 MB | 599.8 MB |
+  | 131 072 | 1 744.8 MB | 163.6 MB | 1 908.4 MB |
+
+  The former full pool cost `53 248 B/token` (1.74 GB at 32 768, ~7.0 GB at 131 072). `muse_glimmer_session_memory` (in `src/memory/SessionMemory.hpp`) computes this per owned layer range; the model ceiling is now `1048576` tokens (`kMaxContextTokens`, matching the model `max_position_embeddings`), with 32-bit KV element-index and `max_position_embeddings` checks at load and the device reservation checked before session allocation. Sliding layers write K/V at ring slot `pos % rows` (prefill chunks overwrite only the newest `min(rows, ring_rows)` positions; the fused decode prep writes the ring slot while keeping the RoPE position at `pos`), and decode gathers the `min(pos+1, window)` visible rows oldest→newest into a dense scratch passed to `attention_decode`; prefill keeps the masked-gather slice `[q - window + 1, q]` built from ring prefix plus current chunk. The extra `window` rows keep the gathered scratch bit-identical to the former full-cache `tail_start` window decode path. A `Truncate` rewind deeper than one window is rejected with an explicit error instead of silently attending stale ring rows (use `Reset()` to re-prefill); `Truncate(0)` and rewinds up to `sliding_window` tokens are supported.
 - **KV type**: Muse Glimmer shared sessions support **BF16 KV only**; INT8/quantized KV is rejected at load.
 
 ## Runtime Integration (W2)
@@ -33,8 +41,7 @@ Numeric behaviour differs from an fp32 reference by design: residual adds round 
 ## Limits
 
 - **Text only**: vision tower weights are released, the projection adapter is not wired, and `muse_glimmer_nf4` does not advertise vision.
-- **Full KV pool / `32768` context ceiling** until the SWA ring cache lands for the 39 sliding layers.
-- **BF16-only KV** (quantized KV rejected).
+- **BF16-only KV** (quantized KV rejected). Sliding layers keep a ring of `2 × sliding_window` rows; `Truncate` rewinds deeper than one window require `Reset()` and re-prefill.
 - **Pipeline parallelism, PD disaggregation and DFlash 2 are not wired** for Muse (`--pp-devices` / PD rejected; DFlash 2 draft loading stays Qwen4Exp / Qwen3.5 only). Running the real 30B model on Aila therefore awaits Muse `PP` support; the dense backend also does not use the Aurex decode graph.
 
 ## Verification (Tiny Fixture)

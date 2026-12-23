@@ -1,4 +1,6 @@
 #include "MuseGlimmerBnb4Backend.hpp"
+#include "../memory/SessionMemory.hpp"
+#include "../ops/AttentionOps.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
@@ -6,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 
@@ -45,6 +48,90 @@ void gather_kv_from_cache(Context& ctx, Tensor& dst, const Tensor& cache,
             dst_ptr[e] = cache_ptr[static_cast<size_t>(h) * max_seq_len * head_dim +
                                    static_cast<size_t>(slice_start + j) * head_dim + d];
         });
+}
+
+// Copies rows [rows, kv_dim] of a per-chunk K/V buffer into a token-major
+// slice [slice_len, kv_dim] at row row_offset. Sliding-window prefill uses it
+// to append the current chunk after the prefix gathered from the ring.
+void copy_rows_into_slice(Context& ctx, const Tensor& src, Tensor& slice,
+                          int row_offset, int rows, int kv_dim) {
+    const bf16* src_ptr = static_cast<const bf16*>(src.data());
+    bf16* dst_ptr = static_cast<bf16*>(slice.data()) +
+                    static_cast<size_t>(row_offset) * kv_dim;
+    const size_t count = static_cast<size_t>(rows) * kv_dim;
+    ctx.queue().parallel_for(sycl::range<1>(count), [=](sycl::id<1> idx) {
+        dst_ptr[idx[0]] = src_ptr[idx[0]];
+    });
+}
+
+// Writes chunk rows [rows, kv_heads * head_dim] into a sliding-window ring
+// [kv_heads, ring_rows, head_dim] at slot (start_pos + row) % ring_rows.
+// Only the newest min(rows, ring_rows) rows are stored: when one chunk spans
+// the whole ring, earlier rows share slots with later ones and must not race
+// in the same parallel_for.
+void ring_store_rows(Context& ctx, const Tensor& src, Tensor& ring,
+                     int rows, int start_pos, int kv_heads, int head_dim,
+                     int ring_rows) {
+    const bf16* src_ptr = static_cast<const bf16*>(src.data());
+    bf16* ring_ptr = static_cast<bf16*>(ring.data());
+    const int kv_dim = kv_heads * head_dim;
+    const int store_rows = std::min(rows, ring_rows);
+    const int first_row = rows - store_rows;
+    const size_t count = static_cast<size_t>(store_rows) * kv_dim;
+    ctx.queue().parallel_for(sycl::range<1>(count), [=](sycl::id<1> idx) {
+        const int e = static_cast<int>(idx[0]);
+        const int d = e % head_dim;
+        const int h = (e / head_dim) % kv_heads;
+        const int r = e / kv_dim;  // 0 .. store_rows - 1
+        const int row = first_row + r;
+        const int slot = (start_pos + row) % ring_rows;
+        ring_ptr[(static_cast<size_t>(h) * ring_rows + slot) * head_dim + d] =
+            src_ptr[static_cast<size_t>(row) * kv_dim + h * head_dim + d];
+    });
+}
+
+// Gathers ring positions [first_pos, first_pos + count) in ascending order
+// into a token-major [count, kv_heads * head_dim] slice (prefill prefix).
+void ring_gather_prefix(Context& ctx, Tensor& slice, const Tensor& ring,
+                        int first_pos, int count, int kv_heads, int head_dim,
+                        int ring_rows) {
+    const bf16* ring_ptr = static_cast<const bf16*>(ring.data());
+    bf16* dst_ptr = static_cast<bf16*>(slice.data());
+    const int kv_dim = kv_heads * head_dim;
+    const size_t total = static_cast<size_t>(count) * kv_dim;
+    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const int e = static_cast<int>(idx[0]);
+        const int d = e % head_dim;
+        const int h = (e / head_dim) % kv_heads;
+        const int j = e / kv_dim;
+        const int slot = (first_pos + j) % ring_rows;
+        dst_ptr[e] =
+            ring_ptr[(static_cast<size_t>(h) * ring_rows + slot) * head_dim + d];
+    });
+}
+
+// Gathers the visible decode rows from a ring into a dense head-major
+// [kv_heads, scratch_rows, head_dim] cache starting at row dst_row_offset,
+// ordered oldest to newest. attention_decode then reads rows
+// [dst_row_offset, dst_row_offset + vis) through its tail_start path, which
+// keeps the same baseline kernel as the former full-cache decode window.
+void ring_gather_decode(Context& ctx, Tensor& dst, const Tensor& ring,
+                        int first_pos, int vis, int scratch_rows,
+                        int dst_row_offset, int kv_heads, int head_dim,
+                        int ring_rows) {
+    const bf16* ring_ptr = static_cast<const bf16*>(ring.data());
+    bf16* dst_ptr = static_cast<bf16*>(dst.data());
+    const size_t total = static_cast<size_t>(kv_heads) * vis * head_dim;
+    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const int e = static_cast<int>(idx[0]);
+        const int d = e % head_dim;
+        const int h = (e / head_dim) % kv_heads;
+        const int j = e / (kv_heads * head_dim);
+        const int slot = (first_pos + j) % ring_rows;
+        dst_ptr[(static_cast<size_t>(h) * scratch_rows + dst_row_offset + j) *
+                    head_dim + d] =
+            ring_ptr[(static_cast<size_t>(h) * ring_rows + slot) * head_dim + d];
+    });
 }
 
 // Additive f32 mask for a sliding_attention chunk over the KV slice that starts
@@ -94,21 +181,56 @@ MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
                                          const MuseGlimmerTextConfig& config,
                                          int capacity,
                                          int cacheLayerCount,
+                                         int layerBegin,
                                          std::shared_ptr<const SessionOwner> owner)
     : context_(&ctx), owner_(std::move(owner)),
-      cacheLayerCount_(std::max(1, cacheLayerCount)) {
-    // KVCache is typed on Qwen3Config; only the three KV geometry fields are
-    // read by init_with_quantized. Muse Glimmer sessions always use BF16 KV.
-    Qwen3Config kv_config{};
-    // Each pipeline stage owns KV only for its layers (local indices).
-    kv_config.num_hidden_layers = cacheLayerCount_;
-    kv_config.num_key_value_heads = config.num_key_value_heads;
-    kv_config.head_dim = config.head_dim;
-    cache_.init_with_quantized(ctx, kv_config, capacity, /*quantized=*/false);
+      capacity_(capacity), cacheLayerCount_(std::max(1, cacheLayerCount)) {
+    // Sliding-window layers keep a ring of min(capacity, 2 * window) rows
+    // (window live set + one rewind window for Truncate replay); full layers
+    // keep [0, capacity). All caches are BF16 KV.
+    kvLayers_.reserve(static_cast<size_t>(cacheLayerCount_));
+    size_t fullBytes = 0;
+    size_t ringBytes = 0;
+    int slidingLayers = 0;
     for (int i = 0; i < cacheLayerCount_; ++i) {
-        cacheBytes_ += cache_.k_cache(i).size_bytes();
-        cacheBytes_ += cache_.v_cache(i).size_bytes();
+        const int globalLayer = layerBegin + i;
+        const bool sliding =
+            config.sliding_window > 0 && config.is_sliding_layer(globalLayer);
+        KvLayer layer;
+        layer.rows = aila::memory::muse_glimmer_layer_kv_rows(config, capacity, globalLayer);
+        layer.window = sliding ? config.sliding_window : 0;
+        layer.ring = sliding && layer.rows < capacity;
+        layer.k = Tensor::allocate(
+            ctx,
+            {static_cast<int64_t>(config.num_key_value_heads),
+             static_cast<int64_t>(layer.rows),
+             static_cast<int64_t>(config.head_dim)},
+            aila::DType::bf16);
+        layer.v = Tensor::allocate(
+            ctx,
+            {static_cast<int64_t>(config.num_key_value_heads),
+             static_cast<int64_t>(layer.rows),
+             static_cast<int64_t>(config.head_dim)},
+            aila::DType::bf16);
+        const size_t layerBytes =
+            layer.k.size_bytes() + layer.v.size_bytes();
+        cacheBytes_ += layerBytes;
+        if (layer.ring) {
+            ringBytes += layerBytes;
+            ++slidingLayers;
+        } else {
+            fullBytes += layerBytes;
+        }
+        kvLayers_.push_back(std::move(layer));
     }
+    AILA_LOG_INFO(
+        "[MuseGlimmer] KV pool: %d layers (full=%d, sliding_ring=%d), "
+        "capacity=%d, window=%d: full=%.2f MiB + ring=%.2f MiB = %.2f MiB",
+        cacheLayerCount_, cacheLayerCount_ - slidingLayers, slidingLayers,
+        capacity, config.sliding_window,
+        static_cast<double>(fullBytes) / (1024.0 * 1024.0),
+        static_cast<double>(ringBytes) / (1024.0 * 1024.0),
+        static_cast<double>(cacheBytes_) / (1024.0 * 1024.0));
 }
 
 std::size_t MuseGlimmerBnb4Backend::Session::TotalCacheBytes() const {
@@ -158,12 +280,11 @@ MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::CreateSession: loaded context limit " +
             std::to_string(max_seq_len_) + " exceeds the supported ceiling of " +
-            std::to_string(kMaxContextTokens) +
-            " tokens (full-context BF16 KV, 53248 B/token; the sliding-window ring "
-            "KV cache is planned for W5)");
+            std::to_string(kMaxContextTokens) + " tokens");
     }
     auto session = std::unique_ptr<Session>(
-        new Session(ctx, cfg_, max_seq_len_, stage_layer_count(), sessionOwner_));
+        new Session(ctx, cfg_, max_seq_len_, stage_layer_count(),
+                    stage_layer_begin(), sessionOwner_));
     if (is_pipeline_head()) {
         session->peer_sessions_.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
@@ -215,14 +336,36 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     if (max_seq_len > kMaxContextTokens) {
         set_error("MuseGlimmerBnb4Backend: max_sequence_length " +
                   std::to_string(max_seq_len) + " exceeds the supported ceiling of " +
-                  std::to_string(kMaxContextTokens) +
-                  " tokens; full-context BF16 KV costs 53248 B/token and the "
-                  "sliding-window ring KV cache for the 39 sliding layers is "
-                  "planned for W5");
+                  std::to_string(kMaxContextTokens) + " tokens");
         return false;
     }
 
     const MuseGlimmerTextConfig& cfg = spec.muse_glimmer_text;
+    if (cfg.max_position_embeddings > 0 &&
+        max_seq_len > cfg.max_position_embeddings) {
+        set_error("MuseGlimmerBnb4Backend: max_sequence_length " +
+                  std::to_string(max_seq_len) +
+                  " exceeds the model max_position_embeddings " +
+                  std::to_string(cfg.max_position_embeddings));
+        return false;
+    }
+    // Kernel cache row addressing is 32-bit: keep the worst-case KV element
+    // index (all kv heads over the full capacity) inside int32.
+    {
+        const int64_t kvElems = static_cast<int64_t>(cfg.num_key_value_heads) *
+                                static_cast<int64_t>(max_seq_len) *
+                                static_cast<int64_t>(cfg.head_dim);
+        if (kvElems > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+            set_error("MuseGlimmerBnb4Backend: KV cache geometry exceeds 32-bit "
+                      "element addressing at max_sequence_length " +
+                      std::to_string(max_seq_len));
+            return false;
+        }
+    }
+    if (cfg.sliding_window < 0) {
+        set_error("MuseGlimmerBnb4Backend: sliding_window must be non-negative");
+        return false;
+    }
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
         cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
         cfg.head_dim <= 0 || cfg.vocab_size <= 0 ||
@@ -288,6 +431,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     mask_q_capacity_ = 0;
     mask_kv_capacity_ = 0;
     kv_full_capacity_ = 0;
+    ring_scratch_rows_ = 0;
     embed_weight_ = nullptr;
     final_norm_weight_ = nullptr;
     context_ = &ctx;
@@ -740,14 +884,33 @@ void MuseGlimmerBnb4Backend::ensure_prefill_workspace(Context& ctx, int q_len,
                   mask_q_capacity_, mask_kv_capacity_, kv_full_capacity_);
 }
 
+void MuseGlimmerBnb4Backend::ensure_ring_scratch(Context& ctx, int rows) {
+    if (rows <= 0 || rows <= ring_scratch_rows_) return;
+    if (buf_.k_ring.valid() || buf_.v_ring.valid()) ctx.synchronize();
+    buf_.k_ring = Tensor::allocate(
+        ctx, {static_cast<int64_t>(cfg_.num_key_value_heads),
+              static_cast<int64_t>(rows),
+              static_cast<int64_t>(cfg_.head_dim)});
+    buf_.v_ring = Tensor::allocate(
+        ctx, {static_cast<int64_t>(cfg_.num_key_value_heads),
+              static_cast<int64_t>(rows),
+              static_cast<int64_t>(cfg_.head_dim)});
+    ring_scratch_rows_ = rows;
+}
+
 void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer,
                                            int layerIndex, Session& session,
                                            int start_pos, int rows, bool decode) {
     // KV tensors are indexed by the stage-local layer order.
     const int cacheIndex = layerIndex - stage_layer_begin();
-    Tensor& k_cache = session.cache_.k_cache(cacheIndex);
-    Tensor& v_cache = session.cache_.v_cache(cacheIndex);
-    const int cacheCapacity = session.cache_.max_length();
+    Session::KvLayer& kvLayer = session.kv(static_cast<std::size_t>(cacheIndex));
+    Tensor& k_cache = kvLayer.k;
+    Tensor& v_cache = kvLayer.v;
+    // Non-ring layers are plain [capacity] linear caches; ring sliding layers
+    // use a matching 2 * window row stride.
+    const int cacheCapacity = kvLayer.rows;
+    const bool ringLayer = kvLayer.ring;
+    const int window = kvLayer.window;
     const int H = hidden_size_;
     const int headDim = cfg_.head_dim;
     const int nHeads = cfg_.num_attention_heads;
@@ -771,19 +934,50 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         // Weightless QK-norm + RoPE (theta == 0 keeps the NoPE layers unrotated)
         // + KV cache write. The Q rotation is linear, so scaling Q afterwards by
         // qk_scale_factor matches the reference order; K is not scaled.
-        ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
-                                        *layer.q_norm_weight, *layer.k_norm_weight,
-                                        k_cache, v_cache, start_pos,
-                                        nHeads, nKv, headDim, cfg_.rms_norm_eps,
-                                        headDim, layer.ropeTheta, /*interleaved=*/false);
-        ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
-        const ops::DecodeAttnWindow window{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
-        // gate_buf applies sigmoid(gate) to every head before o_proj.
-        ops::attention_decode(ctx, q_view, k_cache, v_cache, buf_.attn_out,
-                              buf_.scores_placeholder, nHeads, nKv, headDim,
-                              start_pos + 1, /*exact_partials_buf=*/nullptr,
-                              /*gate_buf=*/&buf_.attn_gate,
-                              nullptr, 0, nullptr, 0, nullptr, nullptr, &window);
+        if (ringLayer) {
+            const int ringRows = kvLayer.rows;
+            const int slot = start_pos % ringRows;
+            ops::decode_prepare_qkv_partial_ring(
+                ctx, q_view, k_view, v_view, *layer.q_norm_weight,
+                *layer.k_norm_weight, k_cache, v_cache, start_pos, slot,
+                nHeads, nKv, headDim, cfg_.rms_norm_eps, headDim,
+                layer.ropeTheta);
+            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+            // Visible keys are the last min(pos + 1, window) tokens; gather
+            // them oldest -> newest into a dense cache and attend through the
+            // same tail_start window path the full-cache decode used. Row
+            // offset `window` keeps tail_start > 0, so attention_decode stays
+            // on the baseline kernel (bit-identical to the old window path)
+            // instead of its tail_start == 0 Aurex fast path.
+            const int vis = std::min(start_pos + 1, window);
+            ensure_ring_scratch(ctx, 2 * window);
+            const int firstPos = start_pos + 1 - vis;
+            ring_gather_decode(ctx, buf_.k_ring, k_cache, firstPos, vis,
+                               2 * window, window, nKv, headDim, ringRows);
+            ring_gather_decode(ctx, buf_.v_ring, v_cache, firstPos, vis,
+                               2 * window, window, nKv, headDim, ringRows);
+            const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
+            ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
+                                  buf_.attn_out, buf_.scores_placeholder, nHeads,
+                                  nKv, headDim, window + vis,
+                                  /*exact_partials_buf=*/nullptr,
+                                  /*gate_buf=*/&buf_.attn_gate, nullptr, 0, nullptr,
+                                  0, nullptr, nullptr, &ringWindow);
+        } else {
+            ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
+                                            *layer.q_norm_weight, *layer.k_norm_weight,
+                                            k_cache, v_cache, start_pos,
+                                            nHeads, nKv, headDim, cfg_.rms_norm_eps,
+                                            headDim, layer.ropeTheta, /*interleaved=*/false);
+            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+            const ops::DecodeAttnWindow windowSpec{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
+            // gate_buf applies sigmoid(gate) to every head before o_proj.
+            ops::attention_decode(ctx, q_view, k_cache, v_cache, buf_.attn_out,
+                                  buf_.scores_placeholder, nHeads, nKv, headDim,
+                                  start_pos + 1, /*exact_partials_buf=*/nullptr,
+                                  /*gate_buf=*/&buf_.attn_gate,
+                                  nullptr, 0, nullptr, 0, nullptr, nullptr, &windowSpec);
+        }
     } else {
         ops::split_qkv(ctx, buf_.qkv, buf_.q, buf_.k, buf_.v, rows, q_dim_, kv_dim_);
         ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps,
@@ -793,39 +987,90 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
                                 headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
         ops::scale_inplace(ctx, buf_.q, cfg_.qk_scale_factor, rows * q_dim_);
-        ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
-        ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
 
         const int kv_len = start_pos + rows;
-        if (!layer.sliding || kv_len <= cfg_.sliding_window) {
-            // Pure causal attention over the cache we just wrote.
-            ops::attention_prefill_cached(ctx, buf_.q, k_cache, v_cache, buf_.attn_out,
-                                          buf_.scores_placeholder, rows, start_pos,
-                                          nHeads, nKv, headDim, cacheCapacity,
-                                          &buf_.attn_gate);
+        if (ringLayer) {
+            const int ringRows = kvLayer.rows;
+            if (kv_len <= window) {
+                // No ring wrap yet (positions < window < ringRows): the first
+                // rows of the ring are the linear prefix.
+                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ops::attention_prefill_cached(ctx, buf_.q, k_cache, v_cache,
+                                              buf_.attn_out, buf_.scores_placeholder,
+                                              rows, start_pos, nHeads, nKv, headDim,
+                                              ringRows, &buf_.attn_gate);
+            } else {
+                // Sliding window over the ring: the visible KV slice is the
+                // ring prefix [slice_start, start_pos) followed by this chunk's
+                // K/V. Gather the prefix before the chunk write can overwrite
+                // those ring slots.
+                const int slice_start = std::max(0, start_pos - window + 1);
+                const int prefix_len = start_pos - slice_start;
+                const int slice_len = kv_len - slice_start;
+                Tensor k_slice = Tensor::view(ctx, buf_.k_full.data(),
+                                              {slice_len, static_cast<int64_t>(kv_dim_)});
+                Tensor v_slice = Tensor::view(ctx, buf_.v_full.data(),
+                                              {slice_len, static_cast<int64_t>(kv_dim_)});
+                Tensor mask_view = Tensor::view(ctx, buf_.mask.data(),
+                                                {rows, static_cast<int64_t>(slice_len)},
+                                                aila::DType::f32);
+                if (prefix_len > 0) {
+                    ring_gather_prefix(ctx, k_slice, k_cache, slice_start, prefix_len,
+                                       nKv, headDim, ringRows);
+                    ring_gather_prefix(ctx, v_slice, v_cache, slice_start, prefix_len,
+                                       nKv, headDim, ringRows);
+                }
+                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                copy_rows_into_slice(ctx, buf_.k, k_slice, prefix_len, rows, kv_dim_);
+                copy_rows_into_slice(ctx, buf_.v, v_slice, prefix_len, rows, kv_dim_);
+                fill_sliding_mask(ctx, mask_view, rows, slice_len, start_pos,
+                                  slice_start, window);
+                const float attnScale = 1.0f / std::sqrt(static_cast<float>(headDim));
+                ops::attention_prefill_masked(ctx, buf_.q, k_slice, v_slice, mask_view,
+                                              buf_.attn_out, buf_.scores_placeholder,
+                                              rows, slice_len, nHeads, nKv, headDim,
+                                              attnScale, &buf_.attn_gate);
+            }
         } else {
-            // Sliding window: only the tail slice [q - window + 1, q] is visible,
-            // so the mask and the gathered KV span at most window + rows keys.
-            const int slice_start = std::max(0, start_pos - cfg_.sliding_window + 1);
-            const int slice_len = kv_len - slice_start;
-            Tensor k_slice = Tensor::view(ctx, buf_.k_full.data(),
-                                          {slice_len, static_cast<int64_t>(kv_dim_)});
-            Tensor v_slice = Tensor::view(ctx, buf_.v_full.data(),
-                                          {slice_len, static_cast<int64_t>(kv_dim_)});
-            Tensor mask_view = Tensor::view(ctx, buf_.mask.data(),
-                                            {rows, static_cast<int64_t>(slice_len)},
-                                            aila::DType::f32);
-            gather_kv_from_cache(ctx, k_slice, k_cache, slice_start, slice_len,
-                                 nKv, headDim, cacheCapacity);
-            gather_kv_from_cache(ctx, v_slice, v_cache, slice_start, slice_len,
-                                 nKv, headDim, cacheCapacity);
-            fill_sliding_mask(ctx, mask_view, rows, slice_len, start_pos,
-                              slice_start, cfg_.sliding_window);
-            const float attnScale = 1.0f / std::sqrt(static_cast<float>(headDim));
-            ops::attention_prefill_masked(ctx, buf_.q, k_slice, v_slice, mask_view,
-                                          buf_.attn_out, buf_.scores_placeholder,
-                                          rows, slice_len, nHeads, nKv, headDim,
-                                          attnScale, &buf_.attn_gate);
+            ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+            ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+
+            if (!layer.sliding || kv_len <= cfg_.sliding_window) {
+                // Pure causal attention over the cache we just wrote.
+                ops::attention_prefill_cached(ctx, buf_.q, k_cache, v_cache, buf_.attn_out,
+                                              buf_.scores_placeholder, rows, start_pos,
+                                              nHeads, nKv, headDim, cacheCapacity,
+                                              &buf_.attn_gate);
+            } else {
+                // Sliding window: only the tail slice [q - window + 1, q] is visible,
+                // so the mask and the gathered KV span at most window + rows keys.
+                const int slice_start = std::max(0, start_pos - cfg_.sliding_window + 1);
+                const int slice_len = kv_len - slice_start;
+                Tensor k_slice = Tensor::view(ctx, buf_.k_full.data(),
+                                              {slice_len, static_cast<int64_t>(kv_dim_)});
+                Tensor v_slice = Tensor::view(ctx, buf_.v_full.data(),
+                                              {slice_len, static_cast<int64_t>(kv_dim_)});
+                Tensor mask_view = Tensor::view(ctx, buf_.mask.data(),
+                                                {rows, static_cast<int64_t>(slice_len)},
+                                                aila::DType::f32);
+                gather_kv_from_cache(ctx, k_slice, k_cache, slice_start, slice_len,
+                                     nKv, headDim, cacheCapacity);
+                gather_kv_from_cache(ctx, v_slice, v_cache, slice_start, slice_len,
+                                     nKv, headDim, cacheCapacity);
+                fill_sliding_mask(ctx, mask_view, rows, slice_len, start_pos,
+                                  slice_start, cfg_.sliding_window);
+                const float attnScale = 1.0f / std::sqrt(static_cast<float>(headDim));
+                ops::attention_prefill_masked(ctx, buf_.q, k_slice, v_slice, mask_view,
+                                              buf_.attn_out, buf_.scores_placeholder,
+                                              rows, slice_len, nHeads, nKv, headDim,
+                                              attnScale, &buf_.attn_gate);
+            }
         }
     }
 
@@ -919,8 +1164,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         throw std::invalid_argument("MuseGlimmerBnb4Backend::ForwardStage: token IDs must be non-null");
     }
 
-    auto& kvCache = session.cache_;
-    const int start_pos = kvCache.current_length();
+    const int start_pos = session.CurrentLength();
     // Subtract before adding to reject oversized counts without signed overflow.
     if (rows > session.Capacity() - start_pos) {
         throw std::invalid_argument(
@@ -994,7 +1238,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     apply_logits_epilogue(ctx, 1);
     }
 
-    kvCache.advance(rows);
+    session.advance(rows);
 }
 
 // Head-stage orchestration: run local layers, relay dense hidden
@@ -1020,7 +1264,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         return ForwardPrefillPipelinedHead(ctx, session, tokenIdsDevice, count, micro_chunk);
     }
 
-    const int head_start = session.cache_.current_length();
+    const int head_start = session.CurrentLength();
     ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
                  /*emit_logits=*/false);
     const std::size_t hidden_bytes = StageHiddenBytes(count);
@@ -1078,7 +1322,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
     const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
-    const int base_start = session.cache_.current_length();
+    const int base_start = session.CurrentLength();
     const int H = hidden_size_;
     ensure_runtime_buffers(ctx, micro_chunk);
     for (auto& peer : pp_peers_) {
@@ -1255,10 +1499,12 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
                                                buf_.attn_gate, batchSize);
 
         const ops::DecodeAttnWindow window{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
+        const int cacheIndex = layerIndex - stage_layer_begin();
         for (int row = 0; row < batchSize; ++row) {
-            auto& cache = sessions[static_cast<size_t>(row)]->cache_;
-            Tensor& kCache = cache.k_cache(layerIndex);
-            Tensor& vCache = cache.v_cache(layerIndex);
+            auto& session = *sessions[static_cast<size_t>(row)];
+            Session::KvLayer& kvLayer = session.kv(static_cast<std::size_t>(cacheIndex));
+            Tensor& kCache = kvLayer.k;
+            Tensor& vCache = kvLayer.v;
             bf16* qkv_row = buf_.qkv.data_as<bf16>() +
                             static_cast<size_t>(row) * fused_qkv_dim_;
             Tensor q_view = Tensor::view(ctx, qkv_row, {1, static_cast<int64_t>(q_dim_)});
@@ -1267,19 +1513,50 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
             Tensor v_view = Tensor::view(ctx, qkv_row + q_dim_ + kv_dim_,
                                          {1, static_cast<int64_t>(kv_dim_)});
             const int startPos = positions[static_cast<size_t>(row)];
-            ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
-                                            *layer.q_norm_weight, *layer.k_norm_weight,
-                                            kCache, vCache, startPos,
-                                            nHeads, nKv, headDim, cfg_.rms_norm_eps,
-                                            headDim, layer.ropeTheta, /*interleaved=*/false);
-            ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
             Tensor gate_view = row_view(buf_.attn_gate, row, q_dim_);
             Tensor out_view = row_view(buf_.attn_out, row, q_dim_);
-            ops::attention_decode(ctx, q_view, kCache, vCache, out_view,
-                                  buf_.scores_placeholder, nHeads, nKv, headDim,
-                                  startPos + 1, /*exact_partials_buf=*/nullptr,
-                                  /*gate_buf=*/&gate_view, nullptr, 0, nullptr, 0,
-                                  nullptr, nullptr, &window);
+            if (kvLayer.ring) {
+                // Ring sliding layer: write K/V at the ring slot (RoPE keeps the
+                // absolute position), gather the visible tail oldest -> newest
+                // into a dense scratch and attend without a window.
+                const int ringRows = kvLayer.rows;
+                const int slot = startPos % ringRows;
+                ops::decode_prepare_qkv_partial_ring(
+                    ctx, q_view, k_view, v_view, *layer.q_norm_weight,
+                    *layer.k_norm_weight, kCache, vCache, startPos, slot,
+                    nHeads, nKv, headDim, cfg_.rms_norm_eps, headDim,
+                    layer.ropeTheta);
+                ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+                const int vis = std::min(startPos + 1, kvLayer.window);
+                ensure_ring_scratch(ctx, 2 * kvLayer.window);
+                const int firstPos = startPos + 1 - vis;
+                ring_gather_decode(ctx, buf_.k_ring, kCache, firstPos, vis,
+                                   2 * kvLayer.window, kvLayer.window, nKv,
+                                   headDim, ringRows);
+                ring_gather_decode(ctx, buf_.v_ring, vCache, firstPos, vis,
+                                   2 * kvLayer.window, kvLayer.window, nKv,
+                                   headDim, ringRows);
+                const ops::DecodeAttnWindow ringWindow{vis, 0, -1};
+                ops::attention_decode(ctx, q_view, buf_.k_ring, buf_.v_ring,
+                                      out_view, buf_.scores_placeholder, nHeads,
+                                      nKv, headDim, kvLayer.window + vis,
+                                      /*exact_partials_buf=*/nullptr,
+                                      /*gate_buf=*/&gate_view, nullptr, 0, nullptr,
+                                      0, nullptr, nullptr, &ringWindow);
+            } else {
+                ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
+                                                *layer.q_norm_weight,
+                                                *layer.k_norm_weight, kCache, vCache,
+                                                startPos, nHeads, nKv, headDim,
+                                                cfg_.rms_norm_eps, headDim,
+                                                layer.ropeTheta, /*interleaved=*/false);
+                ops::scale_inplace(ctx, q_view, cfg_.qk_scale_factor, q_dim_);
+                ops::attention_decode(ctx, q_view, kCache, vCache, out_view,
+                                      buf_.scores_placeholder, nHeads, nKv, headDim,
+                                      startPos + 1, /*exact_partials_buf=*/nullptr,
+                                      /*gate_buf=*/&gate_view, nullptr, 0, nullptr, 0,
+                                      nullptr, nullptr, &window);
+            }
         }
 
         layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out,
@@ -1319,7 +1596,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     // startPos[row] of every layer before reading it, so a later forward
     // overwrites that slot before any attention sees it and the caches stay
     // consistent without a rollback.
-    for (auto* session : sessions) session->cache_.advance(1);
+    for (auto* session : sessions) session->advance(1);
     logitsView_ = Tensor::view(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
@@ -1341,7 +1618,7 @@ bool MuseGlimmerBnb4Backend::truncate_kv_cache(int new_len) {
 
 void MuseGlimmerBnb4Backend::Reset(Session& session) {
     ValidateSession(session);
-    session.cache_.reset();
+    session.reset();
     // Keep every follower stage's KV cache length in lockstep with the head.
     for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
         if (session.peer_sessions_[p]) {
@@ -1356,7 +1633,24 @@ int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::Truncate: length must be between zero and the current length");
     }
-    session.cache_.truncate(newLength);
+    // A sliding ring holds 2 * window rows: the live window plus one rewind
+    // window. Truncate(0) is always exact (the ring is refilled from 0);
+    // truncation to a non-zero length can only replay rows still present in
+    // the ring, i.e. a rewind of at most one window. Refuse anything deeper
+    // instead of silently attending to evicted slots.
+    const int rewind = session.CurrentLength() - newLength;
+    if (newLength > 0 && rewind > 0) {
+        for (const auto& kvLayer : session.kvLayers_) {
+            if (kvLayer.ring && rewind > kvLayer.window) {
+                throw std::invalid_argument(
+                    "MuseGlimmerBnb4Backend::Truncate: rewind of " +
+                    std::to_string(rewind) + " tokens exceeds the retained sliding "
+                    "ring rewind of " + std::to_string(kvLayer.window) +
+                    " tokens; call Reset() to re-prefill instead");
+            }
+        }
+    }
+    session.truncate(newLength);
     // Mirror the truncation on each follower stage so the next relay starts at
     // the same position on every device.
     for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {

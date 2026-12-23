@@ -4415,4 +4415,242 @@ void attention_prefill_qsa_batched_host(
     }
   }
 }
+
+// Sliding-window ring variant of decode_prepare_qkv_partial: same fused
+// per-element QK-norm + partial RoPE + cache write arithmetic as
+// ElementwiseOps decode_prepare_qkv_partial_impl<false>, except that the
+// RoPE position is `rope_pos` and the K/V row is written at `cache_slot`
+// (ring index) of the BF16 ring tensor.
+void decode_prepare_qkv_partial_ring(
+    Context& ctx, Tensor& q, Tensor& k, Tensor& v,
+    Tensor& q_norm_weight, Tensor& k_norm_weight,
+    Tensor& k_cache, Tensor& v_cache,
+    int rope_pos, int cache_slot,
+    int num_heads_q, int num_kv_heads, int head_dim,
+    float eps, int rotary_dim, float theta) {
+  if (k_cache.dtype() != aila::DType::bf16 || v_cache.dtype() != aila::DType::bf16) {
+    throw std::invalid_argument(
+        "decode_prepare_qkv_partial_ring: only BF16 KV caches are supported");
+  }
+  bf16* q_ptr = static_cast<bf16*>(q.data());
+  bf16* k_ptr = static_cast<bf16*>(k.data());
+  bf16* v_ptr = static_cast<bf16*>(v.data());
+  bf16* qn_ptr = static_cast<bf16*>(q_norm_weight.data());
+  bf16* kn_ptr = static_cast<bf16*>(k_norm_weight.data());
+  void* k_cache_ptr = k_cache.data();
+  void* v_cache_ptr = v_cache.data();
+  const int max_seq_len = static_cast<int>(k_cache.shape(1));
+  int rot = (theta <= 0.0f || rotary_dim <= 0)
+                ? 0
+                : std::max(2, std::min(head_dim, rotary_dim));
+  if (rot & 1) --rot;
+  const int half_dim = rot / 2;
+  const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
+  const int wg_size = (head_dim > 128 ? 256 : 128);
+
+  if (head_dim == 128 && rot == 128) {
+    constexpr int head_dim_const = 128;
+    constexpr int half_dim_const = 64;
+    constexpr int wg_size_const = 16;
+    const float pos_val = static_cast<float>(rope_pos);
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(sycl::nd_range<1>(num_heads_q * wg_size_const, wg_size_const),
+          [=](sycl::nd_item<1> item) {
+            using vec4 = sycl::vec<bf16, 4>;
+            int head = item.get_group(0);
+            int lid = item.get_local_id(0);
+            int q_base = head * head_dim_const;
+
+            vec4 q0_vec = reinterpret_cast<const vec4*>(q_ptr + q_base)[lid];
+            vec4 q1_vec = reinterpret_cast<const vec4*>(q_ptr + q_base + half_dim_const)[lid];
+
+            float sum_sq = 0.0f;
+            for (int kk = 0; kk < 4; ++kk) {
+              float x0 = static_cast<float>(q0_vec[kk]);
+              float x1 = static_cast<float>(q1_vec[kk]);
+              sum_sq += x0 * x0 + x1 * x1;
+            }
+
+            float group_sum = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            float q_inv_rms = sycl::rsqrt(group_sum / static_cast<float>(head_dim_const) + eps);
+
+            vec4 qn0_vec = reinterpret_cast<const vec4*>(qn_ptr)[lid];
+            vec4 qn1_vec = reinterpret_cast<const vec4*>(qn_ptr + half_dim_const)[lid];
+
+            for (int kk = 0; kk < 4; ++kk) {
+              q0_vec[kk] = bf16(static_cast<float>(q0_vec[kk]) * q_inv_rms * static_cast<float>(qn0_vec[kk]));
+              q1_vec[kk] = bf16(static_cast<float>(q1_vec[kk]) * q_inv_rms * static_cast<float>(qn1_vec[kk]));
+            }
+
+            for (int kk = 0; kk < 4; ++kk) {
+              int d = lid * 4 + kk;
+              float freq = 1.0f / sycl::pow(theta, (2.0f * d) / 128.0f);
+              float angle = pos_val * freq;
+              float c = sycl::native::cos(angle);
+              float s = sycl::native::sin(angle);
+
+              float v0 = static_cast<float>(q0_vec[kk]);
+              float v1 = static_cast<float>(q1_vec[kk]);
+              q0_vec[kk] = bf16(v0 * c - v1 * s);
+              q1_vec[kk] = bf16(v1 * c + v0 * s);
+            }
+
+            reinterpret_cast<vec4*>(q_ptr + q_base)[lid] = q0_vec;
+            reinterpret_cast<vec4*>(q_ptr + q_base + half_dim_const)[lid] = q1_vec;
+
+            if (head >= num_kv_heads) {
+              return;
+            }
+
+            int kv_base = head * head_dim_const;
+            vec4 k0_vec = reinterpret_cast<const vec4*>(k_ptr + kv_base)[lid];
+            vec4 k1_vec = reinterpret_cast<const vec4*>(k_ptr + kv_base + half_dim_const)[lid];
+
+            sum_sq = 0.0f;
+            for (int kk = 0; kk < 4; ++kk) {
+              float x0 = static_cast<float>(k0_vec[kk]);
+              float x1 = static_cast<float>(k1_vec[kk]);
+              sum_sq += x0 * x0 + x1 * x1;
+            }
+            group_sum = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            float k_inv_rms = sycl::rsqrt(group_sum / static_cast<float>(head_dim_const) + eps);
+
+            vec4 kn0_vec = reinterpret_cast<const vec4*>(kn_ptr)[lid];
+            vec4 kn1_vec = reinterpret_cast<const vec4*>(kn_ptr + half_dim_const)[lid];
+
+            for (int kk = 0; kk < 4; ++kk) {
+              k0_vec[kk] = bf16(static_cast<float>(k0_vec[kk]) * k_inv_rms * static_cast<float>(kn0_vec[kk]));
+              k1_vec[kk] = bf16(static_cast<float>(k1_vec[kk]) * k_inv_rms * static_cast<float>(kn1_vec[kk]));
+            }
+
+            for (int kk = 0; kk < 4; ++kk) {
+              int d = lid * 4 + kk;
+              float freq = 1.0f / sycl::pow(theta, (2.0f * d) / 128.0f);
+              float angle = pos_val * freq;
+              float c = sycl::native::cos(angle);
+              float s = sycl::native::sin(angle);
+
+              float v0 = static_cast<float>(k0_vec[kk]);
+              float v1 = static_cast<float>(k1_vec[kk]);
+              k0_vec[kk] = bf16(v0 * c - v1 * s);
+              k1_vec[kk] = bf16(v1 * c + v0 * s);
+            }
+
+            reinterpret_cast<vec4*>(k_ptr + kv_base)[lid] = k0_vec;
+            reinterpret_cast<vec4*>(k_ptr + kv_base + half_dim_const)[lid] = k1_vec;
+
+            vec4 v0_vec = reinterpret_cast<const vec4*>(v_ptr + kv_base)[lid];
+            vec4 v1_vec = reinterpret_cast<const vec4*>(v_ptr + kv_base + half_dim_const)[lid];
+
+            int cache_base = head * max_seq_len * head_dim_const + cache_slot * head_dim_const;
+            bf16* k_cache_bf16 = static_cast<bf16*>(k_cache_ptr);
+            bf16* v_cache_bf16 = static_cast<bf16*>(v_cache_ptr);
+            reinterpret_cast<vec4*>(k_cache_bf16 + cache_base)[lid] = k0_vec;
+            reinterpret_cast<vec4*>(k_cache_bf16 + cache_base + half_dim_const)[lid] = k1_vec;
+            reinterpret_cast<vec4*>(v_cache_bf16 + cache_base)[lid] = v0_vec;
+            reinterpret_cast<vec4*>(v_cache_bf16 + cache_base + half_dim_const)[lid] = v1_vec;
+          });
+    });
+    return;
+  }
+
+  ctx.queue().submit([&](sycl::handler& cgh) {
+    sycl::local_accessor<float, 1> local_sum(sycl::range<1>(wg_size), cgh);
+
+    cgh.parallel_for(sycl::nd_range<1>(num_heads_q * wg_size, wg_size),
+        [=](sycl::nd_item<1> item) {
+          int head = item.get_group(0);
+          int lid = item.get_local_id(0);
+          int q_base = head * head_dim;
+
+          auto rotary_position = [&](int) {
+            return static_cast<float>(rope_pos);
+          };
+
+          float sum_sq = 0.0f;
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(q_ptr[q_base + d]);
+            sum_sq += x * x;
+          }
+          local_sum[lid] = sum_sq;
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+              local_sum[lid] += local_sum[lid + stride];
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+
+          float q_rms = sycl::sqrt(local_sum[0] / static_cast<float>(head_dim) + eps);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(q_ptr[q_base + d]);
+            float w = static_cast<float>(qn_ptr[d]);
+            q_ptr[q_base + d] = bf16((x / q_rms) * w);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          for (int d = lid; d < half_dim; d += wg_size) {
+            float pos = rotary_position(d);
+            float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
+            float angle = pos * freq;
+            float c = sycl::native::cos(angle);
+            float s = sycl::native::sin(angle);
+            float q0 = static_cast<float>(q_ptr[q_base + d]);
+            float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
+            q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
+            q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+          }
+
+          if (head >= num_kv_heads) {
+            return;
+          }
+
+          int k_base = head * head_dim;
+          item.barrier(sycl::access::fence_space::local_space);
+          sum_sq = 0.0f;
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(k_ptr[k_base + d]);
+            sum_sq += x * x;
+          }
+          local_sum[lid] = sum_sq;
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+              local_sum[lid] += local_sum[lid + stride];
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+
+          float k_rms = sycl::sqrt(local_sum[0] / static_cast<float>(head_dim) + eps);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(k_ptr[k_base + d]);
+            float w = static_cast<float>(kn_ptr[d]);
+            k_ptr[k_base + d] = bf16((x / k_rms) * w);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          for (int d = lid; d < half_dim; d += wg_size) {
+            float pos = rotary_position(d);
+            float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
+            float angle = pos * freq;
+            float c = sycl::native::cos(angle);
+            float s = sycl::native::sin(angle);
+            float k0 = static_cast<float>(k_ptr[k_base + d]);
+            float k1 = static_cast<float>(k_ptr[k_base + d + half_dim]);
+            k_ptr[k_base + d] = bf16(k0 * c - k1 * s);
+            k_ptr[k_base + d + half_dim] = bf16(k1 * c + k0 * s);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          int cache_base = head * max_seq_len * head_dim + cache_slot * head_dim;
+          bf16* k_cache_bf16 = static_cast<bf16*>(k_cache_ptr);
+          bf16* v_cache_bf16 = static_cast<bf16*>(v_cache_ptr);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            k_cache_bf16[cache_base + d] = k_ptr[k_base + d];
+            v_cache_bf16[cache_base + d] = v_ptr[k_base + d];
+          }
+        });
+  });
+}
 } // namespace ops

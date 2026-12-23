@@ -4,6 +4,20 @@
 
 namespace ops {
 
+// Sliding-window ring-cache variant of decode_prepare_qkv_partial (BF16 KV
+// only, non-interleaved): per-element Q/K RMSNorm, partial RoPE at rope_pos
+// and the V copy are identical to decode_prepare_qkv_partial, but the K/V
+// cache row is written at cache_slot of a ring tensor whose row stride is
+// k_cache.shape(1) instead of at rope_pos. This decouples the RoPE position
+// from the ring write index without touching the fused kernel's arithmetic.
+void decode_prepare_qkv_partial_ring(
+    Context& ctx, Tensor& q, Tensor& k, Tensor& v,
+    Tensor& q_norm_weight, Tensor& k_norm_weight,
+    Tensor& k_cache, Tensor& v_cache,
+    int rope_pos, int cache_slot,
+    int num_heads_q, int num_kv_heads, int head_dim,
+    float eps, int rotary_dim, float theta);
+
 // Graph-safe sparse-QSA selector validation. This node must run immediately
 // before attention_decode_exact_head256_block_native_graph: it validates every
 // active block, tail token and cache row selected by GraphControl, and marks

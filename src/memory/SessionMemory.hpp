@@ -3,6 +3,7 @@
 #include "engine/Types.hpp"
 #include "utils/EnvUtils.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -44,28 +45,68 @@ inline SessionMemoryReservation qwen3_session_memory(const Qwen3Config& config, 
     return {bytes, 0};
 }
 
-// Muse Glimmer 1.5 text sessions keep one BF16 K/V cache per decoder layer and
-// allocate the full context capacity: the sliding window is a mask over that
-// cache (MuseGlimmerBnb4Backend::Session mirrors Qwen3/KVCache), so both sliding and full
-// layers reserve [num_key_value_heads, capacity, head_dim] K and V. A ring /
-// window-sized sliding-layer pool would shrink this by roughly
-// (layers - full_layers) * (capacity - sliding_window) and is planned for the
-// VRAM optimisation round. kvOffload is accepted for signature parity with the
-// hybrid reservation and currently reserves nothing: no host KV mirror exists.
-// G4-7 note: the parameter is intentionally unused until host KV mirroring
-// exists for Muse (marked [[maybe_unused]] below instead of silently ignoring it).
+// Number of KV rows a Muse Glimmer layer needs in a Session:
+//   * full_attention (NoPE, no window) keeps the whole [0, capacity) context;
+//   * sliding_attention keeps a ring of 2 * sliding_window rows (capped at
+//     capacity). The attention window is sliding_window, so one window is the
+//     live working set and the second window preserves the rows a Truncate
+//     rewind of up to one window needs to replay bit-identically without
+//     re-prefilling. When capacity <= 2 * sliding_window the ring never wraps
+//     and the cache is a plain linear [0, capacity) buffer.
+// The backend Session and muse_glimmer_session_memory both call this helper so
+// the advertised reservation matches the allocated cache bytes exactly.
+inline int muse_glimmer_layer_kv_rows(const MuseGlimmerTextConfig& config, int capacity,
+                                      int layer_index) {
+    const bool sliding =
+        config.sliding_window > 0 && config.is_sliding_layer(layer_index);
+    if (!sliding) return capacity;
+    return std::min(capacity, 2 * config.sliding_window);
+}
+
+// Muse Glimmer 1.5 text sessions keep one BF16 K/V cache per owned decoder
+// layer: full_attention layers allocate [num_key_value_heads, capacity,
+// head_dim] K and V; sliding_attention layers allocate a ring of
+// min(capacity, 2 * sliding_window) rows (see muse_glimmer_layer_kv_rows).
+// kvOffload is accepted for signature parity with the hybrid reservation and
+// currently reserves nothing: no host KV mirror exists.
+//
+// Layer selection: stage_layer_count > 0 selects the contiguous owned prefix
+// [0, stage_layer_count) (the pipeline head stage, which is what
+// LoadedModel calls); the optional stage_layer_begin/stage_layer_end select an
+// arbitrary owned range for callers that know both bounds. stage_layer_end < 0
+// means "stage_layer_begin + stage_layer_count", and stage_layer_count == 0
+// without an end bound keeps the single-device all-layers reservation.
 inline SessionMemoryReservation muse_glimmer_session_memory(
     const MuseGlimmerTextConfig& config, int capacity, [[maybe_unused]] bool kvOffload = false,
-    int stage_layer_count = 0) {
-    // stage_layer_count is the number of decoder layers this pipeline stage owns
-    // (0 keeps the single-device case: every layer's full-context BF16 K/V cache).
-    const int layer_count = (stage_layer_count > 0 && stage_layer_count < config.num_hidden_layers)
-        ? stage_layer_count
-        : config.num_hidden_layers;
-    size_t bytes = 4; // K and V, each BF16.
-    for (int dimension : {layer_count, config.num_key_value_heads,
-                          config.head_dim, capacity}) {
-        bytes = checked_memory_product(bytes, positive_memory_dimension(dimension));
+    int stage_layer_count = 0, int stage_layer_begin = 0, int stage_layer_end = -1) {
+    const size_t layers = positive_memory_dimension(config.num_hidden_layers);
+    positive_memory_dimension(capacity);
+    if (stage_layer_begin < 0 ||
+        static_cast<size_t>(stage_layer_begin) > layers) {
+        throw std::invalid_argument("Muse Glimmer stage layer begin is out of range");
+    }
+    const size_t begin = static_cast<size_t>(stage_layer_begin);
+    size_t end = layers;
+    if (stage_layer_end >= 0) {
+        if (static_cast<size_t>(stage_layer_end) > layers) {
+            throw std::invalid_argument("Muse Glimmer stage layer end is out of range");
+        }
+        end = std::max(begin, static_cast<size_t>(stage_layer_end));
+    } else if (stage_layer_count > 0) {
+        const size_t count = static_cast<size_t>(stage_layer_count) < layers
+            ? static_cast<size_t>(stage_layer_count) : layers;
+        end = std::min(layers, begin + count);
+    }
+    const size_t kvHeads = positive_memory_dimension(config.num_key_value_heads);
+    const size_t headDim = positive_memory_dimension(config.head_dim);
+    // K and V, each BF16.
+    const size_t bytesPerRow = checked_memory_product(
+        size_t{2} * sizeof(uint16_t), checked_memory_product(kvHeads, headDim));
+    size_t bytes = 0;
+    for (size_t i = begin; i < end; ++i) {
+        const int rows = muse_glimmer_layer_kv_rows(config, capacity, static_cast<int>(i));
+        bytes = checked_memory_sum(
+            bytes, checked_memory_product(bytesPerRow, positive_memory_dimension(rows)));
     }
     return {bytes, 0};
 }

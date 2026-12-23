@@ -590,8 +590,18 @@ target_include_directories(AilaCoreOps PUBLIC
 
 add_library(AilaModelDense STATIC ${MODEL_DENSE_SOURCES})
 target_compile_definitions(AilaModelDense PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaModelDense PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelDense PUBLIC AilaCoreOps AilaMuseVisionEncoder)
 target_include_directories(AilaModelDense PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+# Muse Glimmer 1.5 vision tower (ViT + adapter + projection) as a standalone module so the
+# encoder tests do not have to link the model backend.
+add_library(AilaMuseVisionEncoder STATIC src/vision/MuseGlimmerVisionEncoder.cpp)
+target_compile_definitions(AilaMuseVisionEncoder PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaMuseVisionEncoder PUBLIC AilaCoreOps)
+target_include_directories(AilaMuseVisionEncoder PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
 )
@@ -1314,6 +1324,21 @@ add_test(NAME AilaDFlash2DraftTests COMMAND AilaDFlash2DraftTests)
 set_tests_properties(AilaDFlash2DraftTests PROPERTIES
     LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 
+# Muse Glimmer 1.5 DFlash2 drafter acceptance: tiny Muse-like fixture parity against the
+# numpy reference golden (_research/mg15_dflash) + real Muse draft 81-tensor NF4 load smoke.
+add_executable(AilaDFlash2MuseGlimmerTests
+    tests/models/DFlash2MuseGlimmerTests.cpp
+)
+target_compile_definitions(AilaDFlash2MuseGlimmerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaDFlash2MuseGlimmerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaDFlash2MuseGlimmerTests PRIVATE AilaCoreOps)
+add_test(NAME AilaDFlash2MuseGlimmerTests COMMAND AilaDFlash2MuseGlimmerTests)
+set_tests_properties(AilaDFlash2MuseGlimmerTests PROPERTIES
+    LABELS "gpu;models;dflash2;muse" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 600)
+
 add_executable(AilaDFlash2Qwen35E2ETests
     tests/models/DFlash2Qwen35E2ETests.cpp
 )
@@ -1574,6 +1599,19 @@ target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaModelDiffusion)
 add_test(NAME AilaDiffusionGemmaVisionTests COMMAND AilaDiffusionGemmaVisionTests)
 set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
     LABELS "gpu;vision" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+
+add_executable(AilaMuseGlimmerVisionEncoderTests
+    tests/vision/MuseGlimmerVisionEncoderTests.cpp
+)
+target_compile_definitions(AilaMuseGlimmerVisionEncoderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMuseGlimmerVisionEncoderTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMuseGlimmerVisionEncoderTests PRIVATE AilaMuseVisionEncoder)
+add_test(NAME AilaMuseGlimmerVisionEncoderTests COMMAND AilaMuseGlimmerVisionEncoderTests)
+set_tests_properties(AilaMuseGlimmerVisionEncoderTests PROPERTIES
+    LABELS "gpu;vision;muse_glimmer" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaYolo26ModelSpecTests
     tests/vision/Yolo26ModelSpecTests.cpp
