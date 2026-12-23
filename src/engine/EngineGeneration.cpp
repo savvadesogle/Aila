@@ -1,6 +1,8 @@
 #include "engine/Engine.hpp"
 #include "chat/AssistantOutputParser.hpp"
 
+#include <algorithm>
+
 void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& prompt_ids,
                                            const std::vector<int>& generated_ids,
                                            int prompt_len,
@@ -297,6 +299,30 @@ std::string InferenceEngine::tool_choice_name(const aila::chat::ChatRequest& req
 
 std::string InferenceEngine::tool_policy_name(aila::chat::ToolPolicyMode policy) const {
         return policy == aila::chat::ToolPolicyMode::Strict ? "strict" : "warn";
+    }
+
+bool InferenceEngine::is_stop_token(int token_id) const {
+        if (tokenizer_.is_eos(token_id)) return true;
+        return std::find(config_.eos_token_ids.begin(), config_.eos_token_ids.end(), token_id) !=
+               config_.eos_token_ids.end();
+    }
+
+std::string InferenceEngine::decode_generated_token(int token_id) const {
+        if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            for (const char* marker : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"}) {
+                const int marker_id = tokenizer_.special_token_id(marker);
+                if (marker_id >= 0 && token_id == marker_id) return marker;
+            }
+        }
+        return tokenizer_.decode(token_id);
+    }
+
+std::string InferenceEngine::decode_generated_tokens(const std::vector<int>& token_ids) const {
+        std::string text;
+        for (int id : token_ids) {
+            text += decode_generated_token(id);
+        }
+        return text;
     }
 
 std::vector<int> InferenceEngine::thinking_close_token_ids() const {
@@ -1051,7 +1077,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 int same_token_run = 0;
 
                 auto emit_df_token = [&](int current_token) -> bool {
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (is_stop_token(current_token)) {
                         hit_eos = true;
                         stop_decode = true;
                         return false;
@@ -1067,7 +1093,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         return false;
                     }
                     if (streaming) {
-                        emit_stream_piece(tokenizer_.decode(current_token));
+                        emit_stream_piece(decode_generated_token(current_token));
                         if (generation_abort_requested_) {
                             stop_decode = true;
                             return false;
@@ -1114,7 +1140,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 last_generation_finish_reason_ =
                     aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
                 if (!streaming && !generated_token_ids.empty()) {
-                    output_text = tokenizer_.decode(generated_token_ids);
+                    output_text = decode_generated_tokens(generated_token_ids);
                 }
                 if (restore_open_think_prefix && !output_text.empty() &&
                     output_text.compare(0, 7, "<think>") != 0) {
@@ -1264,7 +1290,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 pending_token = mtp_->Select(1)[0].index;
             }
             auto emit_mtp_token = [&](int current_token) -> bool {
-                if (tokenizer_.is_eos(current_token)) {
+                if (is_stop_token(current_token)) {
                     hit_eos = true;
                     stop_decode = true;
                     return false;
@@ -1285,12 +1311,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     return false;
                 }
                 if (debug_token_ids && step_index < 64) {
-                    std::string piece = tokenizer_.decode(current_token);
+                    std::string piece = decode_generated_token(current_token);
                     AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                   step_index, current_token, piece.c_str());
                 }
                 if (streaming) {
-                    std::string token_text = tokenizer_.decode(current_token);
+                    std::string token_text = decode_generated_token(current_token);
                     emit_stream_piece(token_text);
                     if (generation_abort_requested_) {
                         stop_decode = true;
@@ -1402,7 +1428,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                 for (int i = chunk_begin; i < chunk_end; ++i) {
                     int current_token = host_tokens[i];
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (is_stop_token(current_token)) {
                         hit_eos = true;
                         stop_decode = true;
                         break;
@@ -1426,12 +1452,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     if (debug_token_ids && step_index < 64) {
-                        std::string piece = tokenizer_.decode(current_token);
+                        std::string piece = decode_generated_token(current_token);
                         AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                       step_index, current_token, piece.c_str());
                     }
                     if (streaming) {
-                        std::string token_text = tokenizer_.decode(current_token);
+                        std::string token_text = decode_generated_token(current_token);
                         emit_stream_piece(token_text);
                         if (generation_abort_requested_) {
                             stop_decode = true;
@@ -1463,7 +1489,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 decode_opts.host_token_ids = &next_token;
 
                 while (generated_count < max_new_tokens) {
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (is_stop_token(current_token)) {
                         hit_eos = true;
                         break;
                     }
@@ -1485,12 +1511,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     if (debug_token_ids && step_index < 64) {
-                        std::string piece = tokenizer_.decode(current_token);
+                        std::string piece = decode_generated_token(current_token);
                         AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                       step_index, current_token, piece.c_str());
                     }
                     if (streaming) {
-                        std::string token_text = tokenizer_.decode(current_token);
+                        std::string token_text = decode_generated_token(current_token);
                         emit_stream_piece(token_text);
                         if (generation_abort_requested_) {
                             break;
@@ -1539,7 +1565,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
 
         if (!streaming && !generated_token_ids.empty()) {
-            output_text = tokenizer_.decode(generated_token_ids);
+            output_text = decode_generated_tokens(generated_token_ids);
         }
         if (restore_open_think_prefix && !output_text.empty() &&
             output_text.compare(0, 7, "<think>") != 0) {

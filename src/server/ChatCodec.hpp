@@ -73,6 +73,9 @@ struct PreparedChat {
     chat::ChatRequest chatRequest;
     // A generation prompt can already contain an opening <think> marker.
     bool startsInReasoning = false;
+    // Muse Glimmer ATEM channels (`<|start|>assistant to=...<|message|>...`):
+    // route to=self to reasoning and to=user to content instead of plain text.
+    bool atemChannels = false;
     // True when prompt tokenization happens inside an isolated IPC v1 worker
     // (e.g. DiffusionGemma), so host-side promptIds is intentionally empty.
     bool workerTokenized = false;

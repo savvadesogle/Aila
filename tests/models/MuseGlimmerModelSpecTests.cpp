@@ -117,6 +117,12 @@ void test_synthetic_muse_glimmer_modelspec() {
         std::ofstream out(temp_dir / "config.json");
         out << muse_glimmer_sample_config();
     }
+    {
+        // generation_config.json carries the turn-end token <|eot|> (200008)
+        // next to the scalar config.json eos_token_id (200001).
+        std::ofstream out(temp_dir / "generation_config.json");
+        out << R"({"bos_token_id": 200000, "eos_token_id": [200001, 200008], "pad_token_id": 200018})";
+    }
 
     ModelSpec spec;
     std::string err;
@@ -146,7 +152,8 @@ void test_synthetic_muse_glimmer_modelspec() {
     expect(cfg.bos_token_id == 200000, "bos_token_id mismatch");
     expect(cfg.eos_token_id == 200001, "eos_token_id mismatch");
     expect(cfg.pad_token_id == 200018, "pad_token_id mismatch");
-    expect(cfg.eos_token_ids.size() == 1 && cfg.eos_token_ids[0] == 200001, "eos_token_ids mismatch");
+    expect(cfg.eos_token_ids.size() == 2 && cfg.eos_token_ids[0] == 200001 && cfg.eos_token_ids[1] == 200008,
+           "eos_token_ids should merge config.json and generation_config.json");
     expect(cfg.gated_attention == true, "gated_attention should be true");
     expect(cfg.qk_norm_weightless == true, "qk_norm_weightless should be true");
     expect(cfg.embed_norm_weightless == true, "embed_norm_weightless should be true");

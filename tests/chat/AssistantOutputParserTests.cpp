@@ -415,6 +415,126 @@ void run_assistant_output_parser_tests() {
                 std::string(R"({"zip":"01234"})"));
         }
     }
+
+    // Muse Glimmer ATEM channels: `to=self` is reasoning, `to=user` is the
+    // final answer. The first channel starts at ` to=self<|message|>` because
+    // the generation prompt already ends with `<|start|>assistant`.
+    {
+        const std::string raw =
+            " to=self<|message|>The user asks about pipeline parallelism.<|eom|>"
+            "<|start|>assistant to=user<|message|>Pipeline parallelism splits the layers across GPUs.<|eot|>";
+        AILA_CHAT_EXPECT_TRUE(atem_channel_markup_present(raw));
+        const auto result = parse_assistant_output(raw);
+        AILA_CHAT_EXPECT_EQ(result.reasoning_content,
+                            std::string("The user asks about pipeline parallelism."));
+        AILA_CHAT_EXPECT_EQ(result.content,
+                            std::string("Pipeline parallelism splits the layers across GPUs."));
+        AILA_CHAT_EXPECT_TRUE(result.tool_calls.empty());
+        AILA_CHAT_EXPECT_TRUE(result.content.find("to=self") == std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(result.content.find("assistant to=user") == std::string::npos);
+    }
+
+    // Several `to=self` channels in a row before the `to=user` answer are all
+    // reasoning and are joined; only the `to=user` body becomes content.
+    {
+        const std::string raw =
+            " to=self<|message|>First thought.<|eom|>"
+            "<|start|>assistant to=self<|message|>Second thought.<|eom|>"
+            "<|start|>assistant to=user<|message|>Final answer.<|eot|>";
+        const auto result = parse_assistant_output(raw);
+        AILA_CHAT_EXPECT_EQ(result.reasoning_content,
+                            std::string("First thought.\nSecond thought."));
+        AILA_CHAT_EXPECT_EQ(result.content, std::string("Final answer."));
+    }
+
+    // An ATEM tool call lives in its own `to=<tool name>` channel; it becomes a
+    // tool call instead of leaking into the answer.
+    {
+        const std::string raw =
+            " to=self<|message|>Need to search.<|eom|>"
+            "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"search\">\n"
+            "<atem:parameter name=\"query\">cats</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|>";
+        const auto result = parse_assistant_output(raw);
+        AILA_CHAT_EXPECT_EQ(result.content, std::string(""));
+        AILA_CHAT_EXPECT_EQ(result.reasoning_content, std::string("Need to search."));
+        AILA_CHAT_EXPECT_EQ(result.tool_calls.size(), static_cast<size_t>(1));
+        if (result.tool_calls.size() == 1) {
+            AILA_CHAT_EXPECT_EQ(result.tool_calls[0].function.name, std::string("search"));
+            AILA_CHAT_EXPECT_EQ(result.tool_calls[0].function.arguments_json,
+                                std::string(R"({"query":"cats"})"));
+        }
+    }
+
+    // Streaming ATEM channel parser: markers split across arbitrary chunks
+    // still route to=self to reasoning and to=user to content.
+    {
+        const std::string raw =
+            " to=self<|message|>Think one.<|eom|>"
+            "<|start|>assistant to=user<|message|>Answer text.<|eot|>";
+        AtemChannelStreamParser parser;
+        std::vector<StructuredStreamEvent> events;
+        bool saw_reasoning = false;
+        for (size_t i = 0; i < raw.size(); i += 3) {
+            parser.push(raw.substr(i, 3), events);
+            if (parser.in_reasoning()) saw_reasoning = true;
+        }
+        parser.finish(events);
+        std::string reasoning;
+        std::string content;
+        for (const auto& event : events) {
+            if (event.type == StructuredStreamEventType::ReasoningDelta) reasoning += event.text;
+            else if (event.type == StructuredStreamEventType::ContentDelta) content += event.text;
+        }
+        AILA_CHAT_EXPECT_EQ(reasoning, std::string("Think one."));
+        AILA_CHAT_EXPECT_EQ(content, std::string("Answer text."));
+        AILA_CHAT_EXPECT_TRUE(saw_reasoning);
+        AILA_CHAT_EXPECT_TRUE(parser.saw_markup());
+        AILA_CHAT_EXPECT_TRUE(reasoning.find("<|") == std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(content.find("<|") == std::string::npos);
+    }
+
+    // Streaming ATEM tool channel: body is buffered until `<|eom|>` and emitted
+    // as a canonical `<tool_call>` ToolCallDelta carrying the parsed call.
+    {
+        const std::string raw =
+            " to=self<|message|>plan<|eom|>"
+            "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+            "<atem:invoke name=\"search\">\n"
+            "<atem:parameter name=\"query\">cats</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|>";
+        AtemChannelStreamParser parser;
+        parser.set_capture_tool_calls(true);
+        std::vector<StructuredStreamEvent> events;
+        for (const char ch : raw) {
+            parser.push(std::string(1, ch), events);
+        }
+        parser.finish(events);
+        std::string reasoning;
+        std::string content;
+        std::vector<StructuredStreamEvent> tool_events;
+        for (const auto& event : events) {
+            if (event.type == StructuredStreamEventType::ReasoningDelta) reasoning += event.text;
+            else if (event.type == StructuredStreamEventType::ContentDelta) content += event.text;
+            else if (event.type == StructuredStreamEventType::ToolCallDelta) tool_events.push_back(event);
+        }
+        AILA_CHAT_EXPECT_EQ(reasoning, std::string("plan"));
+        AILA_CHAT_EXPECT_EQ(content, std::string(""));
+        AILA_CHAT_EXPECT_EQ(tool_events.size(), static_cast<size_t>(1));
+        if (tool_events.size() == 1) {
+            AILA_CHAT_EXPECT_TRUE(tool_events[0].text.find("<tool_call>") != std::string::npos);
+            AILA_CHAT_EXPECT_EQ(tool_events[0].tool_calls.size(), static_cast<size_t>(1));
+            if (tool_events[0].tool_calls.size() == 1) {
+                AILA_CHAT_EXPECT_EQ(tool_events[0].tool_calls[0].function.name,
+                                    std::string("search"));
+                AILA_CHAT_EXPECT_EQ(tool_events[0].tool_calls[0].function.arguments_json,
+                                    std::string(R"({"query":"cats"})"));
+            }
+        }
+    }
 }
 
 } // namespace aila::chat::test

@@ -2,6 +2,7 @@
 
 #include "simdjson.h"
 
+#include <algorithm>
 #include <cctype>
 #include <string>
 #include <utility>
@@ -819,6 +820,80 @@ std::string strip_leading_think_close_artifacts(std::string content) {
     return content;
 }
 
+// ---------------------------------------------------------------------------
+// Muse Glimmer ATEM channels
+// ---------------------------------------------------------------------------
+constexpr std::string_view kAtemStartMarker = "<|start|>";
+constexpr std::string_view kAtemMessageMarker = "<|message|>";
+constexpr std::string_view kAtemEomMarker = "<|eom|>";
+constexpr std::string_view kAtemEotMarker = "<|eot|>";
+
+std::string to_lower_ascii_copy(std::string value) {
+    for (char& ch : value) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return value;
+}
+
+std::string_view match_atem_marker(const std::string& text, size_t pos) {
+    if (text.compare(pos, kAtemStartMarker.size(), kAtemStartMarker) == 0) return kAtemStartMarker;
+    if (text.compare(pos, kAtemMessageMarker.size(), kAtemMessageMarker) == 0) return kAtemMessageMarker;
+    if (text.compare(pos, kAtemEomMarker.size(), kAtemEomMarker) == 0) return kAtemEomMarker;
+    if (text.compare(pos, kAtemEotMarker.size(), kAtemEotMarker) == 0) return kAtemEotMarker;
+    return {};
+}
+
+size_t longest_suffix_matching_atem_marker(const std::string& value) {
+    const std::string_view markers[] = {kAtemStartMarker, kAtemMessageMarker, kAtemEomMarker, kAtemEotMarker};
+    size_t best = 0;
+    for (const std::string_view marker : markers) {
+        const size_t max_len = std::min(value.size(), marker.size() - 1);
+        for (size_t len = max_len; len > best; --len) {
+            if (value.compare(value.size() - len, len, marker.data(), len) == 0) {
+                best = len;
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+// Header text before `<|message|>` is ` to=self` for the first channel (the
+// prompt already emitted `<|start|>assistant`) or `assistant to=user` for the
+// following ones.
+std::string parse_atem_channel_recipient(const std::string& raw_header) {
+    std::string header = trim(raw_header);
+    static const std::string kAssistant = "assistant";
+    if (header.compare(0, kAssistant.size(), kAssistant) == 0 &&
+        (header.size() == kAssistant.size() ||
+         std::isspace(static_cast<unsigned char>(header[kAssistant.size()])))) {
+        header = trim(header.substr(kAssistant.size()));
+    }
+    const size_t to_pos = header.find("to=");
+    if (to_pos == std::string::npos) return {};
+    if (to_pos > 0 && !std::isspace(static_cast<unsigned char>(header[to_pos - 1]))) return {};
+    return trim(header.substr(to_pos + 3));
+}
+
+bool is_atem_reasoning_recipient(const std::string& recipient) {
+    return to_lower_ascii_copy(trim(recipient)) == "self";
+}
+
+bool is_atem_visible_recipient(const std::string& recipient) {
+    const std::string lower = to_lower_ascii_copy(trim(recipient));
+    return lower.empty() || lower == "user" || lower == "commentary";
+}
+
+void emit_atem_event(std::vector<StructuredStreamEvent>& out_events,
+                     StructuredStreamEventType type,
+                     std::string text) {
+    if (text.empty()) return;
+    StructuredStreamEvent event;
+    event.type = type;
+    event.text = std::move(text);
+    out_events.push_back(std::move(event));
+}
+
 } // namespace
 
 std::string escape_json_string(std::string_view value) {
@@ -895,11 +970,290 @@ bool atem_tool_calls_to_tool_call_blocks(const std::string& content,
     return true;
 }
 
+bool AtemChannelStreamParser::in_reasoning() const noexcept {
+    return in_body_ && is_atem_reasoning_recipient(recipient_);
+}
+
+bool AtemChannelStreamParser::CurrentChannelIsTool() const {
+    return !is_atem_visible_recipient(recipient_) && !is_atem_reasoning_recipient(recipient_);
+}
+
+void AtemChannelStreamParser::push(const std::string& text,
+                                   std::vector<StructuredStreamEvent>& out_events) {
+    buffer_ += text;
+    Process(out_events, false);
+}
+
+void AtemChannelStreamParser::finish(std::vector<StructuredStreamEvent>& out_events) {
+    Process(out_events, true);
+    buffer_.clear();
+    FlushChannel(out_events);
+    const std::string trailing = trim(header_);
+    header_.clear();
+    recipient_.clear();
+    if (!trailing.empty() && parse_atem_channel_recipient(trailing).empty()) {
+        emit_atem_event(out_events, StructuredStreamEventType::ContentDelta, trailing);
+    }
+}
+
+void AtemChannelStreamParser::EmitChannelText(std::string_view text,
+                                              std::vector<StructuredStreamEvent>& out_events) {
+    if (text.empty()) return;
+    if (capture_tool_calls_ && CurrentChannelIsTool()) {
+        tool_buffer_.append(text.data(), text.size());
+        return;
+    }
+    if (is_atem_reasoning_recipient(recipient_)) {
+        emit_atem_event(out_events, StructuredStreamEventType::ReasoningDelta, std::string(text));
+        return;
+    }
+    emit_atem_event(out_events, StructuredStreamEventType::ContentDelta, std::string(text));
+}
+
+void AtemChannelStreamParser::FlushChannel(std::vector<StructuredStreamEvent>& out_events) {
+    if (in_body_ && capture_tool_calls_ && CurrentChannelIsTool()) {
+        const std::string body = trim(tool_buffer_);
+        tool_buffer_.clear();
+        if (!body.empty()) {
+            std::vector<ChatToolCall> calls;
+            std::vector<std::string> blocks;
+            if (parse_atem_tool_calls(body, calls) &&
+                atem_tool_calls_to_tool_call_blocks(body, blocks) &&
+                blocks.size() == calls.size()) {
+                for (size_t i = 0; i < blocks.size(); ++i) {
+                    StructuredStreamEvent event;
+                    event.type = StructuredStreamEventType::ToolCallDelta;
+                    event.text = std::move(blocks[i]);
+                    event.tool_calls.push_back(std::move(calls[i]));
+                    out_events.push_back(std::move(event));
+                }
+            } else {
+                emit_atem_event(out_events, StructuredStreamEventType::ContentDelta, body);
+            }
+        }
+    }
+    tool_buffer_.clear();
+    recipient_.clear();
+    header_.clear();
+    in_body_ = false;
+}
+
+void AtemChannelStreamParser::Process(std::vector<StructuredStreamEvent>& out_events, bool final) {
+    constexpr size_t kMaxHeaderBytes = 4096;
+    while (!buffer_.empty()) {
+        if (!in_body_) {
+            // Channel header: `assistant to=user<|message|>` or the very first
+            // ` to=self<|message|>` (the prompt already emitted `<|start|>assistant`).
+            const size_t lt = buffer_.find("<|");
+            if (lt == std::string::npos) {
+                if (!final) {
+                    const size_t hold = longest_suffix_matching_atem_marker(buffer_);
+                    const size_t take = buffer_.size() - hold;
+                    if (take > 0) {
+                        header_.append(buffer_, 0, take);
+                        buffer_.erase(0, take);
+                    }
+                    if (header_.size() > kMaxHeaderBytes) {
+                        // Missing channel markup: keep the text visible.
+                        emit_atem_event(out_events, StructuredStreamEventType::ContentDelta,
+                                        std::move(header_));
+                        header_.clear();
+                    }
+                    return;
+                }
+                header_ += buffer_;
+                buffer_.clear();
+                return;
+            }
+            if (lt > 0) {
+                header_.append(buffer_, 0, lt);
+                buffer_.erase(0, lt);
+                continue;
+            }
+            const std::string_view marker = match_atem_marker(buffer_, 0);
+            if (marker.empty()) {
+                if (!final && longest_suffix_matching_atem_marker(buffer_) == buffer_.size()) {
+                    return; // a partial ATEM marker could still complete
+                }
+                header_.append(buffer_, 0, 2);
+                buffer_.erase(0, 2);
+                continue;
+            }
+            if (marker == kAtemMessageMarker) {
+                recipient_ = parse_atem_channel_recipient(header_);
+                header_.clear();
+                tool_buffer_.clear();
+                in_body_ = true;
+                saw_markup_ = true;
+            } else {
+                header_.clear();
+            }
+            buffer_.erase(0, marker.size());
+            continue;
+        }
+
+        // Channel body: route to=self as reasoning, to=user/commentary as
+        // content, and other recipients to the ATEM tool buffer when captured.
+        const size_t lt = buffer_.find("<|");
+        if (lt == std::string::npos) {
+            if (!final) {
+                const size_t hold = longest_suffix_matching_atem_marker(buffer_);
+                const size_t take = buffer_.size() - hold;
+                EmitChannelText(std::string_view(buffer_.data(), take), out_events);
+                buffer_.erase(0, take);
+                return;
+            }
+            EmitChannelText(buffer_, out_events);
+            buffer_.clear();
+            return;
+        }
+        if (lt > 0) {
+            EmitChannelText(std::string_view(buffer_.data(), lt), out_events);
+            buffer_.erase(0, lt);
+            continue;
+        }
+        const std::string_view marker = match_atem_marker(buffer_, 0);
+        if (marker.empty()) {
+            if (!final && longest_suffix_matching_atem_marker(buffer_) == buffer_.size()) {
+                return;
+            }
+            EmitChannelText("<|", out_events);
+            buffer_.erase(0, 2);
+            continue;
+        }
+        buffer_.erase(0, marker.size());
+        if (marker == kAtemMessageMarker) {
+            continue; // stray message marker inside a channel body
+        }
+        // `<|start|>`, `<|eom|>` and `<|eot|>` close the current channel.
+        FlushChannel(out_events);
+    }
+}
+
+bool atem_channel_markup_present(std::string_view raw_text) {
+    return raw_text.find(kAtemMessageMarker) != std::string_view::npos ||
+           raw_text.find(kAtemEomMarker) != std::string_view::npos ||
+           raw_text.find(kAtemEotMarker) != std::string_view::npos;
+}
+
+AtemChannelParseResult parse_atem_channels(
+        const std::string& raw_text,
+        const std::unordered_set<std::string>* string_param_names) {
+    AtemChannelParseResult result;
+    if (!atem_channel_markup_present(raw_text)) {
+        return result;
+    }
+    result.had_channels = true;
+    std::string pending_header;
+    std::string recipient;
+    std::string body;
+    bool in_channel = false;
+
+    auto flush_channel = [&]() {
+        if (!in_channel) {
+            recipient.clear();
+            body.clear();
+            return;
+        }
+        const std::string channel_recipient = recipient;
+        const std::string trimmed_body = trim(body);
+        recipient.clear();
+        body.clear();
+        in_channel = false;
+        if (trimmed_body.empty()) return;
+        if (is_atem_reasoning_recipient(channel_recipient)) {
+            if (!result.reasoning_content.empty()) result.reasoning_content += "\n";
+            result.reasoning_content += trimmed_body;
+            return;
+        }
+        if (is_atem_visible_recipient(channel_recipient)) {
+            if (!result.content.empty()) result.content += "\n";
+            result.content += trimmed_body;
+            return;
+        }
+        std::vector<ChatToolCall> calls;
+        const bool parsed = string_param_names != nullptr
+            ? parse_atem_tool_calls(trimmed_body, calls, *string_param_names)
+            : parse_atem_tool_calls(trimmed_body, calls);
+        if (parsed) {
+            for (auto& call : calls) {
+                call.id = "call_" + std::to_string(result.tool_calls.size());
+                result.tool_calls.push_back(std::move(call));
+            }
+            return;
+        }
+        // A recipient channel without a parseable ATEM block stays visible.
+        if (!result.content.empty()) result.content += "\n";
+        result.content += trimmed_body;
+    };
+
+    size_t pos = 0;
+    while (pos < raw_text.size()) {
+        const size_t lt = raw_text.find("<|", pos);
+        if (lt == std::string::npos) {
+            if (in_channel) body.append(raw_text, pos, std::string::npos);
+            else pending_header.append(raw_text, pos, std::string::npos);
+            break;
+        }
+        if (lt > pos) {
+            if (in_channel) body.append(raw_text, pos, lt - pos);
+            else pending_header.append(raw_text, pos, lt - pos);
+        }
+        const std::string_view marker = match_atem_marker(raw_text, lt);
+        if (marker.empty()) {
+            if (in_channel) body.append("<|");
+            else pending_header.append("<|");
+            pos = lt + 2;
+            continue;
+        }
+        if (marker == kAtemMessageMarker) {
+            if (in_channel) {
+                body.append(kAtemMessageMarker.data(), kAtemMessageMarker.size());
+            } else {
+                recipient = parse_atem_channel_recipient(pending_header);
+                pending_header.clear();
+                body.clear();
+                in_channel = true;
+            }
+        } else {
+            // `<|start|>`, `<|eom|>` end a channel; `<|eot|>` ends the turn.
+            flush_channel();
+            pending_header.clear();
+        }
+        pos = lt + marker.size();
+    }
+    flush_channel();
+    const std::string trailing = trim(pending_header);
+    pending_header.clear();
+    if (!trailing.empty() && parse_atem_channel_recipient(trailing).empty()) {
+        if (!result.content.empty()) result.content += "\n";
+        result.content += trailing;
+    }
+    return result;
+}
+
 AssistantChatResult parse_assistant_output(
     const std::string& raw_text,
     const std::unordered_set<std::string>* string_param_names) {
     AssistantChatResult result;
     result.raw_text = raw_text;
+
+    if (atem_channel_markup_present(raw_text)) {
+        AtemChannelParseResult channels = parse_atem_channels(raw_text, string_param_names);
+        if (channels.had_channels) {
+            result.reasoning_content = std::move(channels.reasoning_content);
+            result.tool_calls = std::move(channels.tool_calls);
+            result.warnings = std::move(channels.warnings);
+            std::string without_thinking =
+                extract_thinking(channels.content, result.reasoning_content);
+            without_thinking = recover_orphan_think_close(
+                std::move(without_thinking), result.reasoning_content);
+            result.content = strip_leading_think_close_artifacts(
+                extract_tool_calls(without_thinking, result.tool_calls, result.warnings,
+                                   string_param_names));
+            return result;
+        }
+    }
 
     std::string without_thinking = extract_thinking(raw_text, result.reasoning_content);
     without_thinking = recover_orphan_think_close(std::move(without_thinking), result.reasoning_content);

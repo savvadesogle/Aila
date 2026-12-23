@@ -119,6 +119,15 @@ public:
 
     std::vector<int> thinking_close_token_ids() const;
 
+    // Model-declared stop token (tokenizer EOS/EOT plus the model spec's
+    // eos_token_ids, e.g. Muse Glimmer <|eot|> from generation_config.json).
+    bool is_stop_token(int token_id) const;
+    // Decode one generated token; Muse Glimmer keeps its ATEM channel markers
+    // (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`) visible so chat parsing
+    // can separate to=self/to=user channels.
+    std::string decode_generated_token(int token_id) const;
+    std::string decode_generated_tokens(const std::vector<int>& token_ids) const;
+
     // ============================================================
     // Generate response (multi-turn with incremental prefill)
     //

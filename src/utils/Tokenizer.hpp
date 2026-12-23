@@ -62,6 +62,7 @@ public:
     int im_start_id() const { return im_start_id_; }
     int im_end_id() const { return im_end_id_; }
     int eos_id() const { return eos_id_; }
+    int eot_id() const { return eot_id_; }
     int bos_id() const { return bos_id_; }
     int pad_id() const { return pad_id_; }
     const std::string& chat_template() const { return chat_template_; }

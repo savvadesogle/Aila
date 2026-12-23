@@ -879,6 +879,35 @@ void parse_muse_glimmer_text_config(simdjson::dom::element cfg_elem,
     if (cfg.num_key_value_heads <= 0) cfg.num_key_value_heads = cfg.num_attention_heads;
 }
 
+// Muse Glimmer 1.5 publishes its stop set in generation_config.json
+// (eos_token_id: [200001, 200008], where 200008 is <|eot|>, the end of an
+// assistant turn), while config.json only carries the scalar 200001. Merge
+// both so neither the EOS nor the turn-end token is lost.
+void parse_muse_glimmer_generation_config(const std::string& model_dir,
+                                          ModelSpec& spec) {
+    auto& cfg = spec.muse_glimmer_text;
+    const std::string text = read_text_file(model_dir + "/generation_config.json");
+    if (text.empty()) return;
+
+    try {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root = parser.parse(text);
+
+        std::vector<int> generation_eos;
+        if (!read_int64_array(root, "eos_token_id", generation_eos)) {
+            return;
+        }
+        for (int id : generation_eos) {
+            if (std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), id) ==
+                cfg.eos_token_ids.end()) {
+                cfg.eos_token_ids.push_back(id);
+            }
+        }
+    } catch (const std::exception&) {
+        // Non-fatal: config.json eos_token_id remains the stop set.
+    }
+}
+
 void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
     spec.family = ModelFamily::MuseGlimmer;
 
@@ -992,6 +1021,7 @@ bool load_from_dir(const std::string& model_dir,
             parse_diffusion_gemma_generation_config(model_dir, spec);
         } else if (spec.model_type == "muse_glimmer") {
             parse_muse_glimmer(root, spec);
+            parse_muse_glimmer_generation_config(model_dir, spec);
         } else {
             parse_qwen3_dense(root, spec);
         }

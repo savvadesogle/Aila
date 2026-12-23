@@ -1345,7 +1345,8 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         prepared.renderedPromptTemplate = std::move(rendered.text);
         prepared.visionSentinelPrefix = std::move(sentinelPrefix);
     }
-    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>")}) {
+    for (const int candidate : {tokenizer.eos_id(), tokenizer.eot_id(), tokenizer.im_end_id(),
+                                tokenizer.special_token_id("<|endoftext|>")}) {
         if (candidate >= 0 && candidate < tokenizer.vocab_size() && tokenizer.is_eos(candidate) &&
             std::find(prepared.options.stopTokenIds.begin(), prepared.options.stopTokenIds.end(), candidate) == prepared.options.stopTokenIds.end()) {
             prepared.options.stopTokenIds.push_back(candidate);
@@ -1402,6 +1403,8 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
             }
         }
     }
+    prepared.atemChannels = settings.family == ModelFamily::MuseGlimmer ||
+                            tokenizer.special_token_id("<|message|>") >= 0;
     prepared.options.prefillChunkSize = std::min(settings.prefillChunkSize, settings.maxPromptTokens);
     return prepared;
 }
@@ -1706,6 +1709,14 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
 }
 
 std::string DecodeChatToken(const Tokenizer& tokenizer, const PreparedChat& prepared, int32_t tokenId) {
+    if (prepared.atemChannels) {
+        // Muse Glimmer ATEM channel markup must reach the channel parser, so
+        // decode it back from the structural ids instead of dropping it.
+        for (const char* marker : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"}) {
+            const int markerId = tokenizer.special_token_id(marker);
+            if (markerId >= 0 && tokenId == markerId) return marker;
+        }
+    }
     if (!prepared.chatRequest.tools.empty() && prepared.chatRequest.tool_choice != chat::ToolChoice::None) {
         for (const char* marker : {"<tool_call>", "</tool_call>"}) {
             const int markerId = tokenizer.special_token_id(marker);
@@ -1794,7 +1805,9 @@ struct ChatOutput::State {
     Json::Value toolCalls{Json::arrayValue};
     IncrementalToolState activeTool;
     std::optional<ApiError> failure;
+    bool atemChannels = false;
     chat::StructuredStreamParser parser;
+    chat::AtemChannelStreamParser atemParser;
     StopMatcher stopMatcher;
     bool explicitTokenMode = false;
     uint64_t reasoningTokens = 0;
@@ -1816,6 +1829,7 @@ struct ChatOutput::State {
           requireTool(prepared.chatRequest.tool_choice == chat::ToolChoice::Required || prepared.chatRequest.tool_choice == chat::ToolChoice::Function),
           forcedFunction(prepared.chatRequest.tool_choice == chat::ToolChoice::Function ? prepared.chatRequest.tool_choice_function_name : ""),
           allowedTools(prepared.allowedTools.begin(), prepared.allowedTools.end()),
+          atemChannels(prepared.atemChannels),
           stopMatcher(prepared.stopSequences) {
         for (const auto& tool : prepared.chatRequest.tools) {
             declaredTools.insert(tool.name);
@@ -2435,7 +2449,10 @@ struct ChatOutput::State {
         std::vector<chat::StructuredStreamEvent> events;
         std::string deltaText;
         std::string deltaField;
-        const bool wasInReasoning = parser.in_reasoning();
+        const bool wasInReasoning = atemChannels ? atemParser.in_reasoning() : parser.in_reasoning();
+        if (atemChannels) {
+            atemParser.set_capture_tool_calls(extractTools);
+        }
         bool sawReasoningDelta = false;
         const bool useToolSink = stream && extractTools;
         auto toolSink = [&](std::string_view chunk, bool closed) {
@@ -2458,7 +2475,9 @@ struct ChatOutput::State {
                 }
             }
             events.clear();
-            if (useToolSink) {
+            if (atemChannels) {
+                atemParser.push(input.substr(offset, end - offset), events);
+            } else if (useToolSink) {
                 parser.push_with_tool_sink(input.substr(offset, end - offset), events, toolSink);
             } else {
                 parser.push(input.substr(offset, end - offset), events);
@@ -2467,7 +2486,9 @@ struct ChatOutput::State {
             if (stopHit) break;
             offset = end;
         }
-        if (singleToken && !bytes.empty() && (wasInReasoning || parser.in_reasoning() || sawReasoningDelta)) {
+        if (singleToken && !bytes.empty() &&
+            (wasInReasoning || (atemChannels ? atemParser.in_reasoning() : parser.in_reasoning()) ||
+             sawReasoningDelta)) {
             ++reasoningTokens;
         }
         FlushDelta(deltaText, deltaField, frames);
@@ -2560,8 +2581,9 @@ struct ChatOutput::State {
                     std::vector<chat::StructuredStreamEvent> events;
                     std::string tailText;
                     std::string tailField;
-                    const bool endedInReasoning = parser.in_reasoning();
-                    if (stream && extractTools &&
+                    const bool endedInReasoning = atemChannels ? atemParser.in_reasoning()
+                                                                : parser.in_reasoning();
+                    if (!atemChannels && stream && extractTools &&
                         activeTool.mode == IncrementalToolState::Mode::XmlStreaming &&
                         summary.endReason == wire::EndReason::Length) {
                         FlushToolArgDeltas(frames);
@@ -2571,7 +2593,7 @@ struct ChatOutput::State {
                             warnings.emplace_back("Truncated streamed XML tool_call block at token limit");
                         }
                     } else {
-                        if (stream && extractTools) {
+                        if (!atemChannels && stream && extractTools) {
                             auto finishSink = [&](std::string_view chunk, bool closed) {
                                 // StructuredStreamParser only holds a partial prefix of "</tool_call>"
                                 // in State::ToolCall. When StopToken arrives mid-closing-tag after
@@ -2590,6 +2612,8 @@ struct ChatOutput::State {
                                 HandleToolSinkChunk(chunk, closed, tailText, tailField, frames);
                             };
                             parser.finish_with_tool_sink(events, finishSink);
+                        } else if (atemChannels) {
+                            atemParser.finish(events);
                         } else {
                             parser.finish(events);
                         }

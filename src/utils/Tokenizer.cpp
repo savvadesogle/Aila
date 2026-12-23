@@ -1365,6 +1365,8 @@ std::string Tokenizer::decode(int token_id) const {
         if (token == "<think>" || token == "</think>" || token == "<asr_text>") {
             return token;
         }
+        // Muse Glimmer ATEM channel markers are kept out of the global decode:
+        // chat paths decode them explicitly (DecodeChatToken / CLI generation).
         return "";
     }
     if (added_token_ids_.count(token_id)) {
