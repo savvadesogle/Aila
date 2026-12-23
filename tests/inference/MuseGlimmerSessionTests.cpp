@@ -1032,10 +1032,12 @@ void test_backend_reload_and_legacy_truncate(const std::string& modelDirectory,
 
 // A5 regression: SetExecutionPolicy() must retire the compiled L0 decode plan
 // when a policy field the backend consumes really changes, and must stay a
-// no-op (keeping the compiled command list) when it does not. The compile log
-// is the observable: one compile for the first decode, none while the policy is
-// unchanged, one more after the change, and the decode that reuses the rebuilt
-// plan has to stay within the usual logit tolerance of the eager path.
+// no-op (keeping the compiled command list) when it does not. The observable is
+// the per-session compile counter, not log wording: one compile for the first
+// decode, none while the policy is unchanged, and one more on the SAME session
+// that already holds a plan after the change (the epoch check). A fresh session
+// then checks that a plan compiled under the new policy stays within the usual
+// logit tolerance and picks the same argmax as eager.
 void test_backend_policy_change_retires_l0_plan(const std::string& modelDirectory,
                                                 const GoldenFixture& golden) {
     std::cout << "[RUN] Policy change retires the L0 decode plan; an unchanged policy is a no-op"
@@ -1081,63 +1083,93 @@ void test_backend_policy_change_retires_l0_plan(const std::string& modelDirector
     check_logits(read_logits(backend.Forward(ctx, *session, promptIds.data_as<int>(), rows)),
                  vocab, "Policy test prompt prefill");
 
-    LogCapture compiled;
-    {
-        ScopedLogCapture capture(compiled);
-        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
-        check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
-                     vocab, "Policy test first decode");
-    }
-    expect(compiled.contains("[MuseGlimmer L0Decode] compiled"),
+    ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+    check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
+                 vocab, "Policy test first decode");
+    expect(session->L0PlanCompileCount() == 1,
            "The first single-token decode did not compile an L0 decode plan");
 
     // Re-applying the policy that is already in effect must not disturb the
     // compiled plan: the next decode has to reuse it without recompiling.
-    backend.SetExecutionPolicy(backend.GetExecutionPolicy());
-    LogCapture reused;
-    {
-        ScopedLogCapture capture(reused);
-        ctx.memcpy_h2d(stepIds.data(), &second, sizeof(int32_t));
-        check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
-                     vocab, "Policy test unchanged-policy decode");
-    }
-    expect(!reused.contains("[MuseGlimmer L0Decode] compiled"),
+    const aila::ExecutionPolicy samePolicy = backend.GetExecutionPolicy();
+    backend.SetExecutionPolicy(samePolicy);
+    ctx.memcpy_h2d(stepIds.data(), &second, sizeof(int32_t));
+    check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
+                 vocab, "Policy test unchanged-policy decode");
+    expect(session->L0PlanCompileCount() == 1,
            "An unchanged execution policy retired the L0 decode plan");
 
+    // Eager reference at the same KV state, established under the OLD policy
+    // (a debug hidden capture makes ForwardStage take the eager path). Both
+    // sides then take the third decode under the changed policy.
+    auto eagerThird = backend.CreateSession(ctx);
+    expect(eagerThird != nullptr,
+           "Direct backend CreateSession failed for the eager same-state reference");
+    HiddenCapture ignoredHidden;
+    {
+        ScopedHiddenCapture capture(ignoredHidden);
+        (void)backend.Forward(ctx, *eagerThird, promptIds.data_as<int>(), rows);
+        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+        (void)backend.Forward(ctx, *eagerThird, stepIds.data_as<int>(), 1);
+        ctx.memcpy_h2d(stepIds.data(), &second, sizeof(int32_t));
+        (void)backend.Forward(ctx, *eagerThird, stepIds.data_as<int>(), 1);
+    }
+
     // Flipping a field this backend consumes (bnb4_onednn_min_m drives
-    // Bnb4BitLinear::apply_policy) must drop the stale plan and recompile. The
-    // rebuilt decode runs in a fresh session so it lands on the first decode
-    // step, where the L0-vs-eager drift is smallest: the fixture's later greedy
-    // steps are near-ties (golden step 3 turns on a 0.0096 margin).
+    // Bnb4BitLinear::apply_policy) bumps the policy epoch. The very next decode
+    // on the session that ALREADY holds a plan must retire that plan and
+    // recompile: a cached plan carrying a stale epoch has to force need_rebuild.
     aila::ExecutionPolicy changedPolicy = backend.GetExecutionPolicy();
     changedPolicy.bnb4_onednn_min_m += 64;
     backend.SetExecutionPolicy(changedPolicy);
+    ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+    const std::vector<float> changedLogits =
+        read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1));
+    expect(session->L0PlanCompileCount() == 2,
+           "A changed execution policy kept replaying the stale L0 decode plan");
+    check_logits(changedLogits, vocab, "Policy test same-session decode after the change");
+
+    // Step 3 of the fixture's greedy sequence is a near-tie (golden margin
+    // 0.0096), so the same-session comparison asserts numeric distance only.
+    std::vector<float> eagerThirdLogits;
+    {
+        ScopedHiddenCapture capture(ignoredHidden);
+        eagerThirdLogits =
+            read_logits(backend.Forward(ctx, *eagerThird, stepIds.data_as<int>(), 1));
+    }
+    const LogitParity sameStateParity = compare_logits(changedLogits, eagerThirdLogits);
+    std::cout << "[INFO] Same-session rebuilt L0 plan decode vs eager decode: max_abs_diff="
+              << std::fixed << std::setprecision(6) << sameStateParity.maxAbsDiff
+              << ", cosine=" << sameStateParity.cosine << ", argmax=L0 "
+              << sameStateParity.actualTop1 << " (eager " << sameStateParity.expectedTop1
+              << ")" << std::endl;
+    expect(sameStateParity.maxAbsDiff <= kMaxAbsLogitDelta,
+           "The same-session decode after the policy change drifted more than 0.05 from "
+           "the eager decode");
+
+    // Fresh session under the new policy: its first decode compiles the new plan
+    // at a non-tie step, so the argmax parity check is meaningful here.
     auto rebuiltSession = backend.CreateSession(ctx);
     expect(rebuiltSession != nullptr,
            "Direct backend CreateSession failed after the policy change");
     check_logits(read_logits(
                      backend.Forward(ctx, *rebuiltSession, promptIds.data_as<int>(), rows)),
                  vocab, "Policy test rebuilt-session prompt prefill");
-    LogCapture rebuilt;
-    std::vector<float> rebuiltLogits;
-    {
-        ScopedLogCapture capture(rebuilt);
-        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
-        rebuiltLogits =
-            read_logits(backend.Forward(ctx, *rebuiltSession, stepIds.data_as<int>(), 1));
-    }
-    expect(rebuilt.contains("[MuseGlimmer L0Decode] compiled"),
-           "A changed execution policy kept replaying the stale L0 decode plan");
+    ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+    const std::vector<float> rebuiltLogits =
+        read_logits(backend.Forward(ctx, *rebuiltSession, stepIds.data_as<int>(), 1));
+    expect(rebuiltSession->L0PlanCompileCount() == 1,
+           "A fresh session after the policy change did not compile an L0 decode plan");
     check_logits(rebuiltLogits, vocab, "Policy test rebuilt decode");
 
     // Reference for the rebuilt plan: the same prompt and token through the
     // eager decode path (a debug hidden capture disables the L0 attempt in
     // ForwardStage), the same comparison the dense-BF16 lm_head check makes.
     auto eagerSession = backend.CreateSession(ctx);
-    HiddenCapture ignoredHidden;
+    HiddenCapture ignoredRebuiltHidden;
     std::vector<float> eagerLogits;
     {
-        ScopedHiddenCapture capture(ignoredHidden);
+        ScopedHiddenCapture capture(ignoredRebuiltHidden);
         (void)backend.Forward(ctx, *eagerSession, promptIds.data_as<int>(), rows);
         ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
         eagerLogits =

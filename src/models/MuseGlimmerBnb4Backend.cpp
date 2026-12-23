@@ -286,18 +286,23 @@ void MuseGlimmerBnb4Backend::free_host_embed_buffers() noexcept {
 }
 
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
-    // Tear down the transport first so follower workers never block on a
-    // boundary whose peer is already being released.
-    if (pp_transport_) {
-        pp_transport_->Abort("MuseGlimmerBnb4Backend shutting down");
-        pp_transport_.reset();
-    }
-    pp_peers_.clear();
-    defaultSession_.reset();
+    // Same teardown order as load(): drain the head context, release the host
+    // embedding buffers, abort the boundary transport so follower workers
+    // never block on a boundary whose peer is being released, then destroy the
+    // head session while the follower contexts it holds peer sessions for are
+    // still alive. ~Session tears down its L0 plan and synchronizes each
+    // session's context, so pp_peers_ must not be cleared first even though the
+    // member declaration order would destroy it first.
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
     free_host_embed_buffers();
+    if (pp_transport_) {
+        pp_transport_->Abort("MuseGlimmerBnb4Backend shutting down");
+        pp_transport_.reset();
+    }
+    defaultSession_.reset();
+    pp_peers_.clear();
 }
 
 std::unique_ptr<MuseGlimmerBnb4Backend::Session>

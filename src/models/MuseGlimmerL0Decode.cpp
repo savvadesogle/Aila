@@ -500,6 +500,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
     l0_barrier(cl, plan->ev_done);
     l0_check(zeCommandListClose(cl), "zeCommandListClose");
     session.l0_plan_ = std::move(plan);
+    ++session.l0PlanCompileCount_;
 
     AILA_LOG_INFO("[MuseGlimmer L0Decode] compiled stage layers=[%d,%d) input_hidden=%d emit_logits=%d "
                    "host_embed=%d head=%s",

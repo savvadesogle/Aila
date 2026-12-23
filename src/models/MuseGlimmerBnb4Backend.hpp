@@ -141,6 +141,10 @@ public:
         std::size_t CacheBytes() const { return cacheBytes_; }
         // Own + follower-stage cache bytes (head sessions only).
         std::size_t TotalCacheBytes() const;
+        // Test/diagnostic only: number of L0 decode command lists this session
+        // has compiled. Distinguishes plan reuse from a rebuild without
+        // depending on log wording.
+        uint64_t L0PlanCompileCount() const noexcept { return l0PlanCompileCount_; }
 
     private:
         friend class MuseGlimmerBnb4Backend;
@@ -171,6 +175,7 @@ public:
         std::shared_ptr<const SessionOwner> owner_;
         std::vector<KvLayer> kvLayers_;
         std::unique_ptr<L0DecodePlan, L0DecodePlanDeleter> l0_plan_;
+        uint64_t l0PlanCompileCount_ = 0;
         int capacity_ = 0;
         int currentLen_ = 0;
         int cacheLayerCount_ = 0;
@@ -453,7 +458,10 @@ private:
 
     // Pipeline parallelism (PP). Declaration order keeps pp_transport_ after
     // pp_peers_ so the destructor can abort and drop the transport before the
-    // follower stages (worker -> backend -> weights -> ctx).
+    // follower stages (worker -> backend -> weights -> ctx). defaultSession_ is
+    // declared above pp_peers_, so the destructor resets the head session
+    // explicitly before clearing pp_peers_: the head Session still holds
+    // follower peer sessions whose ~Session touches the peer contexts.
     PipelineStageConfig stage_cfg_{};
     struct PeerStage {
         std::unique_ptr<Context> ctx;
