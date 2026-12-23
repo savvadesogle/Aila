@@ -1150,6 +1150,11 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
     stats_.rollback_ms += elapsed_ms(t6, t7);
     stats_.ctx_append_ms += elapsed_ms(t7, t8);
 
+    static const bool s_log_stats = aila::env::read_flag("AILA_DFLASH2_LOG_STATS", false);
+    if (s_log_stats && (res.stopped_eos || res.stopped_budget || (stats_.verify_steps % 8 == 0))) {
+        AILA_LOG_INFO("%s", stats_.FormatSummary().c_str());
+    }
+
     return res;
 }
 
@@ -1473,6 +1478,11 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     stats_.verify_ms += elapsed_ms(t4, t5);
     stats_.rollback_ms += elapsed_ms(t6, t7);
     stats_.ctx_append_ms += elapsed_ms(t7, t8);
+
+    static const bool s_log_stats = aila::env::read_flag("AILA_DFLASH2_LOG_STATS", false);
+    if (s_log_stats && (res.stopped_eos || res.stopped_budget || (stats_.verify_steps % 8 == 0))) {
+        AILA_LOG_INFO("%s", stats_.FormatSummary().c_str());
+    }
 
     return res;
 }

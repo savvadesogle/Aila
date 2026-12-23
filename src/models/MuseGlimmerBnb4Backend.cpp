@@ -1642,31 +1642,38 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
                 ? aurex::TensorView::make_1d(output.data(), cfg_.vocab_size, aurex::DType::BF16)
                 : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
             aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nullptr);
-        } else if (rows <= 16) {
-            for (int off = 0; off < rows; off += 4) {
-                const int chunk = std::min(4, rows - off);
-                const auto xc = (chunk == 1)
-                    ? aurex::TensorView::make_1d(
-                          input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
-                          hidden_size_, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(
-                          input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
-                          chunk, hidden_size_, aurex::DType::BF16);
-                const auto yc = (chunk == 1)
-                    ? aurex::TensorView::make_1d(
-                          output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
-                          cfg_.vocab_size, aurex::DType::BF16)
-                    : aurex::TensorView::make_2d(
-                          output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
-                          chunk, cfg_.vocab_size, aurex::DType::BF16);
-                aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64, nullptr);
-            }
         } else {
-            const auto x_v = aurex::TensorView::make_2d(
-                input.data(), rows, hidden_size_, aurex::DType::BF16);
-            const auto y_v = aurex::TensorView::make_2d(
-                output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-            aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+            const bool gemm_ok =
+                ((hidden_size_ & 63) == 0) &&
+                ((reinterpret_cast<std::uintptr_t>(input.data()) & 63u) == 0) &&
+                ((reinterpret_cast<std::uintptr_t>(lm_head_nf4_weight_.data()) & 31u) == 0) &&
+                ((reinterpret_cast<std::uintptr_t>(output.data()) & 31u) == 0);
+            if (gemm_ok) {
+                const auto x_v = aurex::TensorView::make_2d(
+                    input.data(), rows, hidden_size_, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(
+                    output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemm_nf4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nullptr);
+            } else {
+                for (int off = 0; off < rows; off += 4) {
+                    const int chunk = std::min(4, rows - off);
+                    const auto xc = (chunk == 1)
+                        ? aurex::TensorView::make_1d(
+                              input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                              hidden_size_, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(
+                              input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
+                              chunk, hidden_size_, aurex::DType::BF16);
+                    const auto yc = (chunk == 1)
+                        ? aurex::TensorView::make_1d(
+                              output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                              cfg_.vocab_size, aurex::DType::BF16)
+                        : aurex::TensorView::make_2d(
+                              output.data_as<bf16>() + static_cast<size_t>(off) * cfg_.vocab_size,
+                              chunk, cfg_.vocab_size, aurex::DType::BF16);
+                    aurex::gemv_nf4_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64, nullptr);
+                }
+            }
         }
         return;
     }
@@ -1676,14 +1683,26 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
         const auto s_v = aurex::TensorView::make_2d(
             lm_head_q8_scale_.data(), cfg_.vocab_size, hidden_size_ / 64,
             lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-        if (rows <= 4) {
+        const bool wide_aligned = ((hidden_size_ & 255) == 0) && (cfg_.vocab_size >= 512) &&
+            ((reinterpret_cast<std::uintptr_t>(lm_head_q8_weight_.data()) & 63u) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(input.data()) & 63u) == 0);
+        if (rows <= 4 || (wide_aligned && (rows == 8 || rows == 15 || rows == 16))) {
             const auto x_v = aurex::TensorView::make_2d(
                 input.data(), rows, hidden_size_, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_2d(
                 output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
             aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
         } else if (rows <= 16) {
-            for (int off = 0; off < rows; off += 4) {
+            int off = 0;
+            if (wide_aligned && rows > 8) {
+                const auto xc = aurex::TensorView::make_2d(
+                    input.data_as<bf16>(), 8, hidden_size_, aurex::DType::BF16);
+                const auto yc = aurex::TensorView::make_2d(
+                    output.data_as<bf16>(), 8, cfg_.vocab_size, aurex::DType::BF16);
+                aurex::gemv_w8a16_bf16(ctx.aurex(), w_v, s_v, xc, yc, 64);
+                off = 8;
+            }
+            for (; off < rows; off += 4) {
                 const int chunk = std::min(4, rows - off);
                 const auto xc = aurex::TensorView::make_2d(
                     input.data_as<bf16>() + static_cast<size_t>(off) * hidden_size_,
