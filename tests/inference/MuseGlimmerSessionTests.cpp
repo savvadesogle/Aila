@@ -1030,6 +1030,131 @@ void test_backend_reload_and_legacy_truncate(const std::string& modelDirectory,
            "truncate_kv_cache did not rewind to the requested length");
 }
 
+// A5 regression: SetExecutionPolicy() must retire the compiled L0 decode plan
+// when a policy field the backend consumes really changes, and must stay a
+// no-op (keeping the compiled command list) when it does not. The compile log
+// is the observable: one compile for the first decode, none while the policy is
+// unchanged, one more after the change, and the decode that reuses the rebuilt
+// plan has to stay within the usual logit tolerance of the eager path.
+void test_backend_policy_change_retires_l0_plan(const std::string& modelDirectory,
+                                                const GoldenFixture& golden) {
+    std::cout << "[RUN] Policy change retires the L0 decode plan; an unchanged policy is a no-op"
+              << std::endl;
+    Context ctx;
+    ModelSpec spec;
+    std::string error;
+    const bool specOk = aila::modelspec::load_from_dir(modelDirectory, spec, &error);
+    expect(specOk, "ModelSpec::load_from_dir failed for the fixture: " + error);
+    ModelWeights weights =
+        LoadModelWeightsLazy(modelDirectory, ctx, /*include_visual=*/false);
+    MuseGlimmerBnb4Backend backend;
+    const bool loadOk = backend.load(ctx, weights, spec, kCapacity, &error);
+    expect(loadOk, "Direct backend load failed: " + error);
+
+    const int vocab = golden.vocabSize;
+    auto read_logits = [&](const Tensor& logits) {
+        std::vector<uint16_t> bits(static_cast<size_t>(vocab));
+        ctx.memcpy_d2h(bits.data(), logits.data(), bits.size() * sizeof(uint16_t));
+        std::vector<float> values(bits.size());
+        for (size_t i = 0; i < bits.size(); ++i) {
+            const uint32_t raw = static_cast<uint32_t>(bits[i]) << 16;
+            float converted = 0.0f;
+            std::memcpy(&converted, &raw, sizeof(converted));
+            values[i] = converted;
+        }
+        return values;
+    };
+
+    const int rows = static_cast<int>(golden.promptIds.size());
+    expect(golden.greedyGenerated.size() >= 2,
+           "golden.json greedy generation is too short for the policy-change check");
+    Tensor promptIds = Tensor::allocate(ctx, {rows}, aila::DType::s32);
+    ctx.memcpy_h2d(promptIds.data(), golden.promptIds.data(),
+                   static_cast<size_t>(rows) * sizeof(int));
+    Tensor stepIds = Tensor::allocate(ctx, {1}, aila::DType::s32);
+
+    const int32_t first = golden.greedyGenerated[0];
+    const int32_t second = golden.greedyGenerated[1];
+
+    auto session = backend.CreateSession(ctx);
+    expect(session != nullptr, "Direct backend CreateSession failed");
+    check_logits(read_logits(backend.Forward(ctx, *session, promptIds.data_as<int>(), rows)),
+                 vocab, "Policy test prompt prefill");
+
+    LogCapture compiled;
+    {
+        ScopedLogCapture capture(compiled);
+        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+        check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
+                     vocab, "Policy test first decode");
+    }
+    expect(compiled.contains("[MuseGlimmer L0Decode] compiled"),
+           "The first single-token decode did not compile an L0 decode plan");
+
+    // Re-applying the policy that is already in effect must not disturb the
+    // compiled plan: the next decode has to reuse it without recompiling.
+    backend.SetExecutionPolicy(backend.GetExecutionPolicy());
+    LogCapture reused;
+    {
+        ScopedLogCapture capture(reused);
+        ctx.memcpy_h2d(stepIds.data(), &second, sizeof(int32_t));
+        check_logits(read_logits(backend.Forward(ctx, *session, stepIds.data_as<int>(), 1)),
+                     vocab, "Policy test unchanged-policy decode");
+    }
+    expect(!reused.contains("[MuseGlimmer L0Decode] compiled"),
+           "An unchanged execution policy retired the L0 decode plan");
+
+    // Flipping a field this backend consumes (bnb4_onednn_min_m drives
+    // Bnb4BitLinear::apply_policy) must drop the stale plan and recompile. The
+    // rebuilt decode runs in a fresh session so it lands on the first decode
+    // step, where the L0-vs-eager drift is smallest: the fixture's later greedy
+    // steps are near-ties (golden step 3 turns on a 0.0096 margin).
+    aila::ExecutionPolicy changedPolicy = backend.GetExecutionPolicy();
+    changedPolicy.bnb4_onednn_min_m += 64;
+    backend.SetExecutionPolicy(changedPolicy);
+    auto rebuiltSession = backend.CreateSession(ctx);
+    expect(rebuiltSession != nullptr,
+           "Direct backend CreateSession failed after the policy change");
+    check_logits(read_logits(
+                     backend.Forward(ctx, *rebuiltSession, promptIds.data_as<int>(), rows)),
+                 vocab, "Policy test rebuilt-session prompt prefill");
+    LogCapture rebuilt;
+    std::vector<float> rebuiltLogits;
+    {
+        ScopedLogCapture capture(rebuilt);
+        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+        rebuiltLogits =
+            read_logits(backend.Forward(ctx, *rebuiltSession, stepIds.data_as<int>(), 1));
+    }
+    expect(rebuilt.contains("[MuseGlimmer L0Decode] compiled"),
+           "A changed execution policy kept replaying the stale L0 decode plan");
+    check_logits(rebuiltLogits, vocab, "Policy test rebuilt decode");
+
+    // Reference for the rebuilt plan: the same prompt and token through the
+    // eager decode path (a debug hidden capture disables the L0 attempt in
+    // ForwardStage), the same comparison the dense-BF16 lm_head check makes.
+    auto eagerSession = backend.CreateSession(ctx);
+    HiddenCapture ignoredHidden;
+    std::vector<float> eagerLogits;
+    {
+        ScopedHiddenCapture capture(ignoredHidden);
+        (void)backend.Forward(ctx, *eagerSession, promptIds.data_as<int>(), rows);
+        ctx.memcpy_h2d(stepIds.data(), &first, sizeof(int32_t));
+        eagerLogits =
+            read_logits(backend.Forward(ctx, *eagerSession, stepIds.data_as<int>(), 1));
+    }
+    const LogitParity parity = compare_logits(rebuiltLogits, eagerLogits);
+    std::cout << "[INFO] Rebuilt L0 plan decode vs eager decode: max_abs_diff="
+              << std::fixed << std::setprecision(6) << parity.maxAbsDiff
+              << ", cosine=" << parity.cosine << ", argmax=rebuilt " << parity.actualTop1
+              << " (eager " << parity.expectedTop1 << ")" << std::endl;
+    expect(parity.maxAbsDiff <= kMaxAbsLogitDelta,
+           "Decode after the policy change drifted more than 0.05 from the eager decode");
+    expect(parity.actualTop1 == parity.expectedTop1,
+           "Decode after the policy change picked a different argmax token than the eager "
+           "decode");
+}
+
 void run_tests(const std::string& modelDirectory, const std::string& goldenPath) {
     // A2: pin the dense BF16 lm_head (zero-copy NT head) selection for the whole
     // run so the L0 decode graph is exercised on the tiny fixture.
@@ -1748,6 +1873,7 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
     }
 
     test_backend_reload_and_legacy_truncate(modelDirectory, golden);
+    test_backend_policy_change_retires_l0_plan(modelDirectory, golden);
 
     // --- Real-geometry direct ring SDPA parity (head_dim=128, window=2048) ---
     std::cout << "[RUN] Real-geometry attention_decode_ring_bf16 parity (pos=2047/2048/4096/8192)"

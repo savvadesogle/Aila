@@ -73,6 +73,20 @@ void copy_rows_into_slice(Context& ctx, const Tensor& src, Tensor& slice,
     });
 }
 
+// ExecutionPolicy fields that actually reach this backend: the Linear and
+// Bnb4BitLinear projections (ApplyPolicy / apply_policy) and the lm_head GEMV
+// form, plus the KV policy CreateSession validates. A change to any of them can
+// alter the kernels an L0 decode command list baked in, so it has to retire the
+// cached plans; q3/q35-only fields never affect Muse Glimmer decode.
+bool policy_affects_muse_decode(const aila::ExecutionPolicy& a,
+                                const aila::ExecutionPolicy& b) {
+    return a.bf16_gemv != b.bf16_gemv ||
+           a.kv_quant != b.kv_quant ||
+           a.bnb4_fused_prefill_mode != b.bnb4_fused_prefill_mode ||
+           a.bnb4_gemm_xmx != b.bnb4_gemm_xmx ||
+           a.bnb4_onednn_min_m != b.bnb4_onednn_min_m;
+}
+
 // Writes chunk rows [rows, kv_heads * head_dim] into a sliding-window ring
 // [kv_heads, ring_rows, head_dim] at slot (start_pos + row) % ring_rows.
 // Only the newest min(rows, ring_rows) rows are stored: when one chunk spans
@@ -461,7 +475,17 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     // execution slot only after its queue has finished.
     if (context_) context_->synchronize();
     free_host_embed_buffers();
+    // Pipeline state from a previous load is part of the old execution slot
+    // too. Abort the boundary transport first so no follower stage worker stays
+    // blocked on a handshake with a peer that is about to go away, then drop
+    // the head session (its peer_sessions_ still point at the follower
+    // contexts) before tearing the follower stages down.
+    if (pp_transport_) {
+        pp_transport_->Abort("MuseGlimmerBnb4Backend reloading");
+        pp_transport_.reset();
+    }
     defaultSession_.reset();
+    pp_peers_.clear();
     sessionOwner_.reset();
     layers_.clear();
     qk_norm_ones_ = Tensor();
@@ -486,6 +510,15 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     mask_kv_capacity_ = 0;
     kv_full_capacity_ = 0;
     ring_scratch_rows_ = 0;
+    // A follower stage receives its PipelineStageConfig from the head before
+    // this load() runs (stage_id > 0), so that config is live input and stays.
+    // The head's own config is re-discovered from the environment below, so
+    // whatever the previous load left behind must not survive: a reload without
+    // PP would otherwise keep the old stage_count and layer split with no
+    // follower stages behind it.
+    if (stage_cfg_.stage_id == 0) {
+        stage_cfg_ = PipelineStageConfig{};
+    }
     embed_weight_ = nullptr;
     embed_host_ = {};
     final_norm_weight_ = nullptr;
@@ -1088,6 +1121,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
 }
 
 void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+    const bool changed = policy_affects_muse_decode(policy_, policy);
     policy_ = policy;
     has_explicit_policy_ = true;
     for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
@@ -1099,6 +1133,22 @@ void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& pol
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    if (!changed) return;
+    // A cached L0 command list is a closed plan compiled under the previous
+    // policy: it bakes in the per-projection kernel form and the lm_head GEMV
+    // path, and it is keyed only on activation buffers, never on the policy.
+    // Bump the epoch so every Session (including the explicit ones the caller
+    // owns and this backend cannot enumerate) rebuilds on its next decode, and
+    // drop the plans we can reach right now so the stale lists are released.
+    ++policy_epoch_;
+    if (defaultSession_) {
+        InvalidateL0DecodePlan(*defaultSession_);
+        for (auto& peer_session : defaultSession_->peer_sessions_) {
+            if (peer_session) InvalidateL0DecodePlan(*peer_session);
+        }
+    }
+    AILA_LOG_INFO("[MuseGlimmer] Execution policy changed: retired cached L0 decode plans (epoch=%llu)",
+                  static_cast<unsigned long long>(policy_epoch_));
 }
 
 void MuseGlimmerBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len, int scratch_seq) {

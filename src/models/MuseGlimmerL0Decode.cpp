@@ -153,6 +153,10 @@ struct MuseGlimmerBnb4Backend::L0DecodePlan {
     bool emit_logits = false;
     bool host_embed = false;
     size_t embed_row_bytes = 0;
+    // Backend policy epoch this command list was compiled under. The closed
+    // list bakes in the per-projection kernel form picked from the execution
+    // policy, so a policy change must retire it instead of replaying it.
+    uint64_t policy_epoch = 0;
 
     // Key pointers used to detect reallocation / invalidation.
     const void* key_hidden = nullptr;
@@ -261,6 +265,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
     plan->actx = &actx;
     plan->input_is_hidden = input_is_hidden;
     plan->emit_logits = emit_logits;
+    plan->policy_epoch = policy_epoch_;
     plan->host_embed = (!input_is_hidden && embed_host_.valid());
     plan->embed_row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
 
@@ -516,6 +521,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
         session.l0_plan_->actx != &actx ||
         session.l0_plan_->input_is_hidden != input_is_hidden ||
         session.l0_plan_->emit_logits != emit_logits ||
+        session.l0_plan_->policy_epoch != policy_epoch_ ||
         session.l0_plan_->key_hidden != buf_.hidden.data() ||
         session.l0_plan_->key_normed != buf_.normed.data() ||
         session.l0_plan_->key_qkv != buf_.qkv.data() ||

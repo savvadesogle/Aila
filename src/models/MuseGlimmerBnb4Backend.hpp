@@ -445,6 +445,11 @@ private:
 
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;
+    // Bumped whenever SetExecutionPolicy() really changes a policy field this
+    // backend consumes. Every L0 decode plan records the epoch it was built
+    // under, so an explicit Session (owned by the caller, invisible to the
+    // backend) still rebuilds its command list on the next decode.
+    uint64_t policy_epoch_ = 0;
 
     // Pipeline parallelism (PP). Declaration order keeps pp_transport_ after
     // pp_peers_ so the destructor can abort and drop the transport before the

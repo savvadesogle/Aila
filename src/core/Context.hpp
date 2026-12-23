@@ -741,6 +741,15 @@ public:
     }
 
     void synchronize() {
+        // SYCL-only drain: this waits on q_, the SYCL queue, and never on the
+        // Level Zero compute queue (ze_compute_queue()). A command list replayed
+        // with zeCommandQueueExecuteCommandLists is invisible here, so this call
+        // returning does NOT mean such a replay has finished, and it does not
+        // order our SYCL work before or after one. Whoever submits an L0 command
+        // list owns its completion (zeEventHostSynchronize /
+        // zeCommandQueueSynchronize) before reusing or freeing the memory it
+        // writes; callers that need SYCL work visible to an L0 replay must
+        // drain it here explicitly first.
         // Always attempt to drain, including after a recorded fault. A custom
         // async handler records rather than terminates; explicitly rethrow so
         // DeviceRuntime can fault the domain and stop the remaining requests.
