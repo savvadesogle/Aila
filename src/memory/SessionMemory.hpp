@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -60,7 +61,10 @@ inline int muse_glimmer_layer_kv_rows(const MuseGlimmerTextConfig& config, int c
     const bool sliding =
         config.sliding_window > 0 && config.is_sliding_layer(layer_index);
     if (!sliding) return capacity;
-    return std::min(capacity, 2 * config.sliding_window);
+    // 2 * sliding_window in int would overflow for a window above ~1G rows;
+    // widen first, and remember the ring never exceeds the context capacity.
+    const int64_t ring_rows = 2LL * static_cast<int64_t>(config.sliding_window);
+    return static_cast<int>(std::min<int64_t>(capacity, ring_rows));
 }
 
 // Muse Glimmer 1.5 text sessions keep one BF16 K/V cache per owned decoder

@@ -2,6 +2,9 @@
 #include "inference/Request.hpp"
 #include "inference/Session.hpp"
 #include "utils/EnvUtils.hpp"
+#include "core/Context.hpp"
+#include "utils/ModelSpec.hpp"
+#include "utils/SafeTensors.hpp"
 // Test-only hook into the Muse Glimmer backend: DebugHiddenCapture is a static
 // function pointer, null in production, that lets this test compare the
 // last-token hidden state after every layer with golden.json hidden.*.
@@ -839,6 +842,84 @@ std::string hidden_state_key(size_t index, size_t total) {
     return "layer_" + std::to_string(index - 1);
 }
 
+// BUG-1 regression: a second load() on the same MuseGlimmerBnb4Backend instance
+// must reset every derived buffer/capacity (runtime_hidden_capacity_,
+// verify_logits_*), so the reload reproduces the prefill bit for bit. The same
+// direct instance also covers the legacy truncate_kv_cache() contract: a rewind
+// deeper than the retained sliding ring returns false without throwing and
+// leaves the default session untouched.
+void test_backend_reload_and_legacy_truncate(const std::string& modelDirectory,
+                                             const GoldenFixture& golden) {
+    std::cout << "[RUN] Backend reload resets derived buffers; legacy truncate_kv_cache "
+                 "refuses deep rewinds"
+              << std::endl;
+    Context ctx;
+    ModelSpec spec;
+    std::string error;
+    const bool specOk = aila::modelspec::load_from_dir(modelDirectory, spec, &error);
+    expect(specOk, "ModelSpec::load_from_dir failed for the fixture: " + error);
+    // load() rewrites the centered norm weights in place (1 + w), so every load
+    // gets its own ModelWeights object.
+    ModelWeights firstWeights =
+        LoadModelWeightsLazy(modelDirectory, ctx, /*include_visual=*/false);
+    MuseGlimmerBnb4Backend backend;
+    const bool firstLoadOk = backend.load(ctx, firstWeights, spec, kCapacity, &error);
+    expect(firstLoadOk, "First direct backend load failed: " + error);
+
+    const int rows = static_cast<int>(golden.promptIds.size());
+    Tensor ids = Tensor::allocate(ctx, {rows}, aila::DType::s32);
+    ctx.memcpy_h2d(ids.data(), golden.promptIds.data(),
+                   static_cast<size_t>(rows) * sizeof(int));
+
+    auto read_logits = [&](const Tensor& logits) {
+        std::vector<uint16_t> bits(static_cast<size_t>(golden.vocabSize));
+        ctx.memcpy_d2h(bits.data(), logits.data(), bits.size() * sizeof(uint16_t));
+        std::vector<float> values(bits.size());
+        for (size_t i = 0; i < bits.size(); ++i) {
+            const uint32_t raw = static_cast<uint32_t>(bits[i]) << 16;
+            float converted = 0.0f;
+            std::memcpy(&converted, &raw, sizeof(converted));
+            values[i] = converted;
+        }
+        return values;
+    };
+
+    const std::vector<float> before = read_logits(backend.forward(ctx, ids.data_as<int>(), rows));
+    check_logits(before, golden.vocabSize, "Direct backend prefill");
+    expect(backend.get_current_context_len() == rows,
+           "Direct backend prefill did not advance its default session");
+
+    ModelWeights reloadWeights =
+        LoadModelWeightsLazy(modelDirectory, ctx, /*include_visual=*/false);
+    const bool reloadOk = backend.load(ctx, reloadWeights, spec, kCapacity, &error);
+    expect(reloadOk, "Reload of the same backend instance failed: " + error);
+    expect(backend.get_current_context_len() == 0,
+           "Reload did not drop the previous default session");
+    const std::vector<float> after = read_logits(backend.forward(ctx, ids.data_as<int>(), rows));
+    expect_identical(after, before, "Reload prefill logits");
+    std::cout << "[INFO] Reload prefill logits are bit-identical (vocab " << golden.vocabSize
+              << ")" << std::endl;
+
+    expect(backend.get_current_context_len() == rows,
+           "Reload prefill did not advance its default session");
+    const int deepCut = rows - kFixtureSlidingWindow - 1;
+    expect(deepCut > 0, "golden.json prompt is too short for the deep-rewind check");
+    bool accepted = true;
+    try {
+        accepted = backend.truncate_kv_cache(deepCut);
+    } catch (const std::exception& failure) {
+        throw std::runtime_error(std::string("truncate_kv_cache threw on a deep rewind: ") +
+                                 failure.what());
+    }
+    expect(!accepted, "truncate_kv_cache accepted a rewind deeper than the sliding ring");
+    expect(backend.get_current_context_len() == rows,
+           "Refused truncate_kv_cache changed the context length");
+    expect(backend.truncate_kv_cache(rows - kFixtureSlidingWindow),
+           "truncate_kv_cache refused a rewind equal to the sliding window");
+    expect(backend.get_current_context_len() == rows - kFixtureSlidingWindow,
+           "truncate_kv_cache did not rewind to the requested length");
+}
+
 void run_tests(const std::string& modelDirectory, const std::string& goldenPath) {
     const GoldenFixture golden = load_golden(goldenPath);
     validate_golden(golden);
@@ -1132,6 +1213,35 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
            "Truncate(0) did not empty the session");
     const auto replayZero = forward(session, golden.promptIds, "Truncate(0) full replay");
     expect_identical(replayZero, truncateBaseline, "Truncate(0) full replay");
+    session->Reset();
+
+    std::cout << "[RUN] Truncate refuses a rewind deeper than the retained sliding ring"
+              << std::endl;
+    session->Reset();
+    (void)forward(session, golden.promptIds, "Deep-rewind baseline prefill");
+    const int promptLength = static_cast<int>(golden.promptIds.size());
+    // Rewinding by window + 1 rows would need sliding-ring rows the ring has
+    // already evicted; the backend must refuse it instead of attending to them.
+    const int deepCut = promptLength - kFixtureSlidingWindow - 1;
+    expect(deepCut > 0, "golden.json prompt is too short for the deep-rewind check");
+    bool deepRewindRefused = false;
+    try {
+        (void)session->Truncate(deepCut);
+    } catch (const std::exception& error) {
+        deepRewindRefused = true;
+        std::cout << "[INFO] Truncate(" << deepCut << ") refused: " << error.what() << std::endl;
+    }
+    expect(deepRewindRefused, "Truncate accepted a rewind deeper than the retained sliding ring");
+    expect(session->ContextLength() == promptLength,
+           "A refused Truncate still changed the session context length");
+    // The refusal is atomic: decoding keeps using the untouched prefix.
+    const auto afterRefusal =
+        forward(session, Tokens{golden.greedyGenerated[0]}, "Decode after refused Truncate");
+    session->Reset();
+    (void)forward(session, golden.promptIds, "Deep-rewind replay prefill");
+    const auto replayStep =
+        forward(session, Tokens{golden.greedyGenerated[0]}, "Deep-rewind replay step");
+    expect_identical(afterRefusal, replayStep, "Decode after refused Truncate");
     session->Reset();
 
     std::cout << "[RUN] Greedy RequestState generation with chunked prefill matches the golden tokens"
@@ -1471,6 +1581,8 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
         bigModel.reset();
         std::filesystem::remove_all(tempDir, error);
     }
+
+    test_backend_reload_and_legacy_truncate(modelDirectory, golden);
 }
 
 std::string environment_value(const char* name) {

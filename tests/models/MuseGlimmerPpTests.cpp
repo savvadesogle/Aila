@@ -316,7 +316,10 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
     session->Reset();
 
     // Per-stage session accounting: stage 0 owns 4 of the 8 layers (3 sliding
-    // + 1 full on the fixture pattern [S,S,S,F]x2).
+    // + 1 full on the fixture pattern [S,S,S,F]x2). The PP model reservation
+    // sums the ranges of every stage (head + followers), which equals the
+    // single-device reservation for all layers; the session cache is the head
+    // stage's own slice.
     const std::size_t capacity = static_cast<std::size_t>(model->MaxSequenceLength());
     // Fixture sliding_window=8: sliding layers keep min(capacity, 2*window)=16
     // ring rows (window + one rewind window), full layers keep capacity.
@@ -331,18 +334,21 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
         static_cast<std::size_t>(golden.headDim);
     const std::size_t expectedStageBytes =
         (stageSliding * ringRows + stageFull * capacity) * bytesPerRow;
+    const std::size_t expectedPpReservationBytes = 2 * expectedStageBytes;
     std::cout << "[PPTest] PP reservation=" << model->SessionReservationBytes()
-              << " expected per-stage=" << expectedStageBytes
+              << " expected all-stage=" << expectedPpReservationBytes
               << " session cache=" << session->CacheBytes()
               << " reference full reservation=" << reference.reservationBytes << "\n";
-    require(model->SessionReservationBytes() == expectedStageBytes,
-            "PP session reservation is not sized for the stage layer count");
+    require(model->SessionReservationBytes() == expectedPpReservationBytes,
+            "PP session reservation is not the sum of every stage layer range");
     require(session->CacheBytes() == expectedStageBytes,
             "PP Session::CacheBytes is not the head stage cache size");
     require(reference.reservationBytes == 2 * expectedStageBytes,
             "Single-device reservation is not for all layers");
+    require(model->SessionReservationBytes() == reference.reservationBytes,
+            "PP reservation does not match the single-device all-layer reservation");
     require(session->CacheBytes() <= model->SessionReservationBytes(),
-            "Session cache exceeds the per-stage reservation");
+            "Session cache exceeds the pipeline reservation");
     std::cout << "[PPTest] session accounting by stage OK\n";
     session.reset();
     require(model->ActiveSessions() == 0, "Releasing the session did not reset ActiveSessions");

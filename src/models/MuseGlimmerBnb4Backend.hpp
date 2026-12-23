@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aila { class DFlash2Runtime; }
@@ -193,6 +194,10 @@ public:
     bool owns_layer(int layer_index) const noexcept {
         return layer_index >= stage_layer_begin() && layer_index < stage_layer_end();
     }
+    // Layer ranges [begin, end) of every stage in the pipeline: this stage
+    // first, then the follower stages held by the head backend. The session KV
+    // reservation sums over all of them (see Model.cpp and SessionMemory.hpp).
+    std::vector<std::pair<int, int>> pipeline_stage_layer_ranges() const;
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
     // TODO(PP ping-pong): concurrent two-stage decode overlap is not wired for
     // Muse yet; the engine falls back to the serialized head-relay path.
@@ -311,17 +316,28 @@ private:
         Tensor scores_placeholder;  // [1] f32
     };
 
+    std::unique_ptr<Session> CreateSessionInternal(Context& ctx, bool markExplicit);
     void ValidateSession(const Session& session) const;
     void execute_layer(Context& ctx, MuseGlimmerLayer& layer, int layerIndex,
-                       Session& session, int start_pos, int rows, bool decode);
+                       Session& session, int start_pos, int rows, bool decode,
+                       Tensor& hidden_state);
+    // Validation half of Truncate: runs against the head session and every
+    // follower session before any of them mutates its logical length, so a
+    // refusal (invalid length or a rewind deeper than the retained sliding
+    // ring) leaves every stage untouched.
+    void validate_truncate(const Session& session, int newLength) const;
+    void truncate_local(Session& session, int newLength);
     // Runs this stage's owned layers (optionally starting from an incoming
     // hidden state instead of the embedding) and the tail epilogue when this is
-    // the last stage. Advances this stage's KV cache.
+    // the last stage. Advances this stage's KV cache length unless the caller
+    // orchestrates several stages and commits the advance itself
+    // (`advance_session == false` + explicit `start_pos`).
     // `emit_all_rows_logits` (single-stage DFlash 2 verify only) replaces the
     // last-row epilogue with all-rows final norm + lm_head + epilogue.
     void ForwardStage(Context& ctx, Session& session, const int* token_ids_device,
                       int rows, bool input_is_hidden, bool emit_logits,
-                      bool emit_all_rows_logits = false);
+                      bool emit_all_rows_logits = false, bool advance_session = true,
+                      int explicit_start_pos = -1);
     Tensor& ForwardPipelineHead(Context& ctx, Session& session,
                                 const int* tokenIdsDevice, int count);
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
@@ -331,7 +347,10 @@ private:
     void apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16,
                                        Tensor& logits_f32, int rows);
     void ensure_verify_logits(Context& ctx, int rows);
-    void ensure_runtime_buffers(Context& ctx, int seq_len);
+    // `seq_len` sizes buf_.hidden (the rows a PP boundary transport may write
+    // directly into it); `scratch_seq` (0 = seq_len) sizes every other per-row
+    // buffer and is capped at the internal prefill chunk size.
+    void ensure_runtime_buffers(Context& ctx, int seq_len, int scratch_seq = 0);
     void ensure_prefill_workspace(Context& ctx, int q_len, int kv_len);
     // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
     // head_dim] per K/V (rows = sliding_window).
@@ -372,6 +391,7 @@ private:
     Tensor verifyLogitsView_;
 
     int runtime_seq_capacity_ = 0;
+    int runtime_hidden_capacity_ = 0;
     int mask_q_capacity_ = 0;
     int mask_kv_capacity_ = 0;
     int kv_full_capacity_ = 0;

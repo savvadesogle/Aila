@@ -2247,6 +2247,12 @@ private:
         try {
             mutate();
             device.context.synchronize();
+        } catch (const std::invalid_argument& error) {
+            // A validation refusal (Muse Glimmer refuses a KV rewind deeper
+            // than its retained sliding ring) is a property of the request,
+            // not a GPU failure: surface it as InvalidArgument without
+            // recording a sticky device fault, so the session stays usable.
+            throw Error(ErrorCode::InvalidArgument, error.what());
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -2690,19 +2696,33 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }
         if (muse) {
-            // PP: each stage keeps KV only for its own layers, so the per-session
-            // reservation must follow the head stage's layer count.
+            // PP: every stage keeps KV only for its own layers [begin, end) and
+            // the head backend holds the follower stages, so the per-session
+            // reservation is the sum of every stage's range (head + peers).
+            // A virtual PP split runs both stages on one device, where the sum
+            // is exactly that device's session footprint; a real split gives
+            // the total across the peer devices.
             const auto& museBackend = static_cast<const MuseGlimmerBnb4Backend&>(*loaded->backend);
-            auto updatedRes = aila::memory::muse_glimmer_session_memory(
-                spec.muse_glimmer_text, options.maxSequenceLength, /*kvOffload=*/false,
-                museBackend.stage_layer_count());
+            aila::memory::SessionMemoryReservation updatedRes{0, 0};
+            const auto stageRanges = museBackend.pipeline_stage_layer_ranges();
+            for (const auto& range : stageRanges) {
+                const auto stageRes = aila::memory::muse_glimmer_session_memory(
+                    spec.muse_glimmer_text, options.maxSequenceLength, /*kvOffload=*/false,
+                    /*stage_layer_count=*/0, range.first, range.second);
+                updatedRes.deviceBytes = aila::memory::checked_memory_sum(
+                    updatedRes.deviceBytes, stageRes.deviceBytes);
+                updatedRes.hostBytes = aila::memory::checked_memory_sum(
+                    updatedRes.hostBytes, stageRes.hostBytes);
+            }
             loaded->sessionReservationBytes = updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
             if (museBackend.is_pipeline_stage()) {
-                AILA_LOG_INFO("[MuseGlimmer PP] Session reservation: stage %d/%d layers=%d (~%.1f MB KV)",
+                AILA_LOG_INFO("[MuseGlimmer PP] Session reservation: stage %d/%d stages=%zu "
+                              "head_layers=[%d,%d) (~%.1f MB KV across all stages)",
                               museBackend.pipeline_stage_config().stage_id,
                               museBackend.pipeline_stage_count(),
-                              museBackend.stage_layer_count(),
+                              stageRanges.size(),
+                              museBackend.stage_layer_begin(), museBackend.stage_layer_end(),
                               updatedRes.deviceBytes / (1024.0 * 1024.0));
             }
         }

@@ -30,6 +30,14 @@ int round_up_seq(int v, int granularity) {
     return ((v + granularity - 1) / granularity) * granularity;
 }
 
+// Rows processed per internal prefill chunk. The sliding-window prefill mask
+// is [rows, window - 1 + rows] f32, so one 65K-row call would ask for ~17.8 GB;
+// capping the chunk bounds the mask at roughly 512 * (2048 + 511) * 4 = 5 MB.
+// Residual rows are independent and each chunk's K/V lands at its sequential
+// positions, so chunking is numerically the same computation as any external
+// chunked prefill (only the GEMM row tiling changes).
+constexpr int kMaxPrefillRowsPerChunk = 512;
+
 // Copies cache rows [slice_start, slice_start + slice_len) into a dense
 // [slice_len, kv_heads * head_dim] buffer. Used only by the sliding-window
 // prefill path, where the visible prefix is a bounded tail slice.
@@ -264,6 +272,11 @@ MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
 
 std::unique_ptr<MuseGlimmerBnb4Backend::Session>
 MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
+    return CreateSessionInternal(ctx, /*markExplicit=*/true);
+}
+
+std::unique_ptr<MuseGlimmerBnb4Backend::Session>
+MuseGlimmerBnb4Backend::CreateSessionInternal(Context& ctx, bool markExplicit) {
     if (!sessionOwner_) {
         throw std::logic_error("MuseGlimmerBnb4Backend::CreateSession: model is not loaded");
     }
@@ -289,11 +302,11 @@ MuseGlimmerBnb4Backend::CreateSession(Context& ctx) {
     if (is_pipeline_head()) {
         session->peer_sessions_.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
-            auto peer_session = peer.backend->CreateSession(*peer.ctx);
+            auto peer_session = peer.backend->CreateSessionInternal(*peer.ctx, markExplicit);
             session->peer_sessions_.push_back(std::move(peer_session));
         }
     }
-    explicitSessionsCreated_ = true;
+    if (markExplicit) explicitSessionsCreated_ = true;
     return session;
 }
 
@@ -367,6 +380,12 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         set_error("MuseGlimmerBnb4Backend: sliding_window must be non-negative");
         return false;
     }
+    if (cfg.sliding_window > kMaxContextTokens) {
+        // 2 * sliding_window sizes the ring cache stride; keep it far from the
+        // int range and inside the advertised context ceiling.
+        set_error("MuseGlimmerBnb4Backend: sliding_window exceeds the context ceiling");
+        return false;
+    }
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 ||
         cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
         cfg.head_dim <= 0 || cfg.vocab_size <= 0 ||
@@ -429,6 +448,11 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     logitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
+    runtime_hidden_capacity_ = 0;
+    verify_logits_rows_ = 0;
+    verify_logits_bf16_ = Tensor();
+    verify_logits_f32_ = Tensor();
+    verifyLogitsView_ = Tensor();
     mask_q_capacity_ = 0;
     mask_kv_capacity_ = 0;
     kv_full_capacity_ = 0;
@@ -828,34 +852,48 @@ void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& pol
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
 }
 
-void MuseGlimmerBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
-    if (seq_len <= runtime_seq_capacity_) return;
+void MuseGlimmerBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len, int scratch_seq) {
+    const int want_scratch = scratch_seq > 0 ? scratch_seq : seq_len;
+    const bool need_hidden = seq_len > runtime_hidden_capacity_;
+    const bool need_scratch = want_scratch > runtime_seq_capacity_;
+    if (!need_hidden && !need_scratch) return;
 
     // Another Session may have just submitted work using these allocations.
     // Tensor replacement frees USM immediately, so growth must drain first.
-    if (buf_.hidden.valid()) ctx.synchronize();
+    if (buf_.hidden.valid() || buf_.normed.valid()) ctx.synchronize();
 
     const int H = hidden_size_;
     // Decode batches contain independent rows: B may exceed a very small
     // per-Session context capacity.
-    const int new_cap = std::max(seq_len, std::min(max_seq_len_, round_up_seq(seq_len, 64)));
+    const auto grow_cap = [&](int want) {
+        return std::max(want, std::min(max_seq_len_, round_up_seq(want, 64)));
+    };
 
-    buf_.hidden = Tensor::allocate(ctx, {new_cap, H});
-    buf_.normed = Tensor::allocate(ctx, {new_cap, H});
-    buf_.qkv = Tensor::allocate(ctx, {new_cap, fused_qkv_dim_});
-    buf_.q = Tensor::allocate(ctx, {new_cap, q_dim_});
-    buf_.k = Tensor::allocate(ctx, {new_cap, kv_dim_});
-    buf_.v = Tensor::allocate(ctx, {new_cap, kv_dim_});
-    buf_.attn_gate = Tensor::allocate(ctx, {new_cap, q_dim_});
-    buf_.attn_out = Tensor::allocate(ctx, {new_cap, q_dim_});
-    buf_.proj_out = Tensor::allocate(ctx, {new_cap, H});
-    buf_.norm_scratch = Tensor::allocate(ctx, {new_cap, H});
-    buf_.gate_up = Tensor::allocate(ctx, {new_cap, 2 * ff_dim_});
-    buf_.gate = Tensor::allocate(ctx, {new_cap, ff_dim_});
-    buf_.up = Tensor::allocate(ctx, {new_cap, ff_dim_});
-
-    runtime_seq_capacity_ = new_cap;
-    AILA_LOG_INFO("[MuseGlimmer] Runtime buffers resized: seq_cap=%d", runtime_seq_capacity_);
+    if (need_hidden) {
+        // buf_.hidden is the one buffer a PP boundary transport writes into
+        // directly ([rows, H]), so it keeps the full call row count.
+        runtime_hidden_capacity_ = grow_cap(seq_len);
+        buf_.hidden = Tensor::allocate(ctx, {runtime_hidden_capacity_, H});
+    }
+    if (need_scratch) {
+        // Every other per-row buffer is layer scratch: chunked prefills only
+        // ever touch kMaxPrefillRowsPerChunk rows at a time.
+        runtime_seq_capacity_ = grow_cap(want_scratch);
+        buf_.normed = Tensor::allocate(ctx, {runtime_seq_capacity_, H});
+        buf_.qkv = Tensor::allocate(ctx, {runtime_seq_capacity_, fused_qkv_dim_});
+        buf_.q = Tensor::allocate(ctx, {runtime_seq_capacity_, q_dim_});
+        buf_.k = Tensor::allocate(ctx, {runtime_seq_capacity_, kv_dim_});
+        buf_.v = Tensor::allocate(ctx, {runtime_seq_capacity_, kv_dim_});
+        buf_.attn_gate = Tensor::allocate(ctx, {runtime_seq_capacity_, q_dim_});
+        buf_.attn_out = Tensor::allocate(ctx, {runtime_seq_capacity_, q_dim_});
+        buf_.proj_out = Tensor::allocate(ctx, {runtime_seq_capacity_, H});
+        buf_.norm_scratch = Tensor::allocate(ctx, {runtime_seq_capacity_, H});
+        buf_.gate_up = Tensor::allocate(ctx, {runtime_seq_capacity_, 2 * ff_dim_});
+        buf_.gate = Tensor::allocate(ctx, {runtime_seq_capacity_, ff_dim_});
+        buf_.up = Tensor::allocate(ctx, {runtime_seq_capacity_, ff_dim_});
+    }
+    AILA_LOG_INFO("[MuseGlimmer] Runtime buffers resized: hidden_cap=%d scratch_cap=%d",
+                  runtime_hidden_capacity_, runtime_seq_capacity_);
 }
 
 void MuseGlimmerBnb4Backend::ensure_prefill_workspace(Context& ctx, int q_len,
@@ -901,7 +939,8 @@ void MuseGlimmerBnb4Backend::ensure_ring_scratch(Context& ctx, int rows) {
 
 void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer,
                                            int layerIndex, Session& session,
-                                           int start_pos, int rows, bool decode) {
+                                           int start_pos, int rows, bool decode,
+                                           Tensor& hidden_state) {
     // KV tensors are indexed by the stage-local layer order.
     const int cacheIndex = layerIndex - stage_layer_begin();
     Session::KvLayer& kvLayer = session.kv(static_cast<std::size_t>(cacheIndex));
@@ -919,7 +958,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     const int FF = ff_dim_;
 
     // 1. Centered input RMSNorm (1 + w already synthesized, eps = rms_norm_eps).
-    ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
+    ops::rms_norm(ctx, hidden_state, *layer.input_ln_weight, cfg_.rms_norm_eps,
                   buf_.normed, rows, H);
 
     // 2. QKV and the attention output gate share the same normalized input.
@@ -1078,11 +1117,11 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     // 3. o_proj + centered post-attention norm (eps = post_norm_eps) applied to
     //    the sublayer output before the residual add.
     layer.o_proj.Forward(ctx, linear_scratch_, buf_.attn_out, buf_.proj_out, rows);
-    ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
+    ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
                             cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 
     // 4. Centered pre-FFN norm (eps = rms_norm_eps).
-    ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
+    ops::rms_norm(ctx, hidden_state, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
                   buf_.normed, rows, H);
 
     // 5. SwiGLU MLP: down(silu(gate(x)) * up(x)).
@@ -1098,7 +1137,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     layer.down_proj.Forward(ctx, linear_scratch_, buf_.gate, buf_.proj_out, rows);
 
     // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add.
-    ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
+    ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_ff_ln_weight,
                             cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 }
 
@@ -1141,7 +1180,7 @@ void MuseGlimmerBnb4Backend::ensure_verify_logits(Context& ctx, int rows) {
 }
 
 MuseGlimmerBnb4Backend::Session& MuseGlimmerBnb4Backend::DefaultSession(Context& ctx) {
-    if (!defaultSession_) defaultSession_ = CreateSession(ctx);
+    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
     return *defaultSession_;
 }
 
@@ -1234,11 +1273,13 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
 // stage starts from embed_tokens + the weightless input RMSNorm; later stages
 // read hidden rows already placed in buf_.hidden by the boundary transport.
 // The last stage finalizes the last row (final RMSNorm -> lm_head -> epilogue)
-// when `emit_logits` is set. Always advances this stage's KV cache length.
+// when `emit_logits` is set. Advances this stage's KV cache length unless the
+// caller commits the advance itself (pipeline-parallel orchestration).
 void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                                           const int* token_ids_device, int rows,
                                           bool input_is_hidden, bool emit_logits,
-                                          bool emit_all_rows_logits) {
+                                          bool emit_all_rows_logits, bool advance_session,
+                                          int explicit_start_pos) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -1251,7 +1292,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         throw std::invalid_argument("MuseGlimmerBnb4Backend::ForwardStage: token IDs must be non-null");
     }
 
-    const int start_pos = session.CurrentLength();
+    const int start_pos = explicit_start_pos >= 0 ? explicit_start_pos : session.CurrentLength();
     // Subtract before adding to reject oversized counts without signed overflow.
     if (rows > session.Capacity() - start_pos) {
         throw std::invalid_argument(
@@ -1261,100 +1302,149 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     }
 
     const bool decode = (rows == 1);
-    const int kv_len = start_pos + rows;
     const int H = hidden_size_;
+    const int V = cfg_.vocab_size;
 
-    ensure_runtime_buffers(ctx, rows);
-    if (!decode) {
-        // Sliding layers need a bounded workspace only once the context no
-        // longer fits the window; full layers never touch it.
-        const int kv_slice_len = (cfg_.sliding_window > 0 && kv_len > cfg_.sliding_window)
-            ? kv_len - std::max(0, start_pos - cfg_.sliding_window + 1)
-            : 0;
-        ensure_prefill_workspace(ctx, rows, kv_slice_len);
+    // Rows are processed in chunks of at most kMaxPrefillRowsPerChunk (see the
+    // constant comment): a single huge prefill call keeps the sliding-window
+    // mask and the layer scratch bounded instead of growing with rows.
+    const int chunk_cap = std::min(rows, kMaxPrefillRowsPerChunk);
+    const bool last_stage_logits = stage_cfg_.is_last_stage() && emit_logits;
+    // A DFlash 2 tap capture needs aux_hidden_concat_dev to hold every row of
+    // this call. Dropping the taps silently would leave the drafter reading
+    // stale rows, so an oversize call is rejected explicitly instead.
+    const bool dflash_capture_requested = dflash2_capture_.aux_hidden_concat_dev &&
+        dflash2_capture_.capture_layer_indices;
+    if (dflash_capture_requested && rows > dflash2_capture_.aux_max_rows) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardStage: DFlash 2 tap capture requires " +
+            std::to_string(rows) + " rows but the aux buffer holds " +
+            std::to_string(dflash2_capture_.aux_max_rows));
+    }
+    const bool dflash_capture = dflash_capture_requested;
+    // buf_.hidden holds every row when a caller consumes the whole stack of
+    // rows at once: a PP boundary transport (Send/Recv of [rows, H]) or a
+    // DFlash 2 multi-row tap capture. Otherwise the chunk slot is reused.
+    const bool full_hidden = rows <= chunk_cap || is_pipeline_stage() || dflash_capture;
+    ensure_runtime_buffers(ctx, full_hidden ? rows : chunk_cap, chunk_cap);
+
+    if (last_stage_logits && !final_norm_weight_) {
+        throw std::logic_error("MuseGlimmerBnb4Backend::ForwardStage: missing final norm");
+    }
+    if (!input_is_hidden && (!stage_cfg_.is_first_stage() || !embed_weight_)) {
+        throw std::logic_error(
+            "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
     }
 
-    if (!input_is_hidden) {
-        if (!stage_cfg_.is_first_stage() || !embed_weight_) {
-            throw std::logic_error(
-                "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
+    bf16* hidden_rows = buf_.hidden.data_as<bf16>();
+    for (int row_begin = 0; row_begin < rows; row_begin += chunk_cap) {
+        const int chunk = std::min(chunk_cap, rows - row_begin);
+        const bool last_chunk = row_begin + chunk == rows;
+        const int pos = start_pos + row_begin;
+        const int buffer_row = full_hidden ? row_begin : 0;
+        Tensor hidden_chunk = Tensor::view(
+            ctx, hidden_rows + static_cast<size_t>(buffer_row) * static_cast<size_t>(H),
+            {chunk, static_cast<int64_t>(H)});
+        if (!decode) {
+            // Sliding layers need a bounded workspace only once the context no
+            // longer fits the window; full layers never touch it.
+            const int chunk_kv_len = pos + chunk;
+            const int kv_slice_len =
+                (cfg_.sliding_window > 0 && chunk_kv_len > cfg_.sliding_window)
+                ? chunk_kv_len - std::max(0, pos - cfg_.sliding_window + 1)
+                : 0;
+            ensure_prefill_workspace(ctx, chunk, kv_slice_len);
         }
-        // Embedding lookup followed by the weightless RMSNorm that becomes the
-        // residual stream the first layer reads.
-        ops::embedding_lookup(ctx, *embed_weight_, token_ids_device, rows, buf_.normed, H);
-        ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, rows, H);
-    }
-
-    const bf16* hidden_rows = buf_.hidden.data_as<bf16>();
-    const size_t lastRowOffset = static_cast<size_t>(rows - 1) * static_cast<size_t>(H);
-    if (g_debug_hidden_callback && !input_is_hidden) {
-        capture_debug_hidden(ctx, "embed", -1, hidden_rows + lastRowOffset,
-                             static_cast<size_t>(H));
-    }
-
-    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
-        execute_layer(ctx, layers_[static_cast<size_t>(i)], i, session, start_pos, rows, decode);
-        if (dflash2_capture_.aux_hidden_concat_dev &&
-            dflash2_capture_.capture_layer_indices &&
-            rows <= dflash2_capture_.aux_max_rows) {
-            // Tap semantics mirror Qwen: capture_layer_indices holds 1-based
-            // layer entries, so entry i + 1 is the residual stream at the
-            // input of layer i + 1 (after executing layer i).
-            const auto& caps = *dflash2_capture_.capture_layer_indices;
-            for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
-                if (caps[static_cast<size_t>(tap)] == i + 1) {
-                    ops::dflash2_scatter_tap_bf16(
-                        ctx, buf_.hidden.data_as<bf16>(),
-                        dflash2_capture_.aux_hidden_concat_dev, rows, H,
-                        static_cast<int>(caps.size()), tap);
-                    break;
+        if (!input_is_hidden) {
+            // Embedding lookup followed by the weightless RMSNorm that becomes
+            // the residual stream the first layer reads.
+            ops::embedding_lookup(ctx, *embed_weight_, token_ids_device + row_begin, chunk,
+                                  buf_.normed, H);
+            ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, hidden_chunk, chunk, H);
+        }
+        const bf16* chunk_hidden = hidden_chunk.data_as<bf16>();
+        const bf16* chunk_last_row =
+            chunk_hidden + static_cast<size_t>(chunk - 1) * static_cast<size_t>(H);
+        if (g_debug_hidden_callback && !input_is_hidden && last_chunk) {
+            capture_debug_hidden(ctx, "embed", -1, chunk_last_row, static_cast<size_t>(H));
+        }
+        for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+            execute_layer(ctx, layers_[static_cast<size_t>(i)], i, session, pos, chunk, decode,
+                          hidden_chunk);
+            if (dflash_capture) {
+                // Tap semantics mirror Qwen: capture_layer_indices holds 1-based
+                // layer entries, so entry i + 1 is the residual stream at the
+                // input of layer i + 1 (after executing layer i).
+                const auto& caps = *dflash2_capture_.capture_layer_indices;
+                for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
+                    if (caps[static_cast<size_t>(tap)] == i + 1) {
+                        // The concat buffer is [rows, taps * H]; each chunk
+                        // scatters its rows at the global row offset.
+                        bf16* tap_dst = dflash2_capture_.aux_hidden_concat_dev +
+                            static_cast<size_t>(row_begin) * static_cast<size_t>(caps.size()) *
+                                static_cast<size_t>(H);
+                        ops::dflash2_scatter_tap_bf16(ctx, chunk_hidden, tap_dst, chunk, H,
+                                                      static_cast<int>(caps.size()), tap);
+                        break;
+                    }
                 }
             }
+            if (g_debug_hidden_callback && last_chunk) {
+                capture_debug_hidden(ctx, "layer", static_cast<int>(i), chunk_last_row,
+                                     static_cast<size_t>(H));
+            }
         }
-        if (g_debug_hidden_callback) {
-            capture_debug_hidden(ctx, "layer", static_cast<int>(i),
-                                 buf_.hidden.data_as<bf16>() + lastRowOffset,
-                                 static_cast<size_t>(H));
-        }
-    }
-
-    if (stage_cfg_.is_last_stage() && emit_logits) {
-        if (!final_norm_weight_) {
-            throw std::logic_error("MuseGlimmerBnb4Backend::ForwardStage: missing final norm");
-        }
-        if (emit_all_rows_logits) {
+        if (last_stage_logits && emit_all_rows_logits) {
             // DFlash 2 verify: normalize every row, project all rows through
             // the BF16 lm_head and apply the epilogue to each row.
-            ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
-                          buf_.normed, rows, H);
+            ops::rms_norm(ctx, hidden_chunk, *final_norm_weight_, cfg_.rms_norm_eps,
+                          buf_.normed, chunk, H);
+            const size_t logits_offset =
+                static_cast<size_t>(row_begin) * static_cast<size_t>(V);
             Tensor all_logits = Tensor::view(
-                ctx, verify_logits_bf16_.data_as<bf16>(),
-                {rows, static_cast<int64_t>(cfg_.vocab_size)});
-            lm_head_.forward(ctx, buf_.normed, all_logits, rows);
-            apply_logits_epilogue_tensors(ctx, verify_logits_bf16_, verify_logits_f32_, rows);
-        } else {
-
-    // The LM head only consumes the last row: normalize just that row.
-    Tensor last_hidden = Tensor::view(
-        ctx, buf_.hidden.data_as<bf16>() + static_cast<size_t>(rows - 1) * H,
-        {1, static_cast<int64_t>(H)});
-    Tensor last_normed = Tensor::view(ctx, buf_.normed.data(),
-                                      {1, static_cast<int64_t>(H)});
-    ops::rms_norm(ctx, last_hidden, *final_norm_weight_, cfg_.rms_norm_eps,
-                  last_normed, 1, H);
-    if (g_debug_hidden_callback) {
-        capture_debug_hidden(ctx, "final_norm", -1, last_normed.data(),
-                             static_cast<size_t>(H));
-    }
-
-    Tensor logits_row = Tensor::view(ctx, buf_.logits.data(),
-                                     {1, static_cast<int64_t>(cfg_.vocab_size)});
-    lm_head_.forward(ctx, last_normed, logits_row, 1);
-    apply_logits_epilogue(ctx, 1);
+                ctx, verify_logits_bf16_.data_as<bf16>() + logits_offset,
+                {chunk, static_cast<int64_t>(V)});
+            lm_head_.forward(ctx, buf_.normed, all_logits, chunk);
+            Tensor epilogue_bf16 = Tensor::view(
+                ctx, verify_logits_bf16_.data_as<bf16>() + logits_offset,
+                {chunk, static_cast<int64_t>(V)});
+            Tensor epilogue_f32 = Tensor::view(
+                ctx, verify_logits_f32_.data_as<float>() + logits_offset,
+                {chunk, static_cast<int64_t>(V)}, aila::DType::f32);
+            apply_logits_epilogue_tensors(ctx, epilogue_bf16, epilogue_f32, chunk);
         }
     }
 
-    session.advance(rows);
+    if (last_stage_logits && !emit_all_rows_logits) {
+        // The LM head only consumes the last row of the last chunk.
+        const int last_begin = ((rows - 1) / chunk_cap) * chunk_cap;
+        const int last_chunk = rows - last_begin;
+        const int buffer_row = full_hidden ? last_begin : 0;
+        Tensor last_hidden = Tensor::view(
+            ctx,
+            hidden_rows + static_cast<size_t>(buffer_row + last_chunk - 1) *
+                              static_cast<size_t>(H),
+            {1, static_cast<int64_t>(H)});
+        Tensor last_normed = Tensor::view(ctx, buf_.normed.data(), {1, static_cast<int64_t>(H)});
+        ops::rms_norm(ctx, last_hidden, *final_norm_weight_, cfg_.rms_norm_eps, last_normed, 1, H);
+        if (g_debug_hidden_callback) {
+            capture_debug_hidden(ctx, "final_norm", -1, last_normed.data(),
+                                 static_cast<size_t>(H));
+        }
+
+        Tensor logits_row = Tensor::view(ctx, buf_.logits.data(),
+                                         {1, static_cast<int64_t>(V)});
+        lm_head_.forward(ctx, last_normed, logits_row, 1);
+        apply_logits_epilogue(ctx, 1);
+    }
+
+    // Pipeline-parallel callers run several stages and commit the advance
+    // themselves once every stage succeeded (see ForwardPipelineHead /
+    // ForwardPrefillPipelinedHead), so a follower failure never leaves Stage 0
+    // ahead of the rest.
+    if (advance_session) {
+        session.advance(rows);
+    }
 }
 
 // Head-stage orchestration: run local layers, relay dense hidden
@@ -1381,8 +1471,24 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
     }
 
     const int head_start = session.CurrentLength();
+    // Validate every follower before running any stage, so a KV length mismatch
+    // fails without writing a single row on stage 0.
+    for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+        const auto& peer_sess = *session.peer_sessions_[p];
+        if (peer_sess.CurrentLength() != head_start) {
+            throw std::runtime_error(
+                "MuseGlimmer PP: follower stage KV length out of sync (stage=" +
+                std::to_string(p + 1) + ", expected=" + std::to_string(head_start) +
+                ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
+        }
+    }
+    const int scratch_rows = std::min(count, kMaxPrefillRowsPerChunk);
+    // Every stage runs with advance_session == false: the KV length is
+    // committed only after the whole pipeline succeeded, so a follower failure
+    // can never leave stage 0 ahead of the other stages.
     ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
-                 /*emit_logits=*/false);
+                 /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
+                 /*advance_session=*/false);
     const std::size_t hidden_bytes = StageHiddenBytes(count);
     Context* cur_ctx = &ctx;
     void* cur_hidden = buf_.hidden.data();
@@ -1390,13 +1496,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
             auto& peer = pp_peers_[p];
             auto& peer_sess = *session.peer_sessions_[p];
-            if (peer_sess.CurrentLength() != head_start) {
-                throw std::runtime_error(
-                    "MuseGlimmer PP: follower stage KV length out of sync (stage=" +
-                    std::to_string(p + 1) + ", expected=" + std::to_string(head_start) +
-                    ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
-            }
-            peer.backend->ensure_runtime_buffers(*peer.ctx, count);
+            // `count` rows must fit the boundary buffer; the per-row layer
+            // scratch stays capped at the internal chunk size.
+            peer.backend->ensure_runtime_buffers(*peer.ctx, count, scratch_rows);
 
             aila::multigpu::TransferMeta meta{};
             meta.rows = count;
@@ -1410,21 +1512,37 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
                                       nullptr, 0);
             peer.backend->ForwardStage(*peer.ctx, peer_sess, nullptr, count,
                                        /*input_is_hidden=*/true,
-                                       /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage());
+                                       /*emit_logits=*/peer.backend->pipeline_stage_config().is_last_stage(),
+                                       /*emit_all_rows_logits=*/false,
+                                       /*advance_session=*/false,
+                                       /*explicit_start_pos=*/head_start);
             cur_ctx = peer.ctx.get();
             cur_hidden = peer.backend->StageHiddenData();
+        }
+
+        auto& tail = pp_peers_.back();
+        const std::size_t logit_bytes =
+            static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
+        pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
+                                          ctx, buf_.logits.data(), logit_bytes);
+        // Commit point: every stage moves its KV length together.
+        session.advance(count);
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            session.peer_sessions_[p]->advance(count);
         }
     } catch (...) {
         pp_transport_->Abort("MuseGlimmer PP forward error");
         pp_transport_->ResetAbort();
+        // Stage 0 (and any follower that already ran) wrote KV rows for
+        // [head_start, head_start + count) without advancing the length. Rows
+        // up to the sliding window cannot have overwritten a live prefix row
+        // (the ring holds 2 * window rows); an oversized call can, so it drops
+        // every stage's KV with a Reset to stay consistent.
+        if (cfg_.sliding_window > 0 && count > cfg_.sliding_window) {
+            Reset(session);
+        }
         throw;
     }
-
-    auto& tail = pp_peers_.back();
-    const std::size_t logit_bytes =
-        static_cast<std::size_t>(cfg_.vocab_size) * sizeof(sycl::ext::oneapi::bfloat16);
-    pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
-                                      ctx, buf_.logits.data(), logit_bytes);
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});
     return logitsView_;
@@ -1440,9 +1558,22 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
     const int base_start = session.CurrentLength();
     const int H = hidden_size_;
-    ensure_runtime_buffers(ctx, micro_chunk);
+    // `micro_chunk` rows must fit the boundary buffers, while the per-row layer
+    // scratch stays capped at the internal prefill chunk size.
+    const int scratch_rows = std::min(micro_chunk, kMaxPrefillRowsPerChunk);
+    ensure_runtime_buffers(ctx, micro_chunk, scratch_rows);
     for (auto& peer : pp_peers_) {
-        peer.backend->ensure_runtime_buffers(*peer.ctx, micro_chunk);
+        peer.backend->ensure_runtime_buffers(*peer.ctx, micro_chunk, scratch_rows);
+    }
+    // Validate every follower before any stage writes a row.
+    for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+        const auto& peer_sess = *session.peer_sessions_[p];
+        if (peer_sess.CurrentLength() != base_start) {
+            throw std::runtime_error(
+                "MuseGlimmer PP: follower stage KV length out of sync (stage=" +
+                std::to_string(p + 1) + ", expected=" + std::to_string(base_start) +
+                ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
+        }
     }
     pp_transport_->ResetAbort();
 
@@ -1462,9 +1593,14 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                                               st.backend->StageHiddenData(), hidden_bytes,
                                               nullptr, 0);
                     const bool last_chunk = (c == num_chunks - 1);
+                    // The follower's KV length is committed by the head once
+                    // every chunk of every stage succeeded.
                     st.backend->ForwardStage(*st.ctx, *peer_sess, nullptr, chunk_len,
                                              /*input_is_hidden=*/true,
-                                             /*emit_logits=*/st.backend->pipeline_stage_config().is_last_stage() && last_chunk);
+                                             /*emit_logits=*/st.backend->pipeline_stage_config().is_last_stage() && last_chunk,
+                                             /*emit_all_rows_logits=*/false,
+                                             /*advance_session=*/false,
+                                             /*explicit_start_pos=*/base_start + offset);
                     if (p + 1 < pp_peers_.size()) {
                         aila::multigpu::TransferMeta meta{};
                         meta.rows = chunk_len;
@@ -1493,7 +1629,9 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                 static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
             const int* chunk_ids = tokenIdsDevice ? (tokenIdsDevice + offset) : nullptr;
             ForwardStage(ctx, session, chunk_ids, chunk_len, /*input_is_hidden=*/false,
-                         /*emit_logits=*/false);
+                         /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
+                         /*advance_session=*/false,
+                         /*explicit_start_pos=*/base_start + offset);
             aila::multigpu::TransferMeta meta{};
             meta.rows = chunk_len;
             meta.start_pos = base_start + offset;
@@ -1512,6 +1650,12 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     }
     if (first_error) {
         pp_transport_->ResetAbort();
+        // Same recovery rule as the serialized head path: no stage advanced its
+        // length, and only a call larger than the sliding window can have
+        // overwritten a live ring row, so that case drops every stage's KV.
+        if (cfg_.sliding_window > 0 && count > cfg_.sliding_window) {
+            Reset(session);
+        }
         std::rethrow_exception(first_error);
     }
 
@@ -1520,6 +1664,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
     pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
                                       ctx, buf_.logits.data(), logit_bytes);
+    // Commit point: every stage moves its KV length together.
+    session.advance(count);
+    for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+        session.peer_sessions_[p]->advance(count);
+    }
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});
     return logitsView_;
@@ -1531,14 +1680,16 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::forward: token IDs must be non-null and seq_len positive");
     }
-    if (!defaultSession_) defaultSession_ = CreateSession(ctx);
+    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
     return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
 }
 
 bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
-    // Cross-session decode batching would need per-stage batched relay; the
-    // pipeline head declines it so the engine keeps issuing single-row steps.
-    return sessionOwner_ != nullptr && !is_pipeline_head();
+    // Cross-session decode batching would need a per-stage batched relay, and
+    // a follower stage owns only a slice of the layer stack (its own KV), so
+    // every pipeline stage declines it and the engine keeps issuing single-row
+    // relayed steps. Single-device sessions still batch B=1..4.
+    return sessionOwner_ != nullptr && !is_pipeline_stage();
 }
 
 Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
@@ -1555,10 +1706,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
     }
-    if (is_pipeline_head() && sessions.size() > 1) {
+    if (is_pipeline_stage()) {
         throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: pipeline-parallel decode batching is "
-            "not supported (SupportsDecodeBatch() == false)");
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: pipeline-parallel stages decode through "
+            "the stage relay (SupportsDecodeBatch() == false)");
     }
 
     const int batchSize = static_cast<int>(sessions.size());
@@ -1602,9 +1753,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     ops::embedding_lookup(ctx, *embed_weight_, deviceTokenIds, batchSize, buf_.normed, H);
     ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, batchSize, H);
 
-    for (size_t li = 0; li < layers_.size(); ++li) {
-        auto& layer = layers_[li];
-        const int layerIndex = static_cast<int>(li);
+    // Only the layers owned by this stage take part: a follower stage's
+    // layers_ entries outside [stage_layer_begin(), stage_layer_end()) are
+    // unloaded placeholders, and its KV cache is indexed stage-locally.
+    for (int layerIndex = stage_layer_begin(); layerIndex < stage_layer_end(); ++layerIndex) {
+        auto& layer = layers_[static_cast<std::size_t>(layerIndex)];
 
         // Projections read each weight once for all rows; attention, RoPE and
         // the KV write stay per Session because every row has its own position.
@@ -1719,21 +1872,45 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     return logitsView_;
 }
 
+std::vector<std::pair<int, int>> MuseGlimmerBnb4Backend::pipeline_stage_layer_ranges() const {
+    std::vector<std::pair<int, int>> ranges;
+    ranges.emplace_back(stage_layer_begin(), stage_layer_end());
+    for (const auto& peer : pp_peers_) {
+        ranges.emplace_back(peer.backend->stage_layer_begin(), peer.backend->stage_layer_end());
+    }
+    return ranges;
+}
+
 void MuseGlimmerBnb4Backend::reset() {
     if (defaultSession_) Reset(*defaultSession_);
 }
 
 bool MuseGlimmerBnb4Backend::truncate_kv_cache(int new_len) {
     if (new_len < 0) return false;
+    if (!defaultSession_) return false;
     // Keep the legacy no-op behavior when asked to truncate beyond the end.
-    if (defaultSession_ && new_len < defaultSession_->CurrentLength()) {
+    if (new_len >= defaultSession_->CurrentLength()) return true;
+    // The legacy engine contract (EngineGeneration.cpp) treats a false return
+    // as "cannot reuse this prefix" and falls back to Reset + full prefill. A
+    // rewind deeper than the retained sliding ring is exactly that case, so
+    // report it as a refusal instead of throwing out of the request path.
+    // Truncate validates before mutating anything, so the session stays
+    // bit-identical when this returns false.
+    try {
         Truncate(*defaultSession_, new_len);
+    } catch (const std::invalid_argument&) {
+        return false;
     }
     return true;
 }
 
 void MuseGlimmerBnb4Backend::Reset(Session& session) {
     ValidateSession(session);
+    // Drain this stage's queue before rewinding the logical length: an
+    // in-flight kernel from the abandoned sequence must not still be touching
+    // the KV rows the next prefill is about to overwrite. Followers drain
+    // through their own recursive Reset below.
+    if (context_) context_->synchronize();
     session.reset();
     // Keep every follower stage's KV cache length in lockstep with the head.
     for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
@@ -1743,7 +1920,7 @@ void MuseGlimmerBnb4Backend::Reset(Session& session) {
     }
 }
 
-int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
+void MuseGlimmerBnb4Backend::validate_truncate(const Session& session, int newLength) const {
     ValidateSession(session);
     if (newLength < 0 || newLength > session.CurrentLength()) {
         throw std::invalid_argument(
@@ -1766,12 +1943,29 @@ int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
             }
         }
     }
+}
+
+void MuseGlimmerBnb4Backend::truncate_local(Session& session, int newLength) {
     session.truncate(newLength);
+}
+
+int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
+    ValidateSession(session);
+    // Validate the head and every follower session first: the mutation below
+    // cannot fail, so a refused rewind never leaves the stages at different
+    // lengths.
+    validate_truncate(session, newLength);
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            pp_peers_[p].backend->validate_truncate(*session.peer_sessions_[p], newLength);
+        }
+    }
+    truncate_local(session, newLength);
     // Mirror the truncation on each follower stage so the next relay starts at
     // the same position on every device.
     for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
         if (session.peer_sessions_[p]) {
-            pp_peers_[p].backend->Truncate(*session.peer_sessions_[p], newLength);
+            pp_peers_[p].backend->truncate_local(*session.peer_sessions_[p], newLength);
         }
     }
     return session.CurrentLength();
