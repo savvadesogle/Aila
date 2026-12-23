@@ -21,6 +21,16 @@
 
 ## Фаза A — корректность (быстрые, без бенчей; по одному субагенту)
 
+### Перф-базлайн (24.12 00:14–00:16 local, бинари `38c50f8`+A1+A2, worker `bbb0f8b0`)
+
+| конфиг (INT4Sym, PP=2, GPU 0,1) | prompt 80 (241 ток.) | prompt 1700 (2120 ток.) | лог |
+|---|---|---|---|
+| `26,26`, Q8 голова, `AILA_MUSE_DECODE_GRAPH=1` | 24.07 tok/s | 22.08 tok/s | `logs\bench\bench_coddy_base_i4s_26_26_q8_20261224_001441.json` |
+| `30,22`, NF4 голова, `+AILA_PP_SHARED_CTX=1;AILA_MUSE_LM_HEAD_NF4=1` | 25.18 tok/s | 23.08 tok/s | `logs\bench\bench_coddy_base_i4s_30_22_nf4_sc_20261224_001611.json` |
+
+Прошлая сессия (Antigravity, `c1ba884`): 23.95/22.07 и 25.03/22.96 — в пределах шума, т.е. A1/A2 перф-нейтральны.
+Медиана из 3 прогонов; run1 всегда холодный (≈5–8 s лишних), поэтому `-Runs 3` минимум. Параметры: `-PromptWords 80,1700 -GenTokens 128 -Context 8192`.
+
 | id | тема | файлы | критерий приёмки | owner | статус | evidence |
 |---|---|---|---|---|---|---|
 | A1 | нулл-дереф `*embed_weight_` в tied-fallback: брать `Tensor*` из `require_bf16(...)`, а не член-указатель (на follower `embed_weight_ == nullptr`); + тест follower-стадии с tied-головой | `MuseGlimmerBnb4Backend.cpp:943-949`, `:719`, `:492` | тест падает до фикса (сегфолт/исключение) и проходит после; `AilaMuseGlimmerPpTests` зелёный | coddy | done | `7744025` (+9/−3 `MuseGlimmerBnb4Backend.cpp`, +69 `tests/models/MuseGlimmerPpTests.cpp`, tied-fixture строится в `tmp/`); build OK, SessionTests/PpTests/`--real-pp` exit 0; ревью OK (nit-ы: 2 нит-а по тесту, `== nullptr` vs `!ptr`); отчёты `_research\reports\A1.md`, `A1-review.md` |
