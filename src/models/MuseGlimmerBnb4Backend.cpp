@@ -243,11 +243,7 @@ MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
 }
 
 std::size_t MuseGlimmerBnb4Backend::Session::TotalCacheBytes() const {
-    std::size_t total = cacheBytes_;
-    for (const auto& peer : peer_sessions_) {
-        if (peer) total += peer->TotalCacheBytes();
-    }
-    return total;
+    return cacheBytes_;
 }
 
 MuseGlimmerBnb4Backend::Session::~Session() {
@@ -303,6 +299,8 @@ MuseGlimmerBnb4Backend::CreateSessionInternal(Context& ctx, bool markExplicit) {
         session->peer_sessions_.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
             auto peer_session = peer.backend->CreateSessionInternal(*peer.ctx, markExplicit);
+            session->cacheBytes_ = aila::memory::checked_memory_sum(
+                session->cacheBytes_, peer_session->CacheBytes());
             session->peer_sessions_.push_back(std::move(peer_session));
         }
     }

@@ -341,8 +341,8 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
               << " reference full reservation=" << reference.reservationBytes << "\n";
     require(model->SessionReservationBytes() == expectedPpReservationBytes,
             "PP session reservation is not the sum of every stage layer range");
-    require(session->CacheBytes() == expectedStageBytes,
-            "PP Session::CacheBytes is not the head stage cache size");
+    require(session->CacheBytes() == expectedPpReservationBytes,
+            "PP Session::CacheBytes must match the all-stage reservation (InferenceWorker check)");
     require(reference.reservationBytes == 2 * expectedStageBytes,
             "Single-device reservation is not for all layers");
     require(model->SessionReservationBytes() == reference.reservationBytes,
