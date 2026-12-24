@@ -2305,9 +2305,33 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
                 barrier();
 
-                // 2. Q, K, V projections in PARALLEL (all read conv_out_buf_, disjoint outputs)
-                append_linear(lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
-                append_linear(lw.k_proj_w, lw.k_proj_nf4, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                // 2. Q, K, V projections: fuse (Q, K) via dual BK=256 launch when eligible
+                //    (saves 1 launch/layer and shares input A across 32+8=40 WGs on DG2).
+                bool used_qk_dual = false;
+                if (B >= 5 && B <= 16 && lw.q_proj_nf4.valid() && lw.k_proj_nf4.valid() &&
+                    lw.q_proj_nf4.is_int4sym && lw.k_proj_nf4.is_int4sym) {
+                    const aurex::DType qsc_dt = (lw.q_proj_nf4.absmax.dtype() == aila::DType::bf16)
+                        ? aurex::DType::BF16 : aurex::DType::F32;
+                    const aurex::DType ksc_dt = (lw.k_proj_nf4.absmax.dtype() == aila::DType::bf16)
+                        ? aurex::DType::BF16 : aurex::DType::F32;
+                    const auto wq_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.q_proj_nf4.packed.data()), q_dim, H / 2, aurex::DType::U8);
+                    const auto sq_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.q_proj_nf4.absmax.data()), q_dim, H / 64, qsc_dt);
+                    const auto cq_v = aurex::TensorView::make_2d(q_buf_.data_as<bf16>(), B, q_dim, aurex::DType::BF16);
+                    const auto wk_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.k_proj_nf4.packed.data()), kv_dim, H / 2, aurex::DType::U8);
+                    const auto sk_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.k_proj_nf4.absmax.data()), kv_dim, H / 64, ksc_dt);
+                    const auto ck_v = aurex::TensorView::make_2d(k_cur_buf_.data_as<bf16>(), B, kv_dim, aurex::DType::BF16);
+                    const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                    used_qk_dual = aurex::detail::append_gemm_int4_dual_16x256_l0(
+                        actx, cl, wq_v, sq_v, cq_v, wk_v, sk_v, ck_v, x_v, 64);
+                }
+                if (!used_qk_dual) {
+                    append_linear(lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
+                    append_linear(lw.k_proj_w, lw.k_proj_nf4, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                }
                 append_linear(lw.v_proj_w, lw.v_proj_nf4, conv_out_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(), B, kv_dim, H);
                 barrier();
 
