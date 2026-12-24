@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2-d3 MaxDecodeBatchSize=16 подтверждён: **B=16 = 233.79 tok/s / 9.01×!**)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2-d5 закрыт: **B=32 = 450.15 tok/s / 5/5 чисто / ctest 6/6!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `24f6e3e` | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `80c46bf` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `5d221dd` | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `e21135d` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@24f6e3e ↔ Aurex@80c46bf`** — всегда указывать оба sha.
+Пара **`Aila@5d221dd ↔ Aurex@e21135d`** — всегда указывать оба sha.
 
 ### Итоги C2 (батчинг `PP=2 (0,1)`, `30,22`, NF4 `lm_head`, `shared_ctx=1`, без DFlash-2)
 
