@@ -813,7 +813,8 @@ void dflash2_selector_greedy_device(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_dev) {
+    int32_t* out_tokens_dev,
+    float* out_margins_dev) {
     if (slots <= 0 || top_k <= 0 || rank <= 0) return;
     if (top_k > kTopkMaxK || rank > 512) {
         throw std::invalid_argument("dflash2_selector_greedy_device: top_k or rank exceeds limits");
@@ -841,6 +842,7 @@ void dflash2_selector_greedy_device(
                     item.barrier(sycl::access::fence_space::local_space);
 
                     float best_score = -std::numeric_limits<float>::infinity();
+                    float second_score = -std::numeric_limits<float>::infinity();
                     int32_t best_tok = 0;
                     const int32_t* c_ids = cand_ids_dev + static_cast<size_t>(e) * static_cast<size_t>(top_k);
                     const float* u_vals = unary_vals_dev + static_cast<size_t>(e) * static_cast<size_t>(top_k);
@@ -861,14 +863,20 @@ void dflash2_selector_greedy_device(
                         if (lid == 0) {
                             const float sc = u_vals[c] + sm_red[0];
                             if (sc > best_score) {
+                                second_score = best_score;
                                 best_score = sc;
                                 best_tok = cid;
+                            } else if (sc > second_score) {
+                                second_score = sc;
                             }
                         }
                         item.barrier(sycl::access::fence_space::local_space);
                     }
                     if (lid == 0) {
                         out_tokens_dev[e] = best_tok;
+                        if (out_margins_dev) {
+                            out_margins_dev[e] = (second_score > -1e30f) ? (best_score - second_score) : 100.0f;
+                        }
                         sm_prev[0] = best_tok;
                     }
                     item.barrier(sycl::access::fence_space::local_space);

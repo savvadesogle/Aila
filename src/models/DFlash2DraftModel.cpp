@@ -1461,6 +1461,7 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
         topk_ids_dev_ = Tensor::allocate(ctx, {proposals, cfg_.selector_top_k}, aila::DType::s32);
         topk_vals_dev_ = Tensor::allocate(ctx, {proposals, cfg_.selector_top_k}, aila::DType::f32);
         selected_toks_dev_ = Tensor::allocate(ctx, {proposals}, aila::DType::s32);
+        selected_margins_dev_ = Tensor::allocate(ctx, {proposals}, aila::DType::f32);
     }
     if (max_ctx_chunk > scratch_ctx_cap_) {
         scratch_ctx_cap_ = max_ctx_chunk;
@@ -2009,10 +2010,15 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, cfg_.vocab_size, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(),
+            out_margins ? selected_margins_dev_.data_as<float>() : nullptr);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
-        if (out_margins) out_margins->clear();
+        if (out_margins) {
+            out_margins->resize(static_cast<size_t>(proposals));
+            ctx.memcpy_d2h(out_margins->data(), selected_margins_dev_.data(),
+                           static_cast<size_t>(proposals) * sizeof(float));
+        }
     }
 }
 
@@ -2624,10 +2630,15 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, V, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(),
+            out_margins ? selected_margins_dev_.data_as<float>() : nullptr);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
-        if (out_margins) out_margins->clear();
+        if (out_margins) {
+            out_margins->resize(static_cast<size_t>(proposals));
+            ctx.memcpy_d2h(out_margins->data(), selected_margins_dev_.data(),
+                           static_cast<size_t>(proposals) * sizeof(float));
+        }
     }
     if (plan.h_prof_ts && plan.prof_tick_ns > 0.0) {
         const double sel_ms = std::chrono::duration<double, std::milli>(

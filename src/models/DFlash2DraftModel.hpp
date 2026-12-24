@@ -297,6 +297,7 @@ private:
     Tensor topk_ids_dev_;      // [B-1, K] s32
     Tensor topk_vals_dev_;     // [B-1, K] f32
     Tensor selected_toks_dev_; // [B-1] s32
+    Tensor selected_margins_dev_; // [B-1] f32
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;

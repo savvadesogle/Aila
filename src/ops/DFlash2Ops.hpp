@@ -181,7 +181,8 @@ void dflash2_selector_greedy_device(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_dev);
+    int32_t* out_tokens_dev,
+    float* out_margins_dev = nullptr);
 
 
 // Copy one captured target layer hidden state [rows, hidden_size] bf16 into

@@ -1371,6 +1371,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
 
     std::vector<int32_t> proposals;
+    std::vector<float> draft_margins;
     DFlash2DraftDist draft_dist{};
     bool used_l0_draft = false;
     Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
@@ -1407,7 +1408,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             used_l0_draft = draft_.TryRunDraftAndSelectL0(
                 dctx, state, anchor_host_src, mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
-                proposals, nullptr, sel_sampling, do_sample ? &draft_dist : nullptr);
+                proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr);
             if (used_l0_draft) {
                 t2 = Clock::now();
                 t3 = t2;
@@ -1454,16 +1455,69 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
 
         draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
                                       anchor_token, proposals, sel_sampling,
-                                      do_sample ? &draft_dist : nullptr);
+                                      do_sample ? &draft_dist : nullptr, &draft_margins);
         t4 = Clock::now();
     }
 
-    std::vector<int32_t> verify_ids_host(static_cast<size_t>(B));
+    // C1j: Adaptive verify / confidence cut.
+    // On free-form chat, drafter acceptance drops sharply after slots 1..3 while
+    // verify B=16 costs ~94 ms vs ~40 ms at B=4. Stopping verification once the
+    // drafter's margin (greedy) or chosen probability (sampling) falls below
+    // threshold preserves full B=16 speed on high-acceptance templates/code and
+    // cuts wasted verify compute on uncertain steps.
+    static const int s_muse_adaptive_verify =
+        aila::env::read_int_raw("AILA_MUSE_ADAPTIVE_VERIFY", 0);
+    static const int s_muse_adaptive_min_rows =
+        std::clamp(aila::env::read_int_raw("AILA_MUSE_ADAPTIVE_MIN_ROWS", 4), 2, 16);
+    static const float s_muse_margin_thr =
+        aila::env::read_float("AILA_MUSE_VERIFY_MARGIN_THR", 1.5f);
+    static const float s_muse_prob_thr =
+        aila::env::read_float("AILA_MUSE_VERIFY_PROB_THR", 0.35f);
+    static const int s_muse_max_consecutive_low =
+        std::max(1, aila::env::read_int_raw("AILA_MUSE_VERIFY_LOW_PATIENCE", 1));
+    static const bool s_muse_log_margins =
+        aila::env::read_flag("AILA_MUSE_LOG_MARGINS", false);
+
+    int verify_rows = B;
+    if (s_muse_adaptive_verify > 0 && static_cast<int>(draft_margins.size()) == B - 1) {
+        const int min_rows = std::min(s_muse_adaptive_min_rows, B);
+        int chosen = min_rows;
+        int low_streak = 0;
+        for (int e = 0; e < B - 1; ++e) {
+            const float val = draft_margins[static_cast<size_t>(e)];
+            const bool confident = do_sample ? (val >= s_muse_prob_thr) : (val >= s_muse_margin_thr);
+            if (confident) {
+                low_streak = 0;
+                chosen = std::max(chosen, e + 2);
+            } else {
+                low_streak += 1;
+                if (low_streak >= s_muse_max_consecutive_low && (e + 2) >= min_rows) {
+                    chosen = std::max(min_rows, e + 2 - (low_streak - 1));
+                    break;
+                }
+            }
+        }
+        verify_rows = std::clamp(chosen, min_rows, B);
+    }
+    if (s_muse_log_margins && !draft_margins.empty()) {
+        std::string ms;
+        ms.reserve(draft_margins.size() * 7);
+        for (size_t e = 0; e < draft_margins.size(); ++e) {
+            if (e) ms.push_back(',');
+            char tmp[24];
+            std::snprintf(tmp, sizeof(tmp), "%.2f", draft_margins[e]);
+            ms.append(tmp);
+        }
+        AILA_LOG_INFO("[DFlash2 MuseMargin] step=%d verify_rows=%d/%d margins=[%s]",
+                      stats_.verify_steps + 1, verify_rows, B, ms.c_str());
+    }
+
+    std::vector<int32_t> verify_ids_host(static_cast<size_t>(verify_rows));
     verify_ids_host[0] = anchor_token;
-    for (int j = 0; j < B - 1; ++j) {
+    for (int j = 0; j < verify_rows - 1; ++j) {
         verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
     }
-    ctx.memcpy_h2d(head_ids_ptr, verify_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+    ctx.memcpy_h2d(head_ids_ptr, verify_ids_host.data(), static_cast<size_t>(verify_rows) * sizeof(int32_t));
 
     Tensor* verify_logits = nullptr;
     {
@@ -1473,31 +1527,31 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             ~CaptureGuard() { rt.EndMuseCapture(b); }
         } guard{*this, target};
         BeginMuseCapture(target, aux_capture_buf_.data_as<bf16>(), aux_cap);
-        verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, B);
+        verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, verify_rows);
         if (is_pp) {
-            MergeMusePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), B);
+            MergeMusePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), verify_rows);
         }
     }
 
     if (banned) {
-        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, B, V, *banned);
+        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, verify_rows, V, *banned);
     }
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
-        std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
-        for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        std::vector<float> u_target(static_cast<size_t>(verify_rows), 0.0f);
+        for (int r = 0; r < verify_rows; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
         aurex::sample_topk_topp_rows_bf16(
-            dctx.aurex(), verify_logits->data_as<bf16>(), B, V,
+            dctx.aurex(), verify_logits->data_as<bf16>(), verify_rows, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
             sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
         evaluate_sampled_block_verify(
             proposals, draft_dist, target_topk_ids_host_, target_topk_probs_host_,
-            sample_ids_host_, B, eff_k, max_emit_tokens, sampling, is_eos, res);
+            sample_ids_host_, verify_rows, eff_k, max_emit_tokens, sampling, is_eos, res);
     } else {
         std::vector<int32_t> target_top1;
-        GreedyRows(dctx, verify_logits->data_as<bf16>(), B, V, target_top1);
-        evaluate_linear_block_verify(proposals, target_top1, B, max_emit_tokens, is_eos, res);
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), verify_rows, V, target_top1);
+        evaluate_linear_block_verify(proposals, target_top1, verify_rows, max_emit_tokens, is_eos, res);
         if (force_reject_all_ && res.commit_len > 1 && !res.emitted_tokens.empty()) {
             // Fault injection: keep only the first verified target token and
             // roll the rest back so the KV rewind path is exercised.
@@ -1512,7 +1566,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const auto t5 = Clock::now();
 
     const auto t6 = Clock::now();
-    if (res.commit_len < B) {
+    if (res.commit_len < verify_rows) {
         // Muse KV is pure attention cache with a windowed ring per layer;
         // Truncate rewinds within one sliding window (block_size <= window),
         // so the rejected verify rows can be dropped without a replay.
