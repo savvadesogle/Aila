@@ -1167,3 +1167,411 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
     l0_check(zeEventHostSynchronize(plan.ev_done, UINT64_MAX), "L0Verify zeEventHostSynchronize");
     return true;
 }
+
+// =========================================================================
+// C2-b: Multi-session Level Zero Decode Batch Command List (B=2..4, INT4Sym)
+// Reuses C1m-2 BK=256 + dual qkv+attn_gate + unfused mlp_gu+SwiGLU + per-row
+// control blocks to eliminate ~1000+ eager SYCL launches per batch step.
+// =========================================================================
+struct MuseGlimmerBnb4Backend::L0BatchPlan {
+    static constexpr int kMaxBatch = 4;
+    struct Entry {
+        ze_command_list_handle_t cl = nullptr;
+        int batch_size = 0;
+        bool input_is_hidden = false;
+        bool emit_logits = false;
+        uint64_t policy_epoch = 0;
+        std::array<const void*, kMaxBatch> k0{};
+        std::array<const void*, kMaxBatch> v0{};
+        const void* key_hidden = nullptr;
+        const void* key_normed = nullptr;
+        const void* key_qkv = nullptr;
+        const void* key_attn_gate = nullptr;
+        const void* key_attn_out = nullptr;
+        const void* key_proj_out = nullptr;
+        const void* key_gate = nullptr;
+        const void* key_logits = nullptr;
+        uint64_t last_used = 0;
+    };
+
+    aurex::Context* actx = nullptr;
+    ze_event_pool_handle_t ev_pool = nullptr;
+    ze_event_handle_t ev_done = nullptr;
+    aurex::GraphControl* d_ctrl = nullptr; // [kMaxBatch]
+    aurex::GraphControl* h_ctrl = nullptr; // [kMaxBatch]
+    bf16* h_embed_rows = nullptr;          // [kMaxBatch, H]
+    size_t embed_row_bytes = 0;
+    float* attn_partials = nullptr;        // [kMaxBatch] slices
+    size_t attn_partials_stride_f32 = 0;
+    bf16* gu_scratch = nullptr;            // [kMaxBatch, 2 * FF]
+    size_t gu_scratch_bytes = 0;
+    uint64_t clock = 0;
+    std::array<Entry, 4> entries{};
+
+    ~L0BatchPlan() {
+        if (actx && actx->ze_compute_queue() && ev_done) {
+            try { (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX); } catch (...) {}
+        }
+        for (auto& e : entries) {
+            if (e.cl) { zeCommandListDestroy(e.cl); e.cl = nullptr; }
+        }
+        if (ev_done) zeEventDestroy(ev_done);
+        if (ev_pool) zeEventPoolDestroy(ev_pool);
+        if (actx && actx->ze_context()) {
+            if (d_ctrl) zeMemFree(actx->ze_context(), d_ctrl);
+            if (h_ctrl) zeMemFree(actx->ze_context(), h_ctrl);
+            if (h_embed_rows) zeMemFree(actx->ze_context(), h_embed_rows);
+            if (attn_partials) zeMemFree(actx->ze_context(), attn_partials);
+            if (gu_scratch) zeMemFree(actx->ze_context(), gu_scratch);
+        }
+    }
+};
+
+void MuseGlimmerBnb4Backend::L0BatchPlanDeleter::operator()(L0BatchPlan* p) const noexcept {
+    delete p;
+}
+
+bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
+    Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds,
+    bool inputIsHidden, bool emitLogits) {
+    static const bool s_enable = aila::env::read_flag("AILA_MUSE_BATCH_GRAPH", true);
+    if (!s_enable || !is_int4sym_) return false;
+    const int B = static_cast<int>(sessions.size());
+    if (B < 2 || B > L0BatchPlan::kMaxBatch) return false;
+    if (cfg_.head_dim != 128 || cfg_.num_attention_heads != 16 * cfg_.num_key_value_heads) return false;
+    if (!inputIsHidden && !embed_host_.valid()) return false;
+
+    const int l_begin = stage_layer_begin();
+    const int l_end = stage_layer_end();
+    if (l_end <= l_begin) return false;
+    for (int i = l_begin; i < l_end; ++i) {
+        const auto& l = layers_[static_cast<size_t>(i)];
+        if (!l.int4_qkv_proj.valid() || !l.int4_attn_gate_proj.valid() ||
+            !l.int4_o_proj.valid() || !l.int4_gate_up_proj.valid() ||
+            !l.int4_down_proj.valid()) {
+            return false;
+        }
+    }
+    if (emitLogits && !lm_head_nf4_enabled_ && !lm_head_q8_enabled_) return false;
+    if (emitLogits && !final_norm_weight_) return false;
+
+    ensure_runtime_buffers(ctx, B);
+    auto& actx = ctx.aurex();
+    if (!actx.ze_context() || !actx.ze_device() || !actx.ze_compute_queue()) return false;
+
+    if (!l0_batch_plan_) {
+        auto plan = std::unique_ptr<L0BatchPlan, L0BatchPlanDeleter>(new L0BatchPlan());
+        plan->actx = &actx;
+        plan->embed_row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+        auto zctx = actx.ze_context();
+        auto zdev = actx.ze_device();
+        auto alloc_dev = [&](size_t bytes) -> void* {
+            ze_device_mem_alloc_desc_t dd{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+            void* p = nullptr;
+            l0_check(zeMemAllocDevice(zctx, &dd, bytes, 64, zdev, &p), "L0Batch zeMemAllocDevice");
+            return p;
+        };
+        auto alloc_host = [&](size_t bytes) -> void* {
+            ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+            void* p = nullptr;
+            l0_check(zeMemAllocHost(zctx, &hd, bytes, 64, &p), "L0Batch zeMemAllocHost");
+            return p;
+        };
+        plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl)));
+        plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl)));
+        std::memset(plan->h_ctrl, 0, L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl));
+        if (embed_host_.valid()) {
+            plan->h_embed_rows = static_cast<bf16*>(alloc_host(L0BatchPlan::kMaxBatch * plan->embed_row_bytes));
+        }
+        const size_t per_row_part_bytes = ops::muse_attn_ring_split_partials_bytes(cfg_.num_attention_heads, 128);
+        plan->attn_partials_stride_f32 = per_row_part_bytes / sizeof(float);
+        plan->attn_partials = static_cast<float*>(alloc_dev(L0BatchPlan::kMaxBatch * per_row_part_bytes));
+        plan->gu_scratch_bytes = static_cast<size_t>(L0BatchPlan::kMaxBatch) * static_cast<size_t>(2 * ff_dim_) * sizeof(bf16);
+        plan->gu_scratch = static_cast<bf16*>(alloc_dev(plan->gu_scratch_bytes));
+        ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
+        l0_check(zeEventPoolCreate(zctx, &epd, 1, &zdev, &plan->ev_pool), "L0Batch zeEventPoolCreate");
+        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+        l0_check(zeEventCreate(plan->ev_pool, &ed, &plan->ev_done), "L0Batch zeEventCreate");
+        l0_batch_plan_ = std::move(plan);
+    }
+
+    auto& plan = *l0_batch_plan_;
+    bf16* hidden_ptr = buf_.hidden.data_as<bf16>();
+    bf16* normed_ptr = buf_.normed.data_as<bf16>();
+    bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
+    bf16* attn_gate_ptr = buf_.attn_gate.data_as<bf16>();
+    bf16* attn_out_ptr = buf_.attn_out.data_as<bf16>();
+    bf16* proj_out_ptr = buf_.proj_out.data_as<bf16>();
+    bf16* gate_ptr = buf_.gate.data_as<bf16>();
+    bf16* logits_ptr = emitLogits ? buf_.logits.data_as<bf16>() : nullptr;
+
+    std::array<const void*, L0BatchPlan::kMaxBatch> k0{};
+    std::array<const void*, L0BatchPlan::kMaxBatch> v0{};
+    for (int r = 0; r < B; ++r) {
+        k0[static_cast<size_t>(r)] = sessions[static_cast<size_t>(r)]->kv(0).k.data();
+        v0[static_cast<size_t>(r)] = sessions[static_cast<size_t>(r)]->kv(0).v.data();
+    }
+
+    int slot = -1;
+    for (size_t s = 0; s < plan.entries.size(); ++s) {
+        const auto& e = plan.entries[s];
+        if (e.cl && e.batch_size == B && e.input_is_hidden == inputIsHidden &&
+            e.emit_logits == emitLogits && e.policy_epoch == policy_epoch_ &&
+            e.k0 == k0 && e.v0 == v0 &&
+            e.key_hidden == hidden_ptr && e.key_normed == normed_ptr &&
+            e.key_qkv == qkv_ptr && e.key_attn_gate == attn_gate_ptr &&
+            e.key_attn_out == attn_out_ptr && e.key_proj_out == proj_out_ptr &&
+            e.key_gate == gate_ptr && e.key_logits == logits_ptr) {
+            slot = static_cast<int>(s);
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        size_t victim = 0;
+        for (size_t s = 1; s < plan.entries.size(); ++s) {
+            if (!plan.entries[s].cl) { victim = s; break; }
+            if (plan.entries[s].last_used < plan.entries[victim].last_used) victim = s;
+        }
+        auto& entry = plan.entries[victim];
+        if (entry.cl) { zeCommandListDestroy(entry.cl); entry.cl = nullptr; }
+
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        try {
+            l0_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cl), "L0Batch cmdListCreate");
+            const int H = hidden_size_;
+            const int FF = ff_dim_;
+            const int V = cfg_.vocab_size;
+            const int nHeads = cfg_.num_attention_heads;
+            const int nKv = cfg_.num_key_value_heads;
+
+            auto append_i4_proj = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+                    p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto x_v = aurex::TensorView::make_2d(x_p, B, p.in_features, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(y_p, B, p.out_features, aurex::DType::BF16);
+                return aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+            };
+
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan.d_ctrl, plan.h_ctrl,
+                         static_cast<size_t>(B) * sizeof(aurex::GraphControl), nullptr, 0, nullptr),
+                     "L0Batch copy d_ctrl");
+            if (!inputIsHidden) {
+                l0_check(zeCommandListAppendMemoryCopy(
+                             cl, normed_ptr, plan.h_embed_rows,
+                             static_cast<size_t>(B) * plan.embed_row_bytes, nullptr, 0, nullptr),
+                         "L0Batch copy h_embed_rows");
+                l0_barrier(cl);
+                ops::append_muse_rms_norm_rows_bf16_l0(
+                    actx, cl, normed_ptr, nullptr, hidden_ptr, B, H, cfg_.rms_norm_eps);
+            }
+            l0_barrier(cl);
+
+            const auto& first_layer = layers_[static_cast<size_t>(l_begin)];
+            ops::append_muse_rms_norm_rows_bf16_l0(
+                actx, cl, hidden_ptr, first_layer.input_ln_weight->data_as<bf16>(),
+                normed_ptr, B, H, cfg_.rms_norm_eps);
+            l0_barrier(cl);
+
+            for (int i = l_begin; i < l_end; ++i) {
+                const auto& layer = layers_[static_cast<size_t>(i)];
+                const int local_idx = i - l_begin;
+                const int window = layer.sliding ? cfg_.sliding_window : 0;
+
+                const auto& pq = layer.int4_qkv_proj;
+                const auto& pg = layer.int4_attn_gate_proj;
+                const auto wq_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pq.packed.data()), pq.out_features, pq.in_features / 2, aurex::DType::U8);
+                const auto sq_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pq.scales.data()), pq.out_features, pq.in_features / pq.group_size,
+                    pq.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto cq_v = aurex::TensorView::make_2d(qkv_ptr, B, pq.out_features, aurex::DType::BF16);
+                const auto wg_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pg.packed.data()), pg.out_features, pg.in_features / 2, aurex::DType::U8);
+                const auto sg_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pg.scales.data()), pg.out_features, pg.in_features / pg.group_size,
+                    pg.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto cg_v = aurex::TensorView::make_2d(attn_gate_ptr, B, pg.out_features, aurex::DType::BF16);
+                const auto xn_v = aurex::TensorView::make_2d(normed_ptr, B, pq.in_features, aurex::DType::BF16);
+                if (!aurex::detail::append_gemm_int4_dual_16x256_l0(
+                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size)) {
+                    if (!append_i4_proj(pq, normed_ptr, qkv_ptr) ||
+                        !append_i4_proj(pg, normed_ptr, attn_gate_ptr)) {
+                        throw std::runtime_error("L0Batch append qkv/gate failed");
+                    }
+                }
+                l0_barrier(cl);
+
+                for (int r = 0; r < B; ++r) {
+                    auto& kvLayer = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
+                    bf16* qkv_r = qkv_ptr + static_cast<size_t>(r) * fused_qkv_dim_;
+                    ops::append_muse_decode_prepare_qkv_ctrl_l0(
+                        actx, cl, qkv_r, qkv_r + q_dim_, qkv_r + q_dim_ + kv_dim_,
+                        layer.q_norm_weight->data_as<bf16>(),
+                        layer.k_norm_weight->data_as<bf16>(),
+                        kvLayer.k.data_as<bf16>(), kvLayer.v.data_as<bf16>(),
+                        plan.d_ctrl + r, nHeads, nKv, 128, kvLayer.rows, kvLayer.ring,
+                        cfg_.rms_norm_eps, layer.ropeTheta);
+                }
+                l0_barrier(cl);
+
+                for (int r = 0; r < B; ++r) {
+                    auto& kvLayer = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
+                    bf16* q_r = qkv_ptr + static_cast<size_t>(r) * fused_qkv_dim_;
+                    bf16* g_r = attn_gate_ptr + static_cast<size_t>(r) * q_dim_;
+                    bf16* o_r = attn_out_ptr + static_cast<size_t>(r) * q_dim_;
+                    float* part_r = plan.attn_partials + static_cast<size_t>(r) * plan.attn_partials_stride_f32;
+                    ops::append_muse_attention_decode_ring_ctrl_l0(
+                        actx, cl, q_r, kvLayer.k.data_as<bf16>(), kvLayer.v.data_as<bf16>(),
+                        o_r, g_r, part_r, plan.d_ctrl + r,
+                        nHeads, nKv, 128, kvLayer.rows, window);
+                }
+                l0_barrier(cl);
+
+                if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
+                    throw std::runtime_error("L0Batch append o_proj failed");
+                }
+                l0_barrier(cl);
+
+                ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                    actx, cl, hidden_ptr, proj_out_ptr,
+                    layer.post_attn_ln_weight->data_as<bf16>(),
+                    layer.pre_ff_ln_weight->data_as<bf16>(),
+                    normed_ptr, B, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                l0_barrier(cl);
+
+                if (!append_i4_proj(layer.int4_gate_up_proj, normed_ptr, plan.gu_scratch)) {
+                    throw std::runtime_error("L0Batch append mlp_gu failed");
+                }
+                l0_barrier(cl);
+                const auto gu_v = aurex::TensorView::make_2d(plan.gu_scratch, B, 2 * FF, aurex::DType::BF16);
+                const auto g_out_v = aurex::TensorView::make_2d(gate_ptr, B, FF, aurex::DType::BF16);
+                if (!aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, g_out_v)) {
+                    throw std::runtime_error("L0Batch append swiglu failed");
+                }
+                l0_barrier(cl);
+
+                if (!append_i4_proj(layer.int4_down_proj, gate_ptr, proj_out_ptr)) {
+                    throw std::runtime_error("L0Batch append mlp_down failed");
+                }
+                l0_barrier(cl);
+
+                if (i + 1 < l_end) {
+                    const auto& next_layer = layers_[static_cast<size_t>(i + 1)];
+                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        next_layer.input_ln_weight->data_as<bf16>(),
+                        normed_ptr, B, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                } else if (emitLogits) {
+                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        final_norm_weight_->data_as<bf16>(),
+                        normed_ptr, B, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                } else {
+                    ops::append_muse_post_norm_residual_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        B, H, cfg_.post_norm_eps);
+                }
+                l0_barrier(cl);
+            }
+
+            if (emitLogits) {
+                if (lm_head_nf4_enabled_) {
+                    const auto w_v = aurex::TensorView::make_2d(
+                        lm_head_nf4_weight_.data(), V, H / 2, aurex::DType::U8);
+                    const auto s_v = aurex::TensorView::make_2d(
+                        lm_head_nf4_absmax_.data(), V, H / 64,
+                        lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                    const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
+                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                } else {
+                    const auto w_v = aurex::TensorView::make_2d(
+                        lm_head_q8_weight_.data(), V, H, aurex::DType::I8);
+                    const auto s_v = aurex::TensorView::make_2d(
+                        lm_head_q8_scale_.data(), V, H / 64,
+                        lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                    const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
+                    aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                }
+                l0_barrier(cl);
+                ops::append_muse_logits_scale_softcap_bf16_l0(
+                    actx, cl, logits_ptr, static_cast<int64_t>(B) * static_cast<int64_t>(V),
+                    cfg_.output_multiplier, cfg_.final_logit_softcapping);
+            }
+
+            l0_barrier(cl, plan.ev_done);
+            l0_check(zeCommandListClose(cl), "L0Batch zeCommandListClose");
+        } catch (const std::exception& ex) {
+            if (cl) zeCommandListDestroy(cl);
+            AILA_LOG_WARN("[MuseGlimmer L0Batch] build failed (B=%d layers=[%d,%d)), falling back to eager: %s",
+                          B, l_begin, l_end, ex.what());
+            return false;
+        }
+
+        entry.cl = cl;
+        entry.batch_size = B;
+        entry.input_is_hidden = inputIsHidden;
+        entry.emit_logits = emitLogits;
+        entry.policy_epoch = policy_epoch_;
+        entry.k0 = k0;
+        entry.v0 = v0;
+        entry.key_hidden = hidden_ptr;
+        entry.key_normed = normed_ptr;
+        entry.key_qkv = qkv_ptr;
+        entry.key_attn_gate = attn_gate_ptr;
+        entry.key_attn_out = attn_out_ptr;
+        entry.key_proj_out = proj_out_ptr;
+        entry.key_gate = gate_ptr;
+        entry.key_logits = logits_ptr;
+        slot = static_cast<int>(victim);
+        AILA_LOG_INFO("[MuseGlimmer L0Batch] compiled stage layers=[%d,%d) B=%d input_hidden=%d emit_logits=%d head=%s",
+                      l_begin, l_end, B, inputIsHidden ? 1 : 0, emitLogits ? 1 : 0,
+                      lm_head_nf4_enabled_ ? "nf4" : "q8");
+    }
+
+    auto& active = plan.entries[static_cast<size_t>(slot)];
+    active.last_used = ++plan.clock;
+    for (int r = 0; r < B; ++r) {
+        const int pos = sessions[static_cast<size_t>(r)]->CurrentLength();
+        plan.h_ctrl[r].step = pos;
+        plan.h_ctrl[r].seq_len = pos + 1;
+    }
+
+    bool drained_sycl = false;
+    if (!inputIsHidden) {
+        int32_t tmp_ids[L0BatchPlan::kMaxBatch]{};
+        ctx.memcpy_d2h(tmp_ids, deviceTokenIds, static_cast<size_t>(B) * sizeof(int32_t));
+        drained_sycl = true;
+        const int64_t vocab_rows = embed_host_.shape[0];
+        for (int r = 0; r < B; ++r) {
+            const int32_t tok = tmp_ids[r];
+            if (tok < 0 || tok >= vocab_rows) {
+                throw std::runtime_error("MuseGlimmerBnb4Backend: batch token id out of range");
+            }
+            std::memcpy(plan.h_embed_rows + static_cast<size_t>(r) * static_cast<size_t>(hidden_size_),
+                        embed_host_.ptr + static_cast<size_t>(tok) * plan.embed_row_bytes,
+                        plan.embed_row_bytes);
+        }
+    }
+
+    if (sycl_dirty_ && !drained_sycl) {
+        ctx.synchronize();
+    }
+    sycl_dirty_ = false;
+
+    l0_check(zeEventHostReset(plan.ev_done), "L0Batch zeEventHostReset");
+    l0_check(zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &active.cl, nullptr),
+             "L0Batch zeCommandQueueExecuteCommandLists");
+    l0_check(zeEventHostSynchronize(plan.ev_done, UINT64_MAX), "L0Batch zeEventHostSynchronize");
+    return true;
+}

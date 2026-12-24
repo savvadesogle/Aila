@@ -110,6 +110,10 @@ class MuseGlimmerBnb4Backend : public IModelBackend {
     struct L0VerifyPlanDeleter {
         void operator()(L0VerifyPlan* p) const noexcept;
     };
+    struct L0BatchPlan;
+    struct L0BatchPlanDeleter {
+        void operator()(L0BatchPlan* p) const noexcept;
+    };
 
 public:
     // Shared pipeline-parallel primitives (src/models/PipelineParallel.hpp).
@@ -304,6 +308,9 @@ public:
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* deviceTokenIds);
     void run_decode_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
+                                const int* deviceTokenIds, bool inputIsHidden,
+                                bool emitLogits);
+    bool TryForwardL0BatchStage(Context& ctx, const std::vector<Session*>& sessions,
                                 const int* deviceTokenIds, bool inputIsHidden,
                                 bool emitLogits);
     void Reset(Session& session);
@@ -551,4 +558,5 @@ private:
     bool sycl_dirty_ = false;
     std::array<aurex::ArgmaxMarginResult, 4> last_l0_argmax_{};
     int last_l0_argmax_rows_ = 0;
+    std::unique_ptr<L0BatchPlan, L0BatchPlanDeleter> l0_batch_plan_;
 };

@@ -2589,6 +2589,9 @@ bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
 void MuseGlimmerBnb4Backend::run_decode_batch_stage(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds,
     bool inputIsHidden, bool emitLogits) {
+    if (TryForwardL0BatchStage(ctx, sessions, deviceTokenIds, inputIsHidden, emitLogits)) {
+        return;
+    }
     const int batchSize = static_cast<int>(sessions.size());
     const int H = hidden_size_;
     const int headDim = cfg_.head_dim;
