@@ -1421,8 +1421,13 @@ std::unique_ptr<DFlash2DraftModel::State> DFlash2DraftModel::CreateState(
     }
     int kv_cap = std::max(max_seq_len, cfg_.block_size);
     if (cfg_.sliding_window > 0) {
-        // Ring capacity only needs sliding_window + block_size (bounded VRAM for long contexts!)
-        kv_cap = std::min(kv_cap, cfg_.sliding_window + cfg_.block_size);
+        // For real models (sw >= 256), keep >= 4096 ring capacity (pow2, ~80 MB for 5L Muse draft)
+        // so repeated prompts near sliding_window (e.g. p=2120 + gen=128) keep ring_intact on
+        // RestoreSnapshot instead of falling back to slow non-speculative decode.
+        const int target_cap = (cfg_.sliding_window >= 256)
+            ? std::max(4096, cfg_.sliding_window + cfg_.block_size)
+            : (cfg_.sliding_window + cfg_.block_size);
+        kv_cap = std::min(kv_cap, target_cap);
     }
     static std::atomic<uint64_t> s_next_state_id{1};
     auto state = std::make_unique<State>();

@@ -2772,7 +2772,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             const auto& dfCfg = dfRt->Config();
             const int dfKvCap = (dfCfg.sliding_window > 0)
                 ? std::min(std::max(options.maxSequenceLength, dfCfg.block_size),
-                           dfCfg.sliding_window + dfCfg.block_size)
+                           (dfCfg.sliding_window >= 256)
+                               ? std::max(4096, dfCfg.sliding_window + dfCfg.block_size)
+                               : (dfCfg.sliding_window + dfCfg.block_size))
                 : std::max(options.maxSequenceLength, dfCfg.block_size);
             const size_t dfSessionBytes = static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *
                 static_cast<size_t>(dfKvCap) * static_cast<size_t>(dfCfg.num_key_value_heads) *

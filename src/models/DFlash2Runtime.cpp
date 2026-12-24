@@ -327,11 +327,22 @@ struct DFlash2Runtime::MuseStageState {
 };
 
 DFlash2Runtime::~DFlash2Runtime() {
+    auto drain_ctx = [](Context* c) {
+        if (!c) return;
+        try { c->synchronize(); } catch (...) {}
+    };
+    drain_ctx(ctx_);
+    if (head_ctx_ && head_ctx_ != ctx_) drain_ctx(head_ctx_);
+    for (const auto& st : muse_stages_) {
+        if (st && st->ctx && st->ctx != ctx_ && st->ctx != head_ctx_) drain_ctx(st->ctx);
+    }
+    for (const auto& st : q4_stages_) {
+        if (st && st->ctx && st->ctx != ctx_ && st->ctx != head_ctx_) drain_ctx(st->ctx);
+    }
     muse_stages_.clear();
     q4_stage0_slot1_.reset();
     q4_stages_.clear();
     if (ctx_) {
-        try { ctx_->synchronize(); } catch (...) {}
         if (q4_anchor_embed_host_) {
             try { ctx_->free_host(q4_anchor_embed_host_); } catch (...) {}
             q4_anchor_embed_host_ = nullptr;
@@ -735,8 +746,12 @@ void DFlash2Runtime::MergeMusePeerAuxTapsToTail(
         }
         transport->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
 
+        if (local_taps > 16 || (H % 8) != 0) {
+            throw std::runtime_error(
+                "DFlash2Runtime: merge peer aux taps requires local_taps <= 16 and H % 8 == 0");
+        }
         std::array<int, 16> slot_map{};
-        for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+        for (int lt = 0; lt < local_taps; ++lt) {
             slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
         }
         const int h_vec8 = H / 8;
@@ -1621,8 +1636,12 @@ void DFlash2Runtime::MergePeerAuxTapsToTail(
         }
         head_target.pp_transport_->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
 
+        if (local_taps > 16 || (H % 8) != 0) {
+            throw std::runtime_error(
+                "DFlash2Runtime: merge peer aux taps requires local_taps <= 16 and H % 8 == 0");
+        }
         std::array<int, 16> slot_map{};
-        for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
+        for (int lt = 0; lt < local_taps; ++lt) {
             slot_map[static_cast<size_t>(lt)] = st.stage_tap_global_slots[static_cast<size_t>(lt)];
         }
         const int h_vec8 = H / 8;

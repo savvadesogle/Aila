@@ -285,6 +285,8 @@ public:
     // the ordinary Forward contract.
     void EmbedTokens(Context& ctx, const int* tokenIdsDevice, int count, Tensor& dst);
     void ForwardLmHead(Context& ctx, Tensor& input, Tensor& output, int rows);
+    // Note: on a PP-head model, ForwardLegacyLogits returns a view resident on
+    // the TAIL stage device (*tail.ctx), NOT on head `ctx`.
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session,
                                 const int* tokenIdsDevice, int count);
     // One token for each distinct Session, in the supplied row order. B=1
