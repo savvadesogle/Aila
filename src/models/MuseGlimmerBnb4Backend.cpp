@@ -1057,9 +1057,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
 
     // --- Persistent buffers ---
     buf_.logits = Tensor::allocate(
-        ctx, {4, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::bf16);
+        ctx, {8, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::bf16);
     buf_.logits_f32 = Tensor::allocate(
-        ctx, {4, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::f32);
+        ctx, {8, static_cast<int64_t>(cfg.vocab_size)}, aila::DType::f32);
     buf_.scores_placeholder = Tensor::allocate(ctx, {1}, aila::DType::f32);
 
     runtime_seq_capacity_ = 0;
@@ -2599,7 +2599,7 @@ void MuseGlimmerBnb4Backend::run_decode_batch_stage(
     const int nKv = cfg_.num_key_value_heads;
     const int FF = ff_dim_;
 
-    std::array<int, 4> positions{};
+    std::array<int, 8> positions{};
     for (int row = 0; row < batchSize; ++row) {
         positions[static_cast<size_t>(row)] = sessions[static_cast<size_t>(row)]->CurrentLength();
     }
@@ -2739,9 +2739,9 @@ void MuseGlimmerBnb4Backend::run_decode_batch_stage(
 
 Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
-    if (sessions.empty() || sessions.size() > 4) {
+    if (sessions.empty() || sessions.size() > 8) {
         throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: batch size must be 1..4");
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: batch size must be 1..8");
     }
     if (!deviceTokenIds) {
         throw std::invalid_argument(

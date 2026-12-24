@@ -151,7 +151,7 @@ bool validate_limits(const Limits& requested, ValidationError& error,
                      const Limits& ceiling = hard_limits());
 // Optional continuous_batching_v1. One retains the original scheduling path;
 // larger values bound compatible decode rows without changing admission limits.
-inline constexpr uint32_t kMaxDecodeBatchSize = 4;
+inline constexpr uint32_t kMaxDecodeBatchSize = 8;
 bool validate_decode_batch_size(uint32_t size, const Limits& limits, ValidationError& error);
 bool negotiate(const Limits& requested, const std::vector<std::string>& requiredCapabilities,
                const Limits& offered, const std::vector<std::string>& availableCapabilities,

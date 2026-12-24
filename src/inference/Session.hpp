@@ -77,7 +77,7 @@ struct DecodeWindowResult {
 };
 using DecodeWindowSelector = std::function<bool(int)>;
 
-inline constexpr size_t MaxDecodeBatchSize = 4;
+inline constexpr size_t MaxDecodeBatchSize = 8;
 
 class SessionBackend;
 

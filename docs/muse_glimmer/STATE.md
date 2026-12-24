@@ -3,14 +3,25 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2-b L0BatchPlan закрыт: **B=4 = 65.84 tok/s / 2.54×**!)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2-c MaxDecodeBatchSize=8 закрыт: **B=8 = 109.20 tok/s / 4.19×**!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `a982381` (+ `C2-b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `65dda44` (+ `C2-c`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `80c46bf` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila (C2-b) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
+Пара **`Aila (C2-c) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
+
+### Итоги C2 (батчинг `PP=2 (0,1)`, `30,22`, NF4 `lm_head`, `shared_ctx=1`, без DFlash-2)
+
+| `B` | `C2-a` (eager) | `C2-b` (`L0BatchPlan`) | **`C2-c` (`MaxDecodeBatchSize=8`)** | wall / steady `ms/step` | `4× A770` (`2×PP=2`) | Scale vs `B=1` |
+|---:|---:|---:|---:|---|---:|---:|
+| `1` | `25.93` | `25.96` | **`26.06`** (`26.06`/req) | `4.91s` / `38.4 ms` | `52.1` | `1.00×` |
+| `2` | `24.94` | `35.20` | **`35.31`** (`17.65`/req) | `7.25s` / `56.6 ms` | `70.6` | `1.35×` |
+| `4` | `49.72` | `65.84` | **`66.27`** (`16.57`/req) | `7.73s` / `58.0 ms` | `132.5` | **`2.54×`** |
+| `8` | — | — | **`109.20`** (`13.65`/req) | `9.38s` / `70.35 ms` (`113.7` steady!) | **`218.4`** | **`4.19×`** |
+
+*(Лог: `logs\bench\c2c_batch8_01.json`, `logs\c2_batch_err.log`. Следующие рычаги для `C2-d`: `MaxDecodeBatchSize=16`, батчированный `decode_prepare_qkv`/`attention_decode_ring` вместо per-row цикла `r=0..B-1`, увеличение `L0BatchPlan::entries` с 4 до 8/16 и фикс текста `"1..4"` в `HttpServer.cpp:4236`.)*
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 

@@ -2126,7 +2126,7 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8, name));
             result.cliProvided.sessions = true;
         } else if (name == "--decode-batch-size") {
-            options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
+            options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8, name));
             result.cliProvided.decodeBatchSize = true;
         } else if (name == "--max-new-tokens") {
             if (value == "auto") {
@@ -2385,9 +2385,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         options.maxDecodeBatchSize > options.maxSessions) {
         options.maxDecodeBatchSize = options.maxSessions;
     }
-    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 4 ||
+    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 8 ||
         options.maxDecodeBatchSize > options.maxSessions) {
-        throw std::invalid_argument("--decode-batch-size must be in 1..4 and <= --sessions");
+        throw std::invalid_argument("--decode-batch-size must be in 1..8 and <= --sessions");
     }
     if (!IsValidMtpMode(options.mtp)) {
         throw std::invalid_argument("--mtp must be auto, on or off");

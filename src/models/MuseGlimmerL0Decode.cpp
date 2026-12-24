@@ -1174,7 +1174,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
 // control blocks to eliminate ~1000+ eager SYCL launches per batch step.
 // =========================================================================
 struct MuseGlimmerBnb4Backend::L0BatchPlan {
-    static constexpr int kMaxBatch = 4;
+    static constexpr int kMaxBatch = 8;
     struct Entry {
         ze_command_list_handle_t cl = nullptr;
         int batch_size = 0;
@@ -1492,16 +1492,28 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                         lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                     const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
-                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                    const bool used_16 = (B >= 5) &&
+                        aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    if (!used_16) {
+                        for (int off = 0; off < B; off += 4) {
+                            const int chunk = std::min(4, B - off);
+                            const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                            const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                        }
+                    }
                 } else {
                     const auto w_v = aurex::TensorView::make_2d(
                         lm_head_q8_weight_.data(), V, H, aurex::DType::I8);
                     const auto s_v = aurex::TensorView::make_2d(
                         lm_head_q8_scale_.data(), V, H / 64,
                         lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-                    const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
-                    const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
-                    aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    for (int off = 0; off < B; off += 4) {
+                        const int chunk = std::min(4, B - off);
+                        const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                    }
                 }
                 l0_barrier(cl);
                 ops::append_muse_logits_scale_softcap_bf16_l0(
