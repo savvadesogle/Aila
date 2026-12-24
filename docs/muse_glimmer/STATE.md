@@ -3,7 +3,52 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — Фаза C1 закрыта)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b4230a1` (+ этот `docs`-коммит) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `5076860` | origin `savvadesogle/Aurex` — запушено |
+
+Пара **`Aila@b4230a1 ↔ Aurex@5076860`** — всегда указывать оба sha.
+
+### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
+
+| этап | Aila / Aurex | `30,22` NF4 `p=80` (241t) | `30,22` NF4 `p=1700` (2120t) r1 / r2 / med | `26,26` Q8 `p=80` (241t) | ключевой выигрыш |
+|---|---|---|---|---|---|
+| Phase B база (`B4`) | `857eefc` / `5ffbe2d` | `26.02 tok/s` | — | `24.96 tok/s` | без DFlash-2 |
+| **C1** (PP=2 DFlash-2 + `C1b`) | `0ad73a6` / `5ffbe2d` | `59.30` (pk `61.13`) | `19.80` / — | `54.14` (pk `55.39`) | разблокирован DFlash-2 на PP=2 |
+| **C1c** (single-pass `lm_head` 5..16) | `22e2da0` / `e77cc19` | `61.48` (pk `63.33`) | `20.06` / — | `55.28` (pk `56.64`) | NF4/Q8 `lm_head` за 1 проход |
+| **C1e-attn** (GQA-16 verify SDPA) | `7290278` / `e77cc19` | `65.64` (pk `67.44`) | `27.16` / — | — | `p=2120` `attn_sdpa` `182→14.9 ms` (`12.2×`) |
+| **C1e-gemm v2** (`16×128` magic-bias) | `7290278` / `fc94254` | `75.72` (pk `77.68`) | `28.98` / `24.26` / `26.62` | `65.15` (pk `66.93`) | `M=16` `2.60×` micro (`251.7→96.9 ms`) |
+| **C1e-gemm v3 + dflash-attn** | `7ed6df3` / `d3d4692` | `85.14` (pk `86.71`) | `30.11` / `24.20` / `27.15` | `74.94` (pk `77.04`) | scale-factored `INT4Sym` `1.31×` (`verify 132→112.7 ms`) |
+| **C1f** (`TryRunDraftAndSelectL0` in `StepMuse`) | `498bde4` / `d3d4692` | `81.96` (pk `83.89`) | `30.83` / `24.19` / `27.51` | **`78.29`** (pk **`79.72`**) | `L0:attn = 0.140 ms` (`QTile=4`), но NF4 4×4-row |
+| **C1g** (L0 `16×128` NF4 GEMM) | `8531895` / `5076860` | `87.01` (pk **`89.73`**) | `31.80` / `24.30` / `28.05` | `78.01` (pk `79.59`) | `lmhead 10.56→3.14 ms` (`3.36×`), `sum 33.7→22.0 ms` |
+| **C1h** (`kv_cap=4096` + `C1-review` fixes) | **`b4230a1`** / **`5076860`** | **`87.41`** (pk `89.18`) | `31.72` / **`75.48`** / **`53.60`** | — | `p=1700` repeat `24.3→75.5 tok/s` (`3.11×`!) |
+
+- **Честный замер качества и скорости на живом чате (`b4230a1`, `30,22` NF4, `xhigh`, `T=0`, `max_tokens=256`, `quality_check_*.log`):**
+  - Вывод полностью осмысленный и логичный (русская арифметика `2+2*3=8`, Python `binary_search`, объяснение PP vs TP). *(`ANSWER` пуст при `max_tokens=256` из-за `default_reasoning_effort=xhigh` — для коротких ответов нужен `reasoning_effort=low` или больше `max_tokens`.)*
+  - Реальная скорость на свободном диалоге (при низком `EAL` ~3–4): `28.11 tok/s` (арифметика), `34.66 tok/s` (Python-код), `20.69 tok/s` (PP vs TP incl. prefill). Высокие `87.4 / 75.5 tok/s` в `bench_real.ps1` достигаются при **`EAL = 14.28 / 16`** на повторяющемся шаблоне.
+- **Проверка по Gemini Notebook (`Intel DG2 / Arc A770 Optimization Docs`, Xe-HPG PRM):** на DG2/A770 **нет pure-BF16 vector ALU** (*"Instructions with pure bfloat16 operands are not supported"*) — только mixed-mode через FP32 с `RNDZ`, `ExecSize<=8` и без broadcast; BF16 нативен только в `dpas`/`dpasw`. Это объясняет провал `pure_bf16` в микро-бенче `v6` и успех scale-factored `INT4Sym` (`d3d4692`).
+- **Тесты (`b4230a1`):** `SessionTests`, `Dflash2E2ETests`, `PpTests` (virtual + `--real-pp`) — **PASS**.
+- **Ревью и ресерч:** `C:\aila\_research\reports\C1-review.md` (Should-fix #1, #2, #4 закрыты в `b4230a1`), `C:\aila\_research\reports\urakozz-intel-arc-notes.md`.
+
+### Дальнейший план (приоритет — скорость реального чата, не только шаблона)
+
+1. **C1i — Перевести `Muse-Glimmer-1.5-30B-assistant` в `INT4Sym` (и дожать `verify` `M=16`):**
+   - Сейчас `L0Prof`: `backbone = 18.06 ms` (`mlp = 2.53 ms/слой`) на NF4 LUT; порт драфтера на scale-factored `INT4Sym` (`d3d4692`) даст ожидаемо `~8–10 ms` (`−8..−10 ms/шаг` на **любом** тексте).
+   - Для `verify`: `fact_b128_sk4` (`v7`: `attn_gate 0.152→0.108`, `qkv 0.154→0.141`, `mlp_down 0.461→0.438 ms`) + быстрый fused reduce; убрать оставшийся Should-fix #3 из `C1-review.md` (кап `BeginAuxCapture(Muse)` на `sliding_window + block_size`).
+2. **C2 — Батчинг `B=2..4..8` на `PP=2` + `SupportsPipelinePingPong`:**
+   - Не зависит от `EAL` драфтера; кратно растит суммарный throughput (на A770 `M=4` почти бесплатен по весам).
+3. **C3 — Микробенч `13.3 KB AllReduce` (intra-socket vs cross-socket):**
+   - Go/No-Go порог `< 55 us` p90 cross-socket перед решением `TP=2×PP=2` vs `TP=4` (на двухсокетном PCIe Gen3 x16).
+4. **Опциональные R&D (по `urakozz-intel-arc-notes.md`):** Hadamard `l0-int8` prefill (FWHT на GPU при загрузке), гибрид `DFlash-2 + Prompt Lookup`, а также остаток `Phase A` (`A2b`, `A3c`, `A6b`).
+
+*(Ниже — архивный снимок от 24.12 по итогам Фазы B.)*
+
+---
+
+## Где мы (архив Фазы B, 2026-12-24, оркестратор Antigravity)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
