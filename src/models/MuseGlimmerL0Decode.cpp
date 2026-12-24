@@ -1181,8 +1181,10 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
         bool input_is_hidden = false;
         bool emit_logits = false;
         uint64_t policy_epoch = 0;
-        std::array<const void*, kMaxBatch> k0{};
-        std::array<const void*, kMaxBatch> v0{};
+        int full_rows = 0;
+        int sw_rows = 0;
+        bool full_ring = false;
+        bool sw_ring = false;
         const void* key_hidden = nullptr;
         const void* key_normed = nullptr;
         const void* key_qkv = nullptr;
@@ -1199,6 +1201,11 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
     ze_event_handle_t ev_done = nullptr;
     aurex::GraphControl* d_ctrl = nullptr; // [kMaxBatch]
     aurex::GraphControl* h_ctrl = nullptr; // [kMaxBatch]
+    int n_layers = 0;
+    bf16** d_k_ptrs = nullptr;             // [n_layers * kMaxBatch]
+    bf16** h_k_ptrs = nullptr;             // [n_layers * kMaxBatch]
+    bf16** d_v_ptrs = nullptr;             // [n_layers * kMaxBatch]
+    bf16** h_v_ptrs = nullptr;             // [n_layers * kMaxBatch]
     bf16* h_embed_rows = nullptr;          // [kMaxBatch, H]
     size_t embed_row_bytes = 0;
     float* attn_partials = nullptr;        // [kMaxBatch] slices
@@ -1220,6 +1227,10 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
         if (actx && actx->ze_context()) {
             if (d_ctrl) zeMemFree(actx->ze_context(), d_ctrl);
             if (h_ctrl) zeMemFree(actx->ze_context(), h_ctrl);
+            if (d_k_ptrs) zeMemFree(actx->ze_context(), d_k_ptrs);
+            if (h_k_ptrs) zeMemFree(actx->ze_context(), h_k_ptrs);
+            if (d_v_ptrs) zeMemFree(actx->ze_context(), d_v_ptrs);
+            if (h_v_ptrs) zeMemFree(actx->ze_context(), h_v_ptrs);
             if (h_embed_rows) zeMemFree(actx->ze_context(), h_embed_rows);
             if (attn_partials) zeMemFree(actx->ze_context(), attn_partials);
             if (gu_scratch) zeMemFree(actx->ze_context(), gu_scratch);
@@ -1277,9 +1288,18 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
             l0_check(zeMemAllocHost(zctx, &hd, bytes, 64, &p), "L0Batch zeMemAllocHost");
             return p;
         };
+        const int n_stage_layers = l_end - l_begin;
+        plan->n_layers = n_stage_layers;
         plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl)));
         plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl)));
         std::memset(plan->h_ctrl, 0, L0BatchPlan::kMaxBatch * sizeof(aurex::GraphControl));
+        const size_t ptr_table_bytes = static_cast<size_t>(n_stage_layers) * L0BatchPlan::kMaxBatch * sizeof(bf16*);
+        plan->d_k_ptrs = static_cast<bf16**>(alloc_dev(ptr_table_bytes));
+        plan->h_k_ptrs = static_cast<bf16**>(alloc_host(ptr_table_bytes));
+        plan->d_v_ptrs = static_cast<bf16**>(alloc_dev(ptr_table_bytes));
+        plan->h_v_ptrs = static_cast<bf16**>(alloc_host(ptr_table_bytes));
+        std::memset(plan->h_k_ptrs, 0, ptr_table_bytes);
+        std::memset(plan->h_v_ptrs, 0, ptr_table_bytes);
         if (embed_host_.valid()) {
             plan->h_embed_rows = static_cast<bf16*>(alloc_host(L0BatchPlan::kMaxBatch * plan->embed_row_bytes));
         }
@@ -1305,11 +1325,24 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
     bf16* gate_ptr = buf_.gate.data_as<bf16>();
     bf16* logits_ptr = emitLogits ? buf_.logits.data_as<bf16>() : nullptr;
 
-    std::array<const void*, L0BatchPlan::kMaxBatch> k0{};
-    std::array<const void*, L0BatchPlan::kMaxBatch> v0{};
-    for (int r = 0; r < B; ++r) {
-        k0[static_cast<size_t>(r)] = sessions[static_cast<size_t>(r)]->kv(0).k.data();
-        v0[static_cast<size_t>(r)] = sessions[static_cast<size_t>(r)]->kv(0).v.data();
+    int full_rows = 0, sw_rows = 0;
+    bool full_ring = false, sw_ring = false;
+    bool saw_full = false, saw_sw = false;
+    for (int i = l_begin; i < l_end; ++i) {
+        const auto& layer = layers_[static_cast<size_t>(i)];
+        const int local_idx = i - l_begin;
+        const auto& kv0 = sessions[0]->kv(static_cast<std::size_t>(local_idx));
+        if (layer.sliding) {
+            if (!saw_sw) { sw_rows = kv0.rows; sw_ring = kv0.ring; saw_sw = true; }
+            else if (kv0.rows != sw_rows || kv0.ring != sw_ring) return false;
+        } else {
+            if (!saw_full) { full_rows = kv0.rows; full_ring = kv0.ring; saw_full = true; }
+            else if (kv0.rows != full_rows || kv0.ring != full_ring) return false;
+        }
+        for (int r = 1; r < B; ++r) {
+            const auto& kvr = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
+            if (kvr.rows != kv0.rows || kvr.ring != kv0.ring) return false;
+        }
     }
 
     int slot = -1;
@@ -1317,7 +1350,8 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         const auto& e = plan.entries[s];
         if (e.cl && e.batch_size == B && e.input_is_hidden == inputIsHidden &&
             e.emit_logits == emitLogits && e.policy_epoch == policy_epoch_ &&
-            e.k0 == k0 && e.v0 == v0 &&
+            e.full_rows == full_rows && e.sw_rows == sw_rows &&
+            e.full_ring == full_ring && e.sw_ring == sw_ring &&
             e.key_hidden == hidden_ptr && e.key_normed == normed_ptr &&
             e.key_qkv == qkv_ptr && e.key_attn_gate == attn_gate_ptr &&
             e.key_attn_out == attn_out_ptr && e.key_proj_out == proj_out_ptr &&
@@ -1361,6 +1395,13 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                          cl, plan.d_ctrl, plan.h_ctrl,
                          static_cast<size_t>(B) * sizeof(aurex::GraphControl), nullptr, 0, nullptr),
                      "L0Batch copy d_ctrl");
+            const size_t ptr_copy_bytes = static_cast<size_t>(plan.n_layers) * L0BatchPlan::kMaxBatch * sizeof(bf16*);
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan.d_k_ptrs, plan.h_k_ptrs, ptr_copy_bytes, nullptr, 0, nullptr),
+                     "L0Batch copy d_k_ptrs");
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan.d_v_ptrs, plan.h_v_ptrs, ptr_copy_bytes, nullptr, 0, nullptr),
+                     "L0Batch copy d_v_ptrs");
             if (!inputIsHidden) {
                 l0_check(zeCommandListAppendMemoryCopy(
                              cl, normed_ptr, plan.h_embed_rows,
@@ -1407,30 +1448,25 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                 }
                 l0_barrier(cl);
 
-                for (int r = 0; r < B; ++r) {
-                    auto& kvLayer = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
-                    bf16* qkv_r = qkv_ptr + static_cast<size_t>(r) * fused_qkv_dim_;
-                    ops::append_muse_decode_prepare_qkv_ctrl_l0(
-                        actx, cl, qkv_r, qkv_r + q_dim_, qkv_r + q_dim_ + kv_dim_,
-                        layer.q_norm_weight->data_as<bf16>(),
-                        layer.k_norm_weight->data_as<bf16>(),
-                        kvLayer.k.data_as<bf16>(), kvLayer.v.data_as<bf16>(),
-                        plan.d_ctrl + r, nHeads, nKv, 128, kvLayer.rows, kvLayer.ring,
-                        cfg_.rms_norm_eps, layer.ropeTheta);
-                }
+                const int l_rows = layer.sliding ? sw_rows : full_rows;
+                const bool l_ring = layer.sliding ? sw_ring : full_ring;
+                bf16** k_ptrs_l = plan.d_k_ptrs + static_cast<size_t>(local_idx) * L0BatchPlan::kMaxBatch;
+                bf16** v_ptrs_l = plan.d_v_ptrs + static_cast<size_t>(local_idx) * L0BatchPlan::kMaxBatch;
+                ops::append_muse_decode_prepare_qkv_batch_ctrl_l0(
+                    actx, cl, qkv_ptr, fused_qkv_dim_,
+                    layer.q_norm_weight->data_as<bf16>(),
+                    layer.k_norm_weight->data_as<bf16>(),
+                    k_ptrs_l, v_ptrs_l,
+                    plan.d_ctrl, B, nHeads, nKv, l_rows, l_ring,
+                    cfg_.rms_norm_eps, layer.ropeTheta);
                 l0_barrier(cl);
 
-                for (int r = 0; r < B; ++r) {
-                    auto& kvLayer = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
-                    bf16* q_r = qkv_ptr + static_cast<size_t>(r) * fused_qkv_dim_;
-                    bf16* g_r = attn_gate_ptr + static_cast<size_t>(r) * q_dim_;
-                    bf16* o_r = attn_out_ptr + static_cast<size_t>(r) * q_dim_;
-                    float* part_r = plan.attn_partials + static_cast<size_t>(r) * plan.attn_partials_stride_f32;
-                    ops::append_muse_attention_decode_ring_ctrl_l0(
-                        actx, cl, q_r, kvLayer.k.data_as<bf16>(), kvLayer.v.data_as<bf16>(),
-                        o_r, g_r, part_r, plan.d_ctrl + r,
-                        nHeads, nKv, 128, kvLayer.rows, window);
-                }
+                ops::append_muse_attention_decode_ring_batch_ctrl_l0(
+                    actx, cl, qkv_ptr, fused_qkv_dim_,
+                    k_ptrs_l, v_ptrs_l,
+                    attn_out_ptr, q_dim_, attn_gate_ptr,
+                    plan.attn_partials, static_cast<int>(plan.attn_partials_stride_f32),
+                    plan.d_ctrl, B, nHeads, nKv, l_rows, window);
                 l0_barrier(cl);
 
                 if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
@@ -1535,8 +1571,10 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         entry.input_is_hidden = inputIsHidden;
         entry.emit_logits = emitLogits;
         entry.policy_epoch = policy_epoch_;
-        entry.k0 = k0;
-        entry.v0 = v0;
+        entry.full_rows = full_rows;
+        entry.sw_rows = sw_rows;
+        entry.full_ring = full_ring;
+        entry.sw_ring = sw_ring;
         entry.key_hidden = hidden_ptr;
         entry.key_normed = normed_ptr;
         entry.key_qkv = qkv_ptr;
@@ -1557,6 +1595,14 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         const int pos = sessions[static_cast<size_t>(r)]->CurrentLength();
         plan.h_ctrl[r].step = pos;
         plan.h_ctrl[r].seq_len = pos + 1;
+    }
+    for (int local_idx = 0; local_idx < plan.n_layers; ++local_idx) {
+        const size_t base = static_cast<size_t>(local_idx) * L0BatchPlan::kMaxBatch;
+        for (int r = 0; r < B; ++r) {
+            auto& kvLayer = sessions[static_cast<size_t>(r)]->kv(static_cast<std::size_t>(local_idx));
+            plan.h_k_ptrs[base + static_cast<size_t>(r)] = kvLayer.k.data_as<bf16>();
+            plan.h_v_ptrs[base + static_cast<size_t>(r)] = kvLayer.v.data_as<bf16>();
+        }
     }
 
     bool drained_sycl = false;

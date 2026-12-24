@@ -656,6 +656,132 @@ struct MuseDecodePrepareQkvD128CtrlKernel {
     }
 };
 
+// --- 4a-batched. Fast D=128 dynamic QK-norm + RoPE + KV write across B rows (group(1) = row) ---
+struct MuseDecodePrepareQkvD128BatchCtrlKernel {
+    bf16* qkv;
+    int qkv_stride;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    bf16* const* k_ptrs;
+    bf16* const* v_ptrs;
+    const aurex::GraphControl* d_ctrl;
+    int ring_rows;
+    int is_ring;
+    float eps;
+    float theta;
+    int num_heads_q;
+    int num_kv_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const int total_g = num_heads_q + num_kv_heads;
+        const int grp_all = static_cast<int>(item.get_group(0));
+        const int b = grp_all / total_g;
+        const int gid = grp_all - b * total_g;
+        using vec4 = sycl::vec<bf16, 4>;
+        constexpr int kD = 128;
+        constexpr int kHalf = 64;
+        bf16* q = qkv + static_cast<size_t>(b) * qkv_stride;
+        bf16* k = q + num_heads_q * kD;
+        const bf16* v = k + num_kv_heads * kD;
+        bf16* k_cache = k_ptrs[b];
+        bf16* v_cache = v_ptrs[b];
+
+        const bool is_kv_group = (gid >= num_heads_q);
+        const int head = is_kv_group ? (gid - num_heads_q) : gid;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const auto sg = item.get_sub_group();
+        const int pos = d_ctrl[b].step;
+        const int slot = is_ring
+            ? (((ring_rows & (ring_rows - 1)) == 0) ? (pos & (ring_rows - 1)) : (pos % ring_rows))
+            : pos;
+        const float pos_val = static_cast<float>(pos);
+        const bool do_rope = (theta > 0.0f);
+        const float log2_theta_over_64 = do_rope ? (sycl::log2(theta) * 0.015625f) : 0.0f;
+
+        if (!is_kv_group) {
+            const int q_base = head * kD;
+            vec4 q0 = reinterpret_cast<const vec4*>(q + q_base)[lid];
+            vec4 q1 = reinterpret_cast<const vec4*>(q + q_base + kHalf)[lid];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float x0 = static_cast<float>(q0[kk]);
+                const float x1 = static_cast<float>(q1[kk]);
+                sum_sq = sycl::fma(x0, x0, sum_sq);
+                sum_sq = sycl::fma(x1, x1, sum_sq);
+            }
+            const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float q_inv_rms = sycl::rsqrt(q_sum / static_cast<float>(kD) + eps);
+            const vec4 qn0 = reinterpret_cast<const vec4*>(q_norm)[lid];
+            const vec4 qn1 = reinterpret_cast<const vec4*>(q_norm + kHalf)[lid];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                q0[kk] = bf16(static_cast<float>(q0[kk]) * q_inv_rms * static_cast<float>(qn0[kk]));
+                q1[kk] = bf16(static_cast<float>(q1[kk]) * q_inv_rms * static_cast<float>(qn1[kk]));
+            }
+            if (do_rope) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int d = lid * 4 + kk;
+                    const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                    const float angle = pos_val * freq;
+                    const float c = sycl::native::cos(angle);
+                    const float s = sycl::native::sin(angle);
+                    const float v0 = static_cast<float>(q0[kk]);
+                    const float v1 = static_cast<float>(q1[kk]);
+                    q0[kk] = bf16(v0 * c - v1 * s);
+                    q1[kk] = bf16(v1 * c + v0 * s);
+                }
+            }
+            reinterpret_cast<vec4*>(q + q_base)[lid] = q0;
+            reinterpret_cast<vec4*>(q + q_base + kHalf)[lid] = q1;
+            return;
+        }
+
+        const int kv_base = head * kD;
+        vec4 k0 = reinterpret_cast<const vec4*>(k + kv_base)[lid];
+        vec4 k1 = reinterpret_cast<const vec4*>(k + kv_base + kHalf)[lid];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float x0 = static_cast<float>(k0[kk]);
+            const float x1 = static_cast<float>(k1[kk]);
+            sum_sq = sycl::fma(x0, x0, sum_sq);
+            sum_sq = sycl::fma(x1, x1, sum_sq);
+        }
+        const float k_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float k_inv_rms = sycl::rsqrt(k_sum / static_cast<float>(kD) + eps);
+        const vec4 kn0 = reinterpret_cast<const vec4*>(k_norm)[lid];
+        const vec4 kn1 = reinterpret_cast<const vec4*>(k_norm + kHalf)[lid];
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            k0[kk] = bf16(static_cast<float>(k0[kk]) * k_inv_rms * static_cast<float>(kn0[kk]));
+            k1[kk] = bf16(static_cast<float>(k1[kk]) * k_inv_rms * static_cast<float>(kn1[kk]));
+        }
+        if (do_rope) {
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lid * 4 + kk;
+                const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                const float angle = pos_val * freq;
+                const float c = sycl::native::cos(angle);
+                const float s = sycl::native::sin(angle);
+                const float v0 = static_cast<float>(k0[kk]);
+                const float v1 = static_cast<float>(k1[kk]);
+                k0[kk] = bf16(v0 * c - v1 * s);
+                k1[kk] = bf16(v1 * c + v0 * s);
+            }
+        }
+        const vec4 v0 = reinterpret_cast<const vec4*>(v + kv_base)[lid];
+        const vec4 v1 = reinterpret_cast<const vec4*>(v + kv_base + kHalf)[lid];
+        const size_t cache_base = (static_cast<size_t>(head) * ring_rows + slot) * kD;
+        reinterpret_cast<vec4*>(k_cache + cache_base)[lid] = k0;
+        reinterpret_cast<vec4*>(k_cache + cache_base + kHalf)[lid] = k1;
+        reinterpret_cast<vec4*>(v_cache + cache_base)[lid] = v0;
+        reinterpret_cast<vec4*>(v_cache + cache_base + kHalf)[lid] = v1;
+    }
+};
+
 // --- 4b. Generic dynamic QK-norm + RoPE + KV write (for tiny fixture head_dim=32/64/256) ---
 struct MuseDecodePrepareQkvGenCtrlKernel {
     bf16* q;
@@ -1139,6 +1265,242 @@ struct MuseAttnDecodeRingSplitReduceKernel {
     }
 };
 
+// --- 5b-batched. GQA-16 Split-K direct ring/linear decode SDPA across B rows (group(1) = row) ---
+template <int DPerLane, bool Pow2Ring>
+struct MuseAttnDecodeRingSplitBatchCtrlKernel {
+    const bf16* qkv_ptr;
+    int qkv_stride;
+    bf16* const* k_ptrs;
+    bf16* const* v_ptrs;
+    float* partials;
+    int partials_stride_f32;
+    const aurex::GraphControl* d_ctrl;
+    int ring_rows;
+    int window;
+    int g_per_row;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const int grp_all = static_cast<int>(item.get_group(0));
+        const int b = grp_all / g_per_row;
+        const int grp_id = grp_all - b * g_per_row;
+        const bf16* q_ptr = qkv_ptr + static_cast<size_t>(b) * qkv_stride;
+        const bf16* k_ptr = k_ptrs[b];
+        const bf16* v_ptr = v_ptrs[b];
+        float* part_b = partials + static_cast<size_t>(b) * partials_stride_f32;
+
+        constexpr int kSplit = kMuseAttnSplitK;
+        constexpr int kSlices = 32;  // 16 Q heads x 2 KV halves
+        constexpr int kLanes = 16;
+        constexpr int kHeadDim = kLanes * DPerLane;
+        constexpr int kRecord = kHeadDim + 2;
+        constexpr float kLog2e = 1.4426950408889634f;
+        auto grp = item.get_group();
+        auto slice_m = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSlices]>(grp);
+        auto slice_l = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSlices]>(grp);
+        auto slice_acc = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSlices * kHeadDim]>(grp);
+
+        const int pos = d_ctrl[b].step;
+        const int total_len = pos + 1;
+        const int vis = (window > 0 && total_len > window) ? window : total_len;
+        const int first_pos = total_len - vis;
+
+        const int kv_head = grp_id / kSplit;
+        const int split = grp_id % kSplit;
+
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const auto sg = item.get_sub_group();
+        const int slice_id = lid / kLanes;
+        const int lane = lid % kLanes;
+        const int q_local = slice_id & (kSplit - 1);
+        const int half = slice_id >> 4;
+        const int head = kv_head * kSplit + q_local;
+        const int d_base = lane * DPerLane;
+
+        constexpr int kChunk = (DPerLane >= 8) ? 8 : DPerLane;
+        using vec_t = sycl::vec<bf16, kChunk>;
+        const bf16* q_head = q_ptr + static_cast<size_t>(head) * kHeadDim + d_base;
+        float q_reg[DPerLane];
+        #pragma unroll
+        for (int off = 0; off < DPerLane; off += kChunk) {
+            const vec_t qv = *reinterpret_cast<const vec_t*>(q_head + off);
+            #pragma unroll
+            for (int j = 0; j < kChunk; ++j) q_reg[off + j] = static_cast<float>(qv[j]);
+        }
+
+        const bf16* k_head = k_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+        const bf16* v_head = v_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+
+        float m_s = -1.0e30f;
+        float l_s = 0.0f;
+        float acc[DPerLane];
+        #pragma unroll
+        for (int j = 0; j < DPerLane; ++j) acc[j] = 0.0f;
+
+        const int chunk = (vis + kSplit - 1) / kSplit;
+        const int s_beg = split * chunk;
+        const int s_end = (s_beg + chunk < vis) ? (s_beg + chunk) : vis;
+        const int t0 = s_beg + half;
+
+        if (t0 < s_end) {
+            constexpr int kStride = 2;
+            const int mask = ring_rows - 1;
+            const int stride_mod = Pow2Ring ? (kStride & mask) : (kStride % ring_rows);
+            int slot = Pow2Ring ? ((first_pos + t0) & mask)
+                                : ((first_pos + t0) % ring_rows);
+            for (int t = t0; t < s_end; t += kStride) {
+                const bf16* k_row = k_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+                float partial = 0.0f;
+                #pragma unroll
+                for (int off = 0; off < DPerLane; off += kChunk) {
+                    const vec_t kv = *reinterpret_cast<const vec_t*>(k_row + off);
+                    #pragma unroll
+                    for (int j = 0; j < kChunk; ++j) {
+                        partial = sycl::fma(q_reg[off + j], static_cast<float>(kv[j]), partial);
+                    }
+                }
+                const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
+                const float score = dot * scale;
+                const float new_m = sycl::fmax(m_s, score);
+                const float alpha = (m_s <= -1.0e29f)
+                                        ? 0.0f
+                                        : sycl::native::exp2((m_s - new_m) * kLog2e);
+                const float p = sycl::native::exp2((score - new_m) * kLog2e);
+                l_s = sycl::fma(l_s, alpha, p);
+                m_s = new_m;
+
+                const bf16* v_row = v_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+                #pragma unroll
+                for (int off = 0; off < DPerLane; off += kChunk) {
+                    const vec_t vv = *reinterpret_cast<const vec_t*>(v_row + off);
+                    #pragma unroll
+                    for (int j = 0; j < kChunk; ++j) {
+                        acc[off + j] = sycl::fma(p, static_cast<float>(vv[j]), acc[off + j] * alpha);
+                    }
+                }
+                if constexpr (Pow2Ring) {
+                    slot = (slot + stride_mod) & mask;
+                } else {
+                    const int ns = slot + stride_mod;
+                    slot = (ns >= ring_rows) ? (ns - ring_rows) : ns;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            (*slice_m)[slice_id] = m_s;
+            (*slice_l)[slice_id] = l_s;
+        }
+        float* my_acc = &(*slice_acc)[slice_id * kHeadDim + d_base];
+        #pragma unroll
+        for (int j = 0; j < DPerLane; ++j) my_acc[j] = acc[j];
+        item.barrier(sycl::access::fence_space::local_space);
+
+        constexpr int kOutTotal = kSplit * kHeadDim;
+        for (int idx = lid; idx < kOutTotal; idx += 512) {
+            const int qh = idx / kHeadDim;
+            const int d = idx - qh * kHeadDim;
+            const int s0 = qh;
+            const int s1 = qh + kSplit;
+            const float l0 = (*slice_l)[s0];
+            const float l1 = (*slice_l)[s1];
+            const float m0 = (*slice_m)[s0];
+            const float m1 = (*slice_m)[s1];
+            const float o0 = (*slice_acc)[s0 * kHeadDim + d];
+            const float o1 = (*slice_acc)[s1 * kHeadDim + d];
+
+            float m_w = -1.0e30f;
+            float l_w = 0.0f;
+            float o_w = 0.0f;
+            if (l0 > 0.0f && l1 > 0.0f) {
+                m_w = sycl::fmax(m0, m1);
+                const float w0 = sycl::native::exp2((m0 - m_w) * kLog2e);
+                const float w1 = sycl::native::exp2((m1 - m_w) * kLog2e);
+                l_w = sycl::fma(l0, w0, l1 * w1);
+                o_w = sycl::fma(o0, w0, o1 * w1);
+            } else if (l0 > 0.0f) {
+                m_w = m0;
+                l_w = l0;
+                o_w = o0;
+            } else if (l1 > 0.0f) {
+                m_w = m1;
+                l_w = l1;
+                o_w = o1;
+            }
+            const int out_head = kv_head * kSplit + qh;
+            float* rec = part_b + (static_cast<size_t>(out_head) * kSplit + split) * kRecord;
+            rec[d] = o_w;
+            if (d == 0) {
+                rec[kHeadDim] = m_w;
+                rec[kHeadDim + 1] = l_w;
+            }
+        }
+    }
+};
+
+template <int DPerLane>
+struct MuseAttnDecodeRingSplitReduceBatchKernel {
+    const float* partials;
+    int partials_stride_f32;
+    const bf16* gate_ptr;
+    bf16* o_ptr;
+    int out_stride;
+    int num_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        constexpr int kSplit = kMuseAttnSplitK;
+        constexpr int kHeadDim = 16 * DPerLane;
+        constexpr int kRecord = kHeadDim + 2;
+        constexpr float kLog2e = 1.4426950408889634f;
+        const int grp_all = static_cast<int>(item.get_group(0));
+        const int b = grp_all / num_heads;
+        const int head = grp_all - b * num_heads;
+        const int d = static_cast<int>(item.get_local_id(0));
+        if (head >= num_heads) return;
+
+        auto grp = item.get_group();
+        auto slice_w = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSplit]>(grp);
+        auto slice_l = sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSplit]>(grp);
+        const float* base = partials + static_cast<size_t>(b) * partials_stride_f32 +
+                            static_cast<size_t>(head) * kSplit * kRecord;
+        if (d < kSplit) {
+            float m_max = -1.0e30f;
+            #pragma unroll
+            for (int s = 0; s < kSplit; ++s) {
+                const float* rec = base + static_cast<size_t>(s) * kRecord;
+                if (rec[kHeadDim + 1] > 0.0f) m_max = sycl::fmax(m_max, rec[kHeadDim]);
+            }
+            const float* my_rec = base + static_cast<size_t>(d) * kRecord;
+            const float ls = my_rec[kHeadDim + 1];
+            (*slice_l)[d] = ls;
+            (*slice_w)[d] = (ls > 0.0f)
+                ? sycl::native::exp2((my_rec[kHeadDim] - m_max) * kLog2e)
+                : 0.0f;
+        }
+        item.barrier(sycl::access::fence_space::local_space);
+        if (d >= kHeadDim) return;
+        float l_tot = 0.0f;
+        float o_val = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < kSplit; ++s) {
+            const float ls = (*slice_l)[s];
+            if (ls > 0.0f) {
+                const float w = (*slice_w)[s];
+                l_tot = sycl::fma(ls, w, l_tot);
+                o_val = sycl::fma(base[static_cast<size_t>(s) * kRecord + d], w, o_val);
+            }
+        }
+        float val = (l_tot > 0.0f) ? (o_val / l_tot) : 0.0f;
+        const size_t out_idx = static_cast<size_t>(b) * out_stride +
+                               static_cast<size_t>(head) * kHeadDim + d;
+        if (gate_ptr) {
+            const float g = static_cast<float>(gate_ptr[out_idx]);
+            val *= 1.0f / (1.0f + sycl::native::exp(-g));
+        }
+        o_ptr[out_idx] = bf16(val);
+    }
+};
+
 // --- 6. Fused BF16 logits scale + softcap epilogue ---
 struct MuseLogitsEpilogueVec8L0Kernel {
     bf16* ptr;
@@ -1405,6 +1767,125 @@ void append_muse_decode_prepare_qkv_ctrl_l0(
     l0_check(zeKernelSetGroupSize(zk, wg, 1, 1), "muse_pqkvg setGroupSize");
     ze_group_count_t d{static_cast<uint32_t>(num_heads_q), 1, 1};
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_pqkvg launch");
+}
+
+void append_muse_decode_prepare_qkv_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* qkv, int qkv_stride,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* const* k_ptrs, bf16* const* v_ptrs,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads_q, int num_kv_heads,
+    int ring_rows, bool is_ring, float eps, float theta) {
+    const int is_ring_i = is_ring ? 1 : 0;
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            MuseDecodePrepareQkvD128BatchCtrlKernel{
+                nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                1, 0, 0.0f, 0.0f, 0, 0});
+    }
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<MuseDecodePrepareQkvD128BatchCtrlKernel>(
+        actx, "muse_decode_prep_qkv_d128_batch_ctrl", 13);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkv), &qkv), "muse_pqkvb arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(qkv_stride), &qkv_stride), "muse_pqkvb arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(q_norm), &q_norm), "muse_pqkvb arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(k_norm), &k_norm), "muse_pqkvb arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_ptrs), &k_ptrs), "muse_pqkvb arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(v_ptrs), &v_ptrs), "muse_pqkvb arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "muse_pqkvb arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(ring_rows), &ring_rows), "muse_pqkvb arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(is_ring_i), &is_ring_i), "muse_pqkvb arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(eps), &eps), "muse_pqkvb arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(theta), &theta), "muse_pqkvb arg10");
+    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(num_heads_q), &num_heads_q), "muse_pqkvb arg11");
+    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_kv_heads), &num_kv_heads), "muse_pqkvb arg12");
+    l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "muse_pqkvb setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(batch_size * (num_heads_q + num_kv_heads)), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_pqkvb launch");
+}
+
+template <bool Pow2Ring>
+static void append_attn_ring_split_batch_impl(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv, int qkv_stride,
+    bf16* const* k_ptrs, bf16* const* v_ptrs,
+    bf16* out, int out_stride, const bf16* gate,
+    float* partials, int partials_stride_f32,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads, int num_kv_heads,
+    int ring_rows, int window) {
+    using KS = MuseAttnDecodeRingSplitBatchCtrlKernel<8, Pow2Ring>;
+    using KR = MuseAttnDecodeRingSplitReduceBatchKernel<8>;
+    const int g_per_row = num_kv_heads * kMuseAttnSplitK;
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(512), sycl::range<1>(512)),
+            KS{nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, 1, 0, 1, 1.0f});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            KR{nullptr, 0, nullptr, nullptr, 0, 0});
+    }
+    const float scale = 1.0f / std::sqrt(128.0f);
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<KS>(
+        actx,
+        Pow2Ring ? "muse_attn_ring_split_batch_d128_pow2"
+                 : "muse_attn_ring_split_batch_d128_generic",
+        11);
+    l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkv), &qkv), "muse_attnb arg0");
+    l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(qkv_stride), &qkv_stride), "muse_attnb arg1");
+    l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(k_ptrs), &k_ptrs), "muse_attnb arg2");
+    l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(v_ptrs), &v_ptrs), "muse_attnb arg3");
+    l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(partials), &partials), "muse_attnb arg4");
+    l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(partials_stride_f32), &partials_stride_f32), "muse_attnb arg5");
+    l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "muse_attnb arg6");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(ring_rows), &ring_rows), "muse_attnb arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(window), &window), "muse_attnb arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(g_per_row), &g_per_row), "muse_attnb arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(scale), &scale), "muse_attnb arg10");
+    l0_check(zeKernelSetGroupSize(zk, 512, 1, 1), "muse_attnb setGroupSize");
+    ze_group_count_t d{static_cast<uint32_t>(batch_size * g_per_row), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_attnb launch");
+    l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "muse_attnb barrier");
+
+    ze_kernel_handle_t kr = get_or_load_l0_kernel<KR>(
+        actx, "muse_attn_ring_split_reduce_batch_d128", 6);
+    l0_check(zeKernelSetArgumentValue(kr, 0, sizeof(partials), &partials), "muse_attnrb arg0");
+    l0_check(zeKernelSetArgumentValue(kr, 1, sizeof(partials_stride_f32), &partials_stride_f32), "muse_attnrb arg1");
+    l0_check(zeKernelSetArgumentValue(kr, 2, sizeof(gate), &gate), "muse_attnrb arg2");
+    l0_check(zeKernelSetArgumentValue(kr, 3, sizeof(out), &out), "muse_attnrb arg3");
+    l0_check(zeKernelSetArgumentValue(kr, 4, sizeof(out_stride), &out_stride), "muse_attnrb arg4");
+    l0_check(zeKernelSetArgumentValue(kr, 5, sizeof(num_heads), &num_heads), "muse_attnrb arg5");
+    l0_check(zeKernelSetGroupSize(kr, 128, 1, 1), "muse_attnrb setGroupSize");
+    ze_group_count_t dr{static_cast<uint32_t>(batch_size * num_heads), 1, 1};
+    l0_check(zeCommandListAppendLaunchKernel(cl, kr, &dr, nullptr, 0, nullptr), "muse_attnrb launch");
+}
+
+void append_muse_attention_decode_ring_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv, int qkv_stride,
+    bf16* const* k_ptrs, bf16* const* v_ptrs,
+    bf16* out, int out_stride, const bf16* gate,
+    float* attn_partials, int partials_stride_f32,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads, int num_kv_heads,
+    int ring_rows, int window) {
+    if (ring_rows <= 0 || batch_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 ||
+        (num_heads / num_kv_heads) != kMuseAttnSplitK || !attn_partials) {
+        throw std::invalid_argument("append_muse_attention_decode_ring_batch_ctrl_l0: invalid shape");
+    }
+    const bool pow2 = (ring_rows & (ring_rows - 1)) == 0;
+    if (pow2) {
+        append_attn_ring_split_batch_impl<true>(
+            actx, cl, qkv, qkv_stride, k_ptrs, v_ptrs, out, out_stride, gate,
+            attn_partials, partials_stride_f32, d_ctrl,
+            batch_size, num_heads, num_kv_heads, ring_rows, window);
+    } else {
+        append_attn_ring_split_batch_impl<false>(
+            actx, cl, qkv, qkv_stride, k_ptrs, v_ptrs, out, out_stride, gate,
+            attn_partials, partials_stride_f32, d_ctrl,
+            batch_size, num_heads, num_kv_heads, ring_rows, window);
+    }
 }
 
 void append_muse_attention_decode_ring_ctrl_l0(

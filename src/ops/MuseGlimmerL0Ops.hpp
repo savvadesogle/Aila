@@ -70,6 +70,28 @@ void append_muse_attention_decode_ring_ctrl_l0(
     int num_heads, int num_kv_heads, int head_dim,
     int ring_rows, int window);
 
+// Batched D=128 variants for L0BatchPlan: launch all B rows in one grid (group(1) = batch row)
+// using per-row device pointer tables `k_ptrs[B]` / `v_ptrs[B]`, eliminating B× kernel launches
+// and making compiled command lists invariant to session ordering.
+void append_muse_decode_prepare_qkv_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* qkv, int qkv_stride,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* const* k_ptrs, bf16* const* v_ptrs,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads_q, int num_kv_heads,
+    int ring_rows, bool is_ring, float eps, float theta);
+
+void append_muse_attention_decode_ring_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv, int qkv_stride,
+    bf16* const* k_ptrs, bf16* const* v_ptrs,
+    bf16* out, int out_stride, const bf16* gate,
+    float* attn_partials, int partials_stride_f32,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads, int num_kv_heads,
+    int ring_rows, int window);
+
 // Fused BF16 logits epilogue: x = bf16(tanh(float(x) * multiplier / cap) * cap) (or * multiplier).
 void append_muse_logits_scale_softcap_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
