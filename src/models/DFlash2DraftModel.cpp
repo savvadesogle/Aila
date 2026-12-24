@@ -1147,6 +1147,63 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
     };
 
+    auto quantize_rows_int4sym = [&](const uint16_t* src, int N, int K,
+                                     std::vector<uint8_t>& packed,
+                                     std::vector<float>& scales) {
+        constexpr int kGs = 64;
+        const int half_k = K / 2;
+        const int ng = K / kGs;
+        packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+        scales.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+        auto worker = [&](int row0, int row1) {
+            for (int n = row0; n < row1; ++n) {
+                const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+                uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+                float* s_row = scales.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                for (int g = 0; g < ng; ++g) {
+                    const int k0 = g * kGs;
+                    float amax = 0.0f;
+                    for (int i = 0; i < kGs; ++i) {
+                        const float v = std::abs(bf16_to_f32(row[k0 + i]));
+                        if (v > amax) amax = v;
+                    }
+                    // Quantize against the exact BF16-rounded scale so runtime dequant matches!
+                    const float scale = options.nf4_bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                    s_row[g] = scale;
+                    const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                    uint8_t* pg = p_row + g * (kGs / 2);
+                    for (int b = 0; b < kGs / 2; ++b) {
+                        auto qnib = [&](float x) -> uint8_t {
+                            if (scale <= 0.0f) return 8u;
+                            int q = static_cast<int>(std::rint(x * inv));
+                            if (q < -8) q = -8;
+                            if (q > 7) q = 7;
+                            return static_cast<uint8_t>(q + 8);
+                        };
+                        const uint8_t c0 = qnib(bf16_to_f32(row[k0 + 2 * b]));
+                        const uint8_t c1 = qnib(bf16_to_f32(row[k0 + 2 * b + 1]));
+                        pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            worker(0, N);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                int r0 = t * chunk;
+                int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) ts.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : ts) th.join();
+        }
+    };
+
     // All checks passed! Upload weights to GPU (keeping codebooks on host if requested).
     size_t dev_bytes = 0;
     size_t host_bytes = 0;
@@ -1159,19 +1216,26 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return t;
     };
 
+    const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc);
     const bool q_backbone = (options.quant_mode != DFlash2QuantMode::BF16);
     const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
-                       options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+                       options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                       options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc);
     const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
 
     auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
         const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
         std::vector<uint8_t> packed;
         std::vector<float> absmax_f32;
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+        if (use_int4sym) {
+            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+        } else {
+            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+        }
         Nf4LinearWeight out;
         out.out_features = N;
         out.in_features = K;
+        out.is_int4sym = use_int4sym;
         out.packed = Tensor::allocate(ctx, {N, K / 2}, aila::DType::u8);
         ctx.memcpy_h2d(out.packed.data(), packed.data(), packed.size());
         dev_bytes += packed.size();
@@ -1195,13 +1259,19 @@ bool DFlash2DraftModel::Load(Context& ctx,
         const HostTensorView u_hv = lazy_weights.host_view(norm_to_raw.at(up_name));
         std::vector<uint8_t> g_p, u_p;
         std::vector<float> g_s, u_s;
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+        if (use_int4sym) {
+            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
+            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+        } else {
+            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
+            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+        }
         const size_t half_p = g_p.size();
         const size_t half_s = g_s.size();
         Nf4LinearWeight out;
         out.out_features = 2 * inter;
         out.in_features = hidden;
+        out.is_int4sym = use_int4sym;
         out.packed = Tensor::allocate(ctx, {2 * inter, hidden / 2}, aila::DType::u8);
         ctx.memcpy_h2d(out.packed.data(), g_p.data(), half_p);
         ctx.memcpy_h2d(static_cast<uint8_t*>(out.packed.data()) + half_p, u_p.data(), half_p);
@@ -1385,6 +1455,22 @@ void DFlash2DraftModel::RunLinear(Context& ctx, Linear& lin, const Tensor&,
             const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
         const auto s_v = aurex::TensorView::make_2d(
             const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+        if (nf4_w.is_int4sym) {
+            if (!s_force_gemm && rows <= 4 && (in_dim % 256 == 0)) {
+                const auto x_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(in.data_as<bf16>(), in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(in.data_as<bf16>(), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(out.data_as<bf16>(), out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(out.data_as<bf16>(), rows, out_dim, aurex::DType::BF16);
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+            } else {
+                const auto x_v = aurex::TensorView::make_2d(in.data(), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(out.data(), rows, out_dim, aurex::DType::BF16);
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+            }
+            return;
+        }
         if (!s_force_gemm && rows <= 8 && (in_dim % 256 == 0)) {
             for (int off = 0; off < rows; off += 4) {
                 const int chunk = std::min(4, rows - off);
@@ -2073,17 +2159,37 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                  int in_dim) {
             if (nf4_w.valid()) {
                 const bool sc_bf16 = (nf4_w.absmax.dtype() == aila::DType::bf16);
+                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+                if (nf4_w.is_int4sym) {
+                    if (rows >= 5 && rows <= 16) {
+                        const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                        if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)) {
+                            return;
+                        }
+                    }
+                    for (int off = 0; off < rows; off += 4) {
+                        const int chunk = std::min(4, rows - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(in_ptr + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(in_ptr + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    }
+                    return;
+                }
                 if (s_l0_nf4_r8 && rows == 8 &&
                     ::ops::append_dflash2_nf4_gemv_r8_l0(
                         actx, cl, nf4_w.packed.data_as<uint8_t>(), nf4_w.absmax.data(), sc_bf16,
                         in_ptr, out_ptr, rows, out_dim, in_dim, 64)) {
                     return;
                 }
-                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
-                const auto w_v = aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
-                const auto s_v = aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
                 if (rows >= 5 && rows <= 16) {
                     const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
@@ -2236,9 +2342,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     if (B >= 5 && B <= 16) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
-                        used_gu_fast = aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                        used_gu_fast = lw.gate_up_nf4.is_int4sym
+                            ? aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)
+                            : aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
                     }
-                    if (!used_gu_fast && s_l0_nf4_r8 && B == 8 &&
+                    if (!used_gu_fast && !lw.gate_up_nf4.is_int4sym && s_l0_nf4_r8 && B == 8 &&
                         ::ops::append_dflash2_nf4_gate_up_swiglu_r8_l0(
                             actx, cl, lw.gate_up_nf4.packed.data_as<uint8_t>(), lw.gate_up_nf4.absmax.data(),
                             lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16,
@@ -2254,7 +2362,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             const auto y_v = (chunk == 1)
                                 ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
                                 : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
-                            aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            if (lw.gate_up_nf4.is_int4sym) {
+                                aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                            } else {
+                                aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            }
                         }
                     }
                     barrier();

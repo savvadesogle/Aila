@@ -14,18 +14,20 @@
 namespace aila {
 
 enum class DFlash2QuantMode {
-    BF16 = 0,          // Q0: all weights BF16 (baseline)
-    NF4Backbone = 1,   // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
-    NF4BackboneFc = 2, // Q2: Q1 + feature projection fc NF4; conv/selector BF16
-    NF4AllLinear = 3,  // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
+    BF16 = 0,             // Q0: all weights BF16 (baseline)
+    NF4Backbone = 1,      // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
+    NF4BackboneFc = 2,    // Q2: Q1 + feature projection fc NF4; conv/selector BF16
+    NF4AllLinear = 3,     // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
+    INT4SymBackboneFc = 4 // Q4: 5-layer backbone + fc INT4Sym (gs=64, BF16 scales, scale-factored dpas!)
 };
 
 inline const char* DFlash2QuantModeName(DFlash2QuantMode mode) noexcept {
     switch (mode) {
-        case DFlash2QuantMode::BF16:          return "Q0/bf16";
-        case DFlash2QuantMode::NF4Backbone:   return "Q1/nf4-backbone";
-        case DFlash2QuantMode::NF4BackboneFc: return "Q2/nf4-backbone-fc";
-        case DFlash2QuantMode::NF4AllLinear:  return "Q3/nf4-all-linear";
+        case DFlash2QuantMode::BF16:              return "Q0/bf16";
+        case DFlash2QuantMode::NF4Backbone:       return "Q1/nf4-backbone";
+        case DFlash2QuantMode::NF4BackboneFc:     return "Q2/nf4-backbone-fc";
+        case DFlash2QuantMode::NF4AllLinear:      return "Q3/nf4-all-linear";
+        case DFlash2QuantMode::INT4SymBackboneFc: return "Q4/int4sym-backbone-fc";
     }
     return "Q0/bf16";
 }
@@ -35,7 +37,8 @@ inline DFlash2QuantMode ParseDFlash2QuantMode(const std::string& raw) {
     if (raw == "q1" || raw == "Q1" || raw == "nf4-backbone") return DFlash2QuantMode::NF4Backbone;
     if (raw == "q2" || raw == "Q2" || raw == "nf4-backbone-fc" || raw == "nf4") return DFlash2QuantMode::NF4BackboneFc;
     if (raw == "q3" || raw == "Q3" || raw == "nf4-all" || raw == "nf4-all-linear") return DFlash2QuantMode::NF4AllLinear;
-    throw std::invalid_argument("Unknown DFlash2 quant mode: " + raw + " (expected bf16|nf4|q1|q2|q3)");
+    if (raw == "q4" || raw == "Q4" || raw == "int4sym" || raw == "int4sym-backbone-fc") return DFlash2QuantMode::INT4SymBackboneFc;
+    throw std::invalid_argument("Unknown DFlash2 quant mode: " + raw + " (expected bf16|nf4|int4sym|q1|q2|q3|q4)");
 }
 
 struct DFlash2LoadOptions {
@@ -210,6 +213,7 @@ private:
         Tensor absmax;   // [N, K/64] f32 or bf16
         int out_features = 0;
         int in_features = 0;
+        bool is_int4sym = false;
         bool valid() const noexcept { return packed.valid() && absmax.valid(); }
     };
 
