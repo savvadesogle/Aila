@@ -75,4 +75,29 @@ void append_muse_logits_scale_softcap_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     bf16* logits, int64_t n, float multiplier, float cap);
 
+// Direct-ring / linear GQA-16 Split-K multi-row attention for DFlash-2 verify (rows 2..16, head_dim=128).
+// Shares KV cache loads across all 16 Q heads sharing a KV head (via WG L1 broadcast) and across 2 query
+// rows per subgroup (32x KV traffic cut), eliminates ring gather/copy/mask kernels, and fuses sigmoid(gate).
+inline constexpr int kMuseAttnVerifySplitK = 16;
+inline size_t muse_attn_verify_partials_bytes(int rows, int num_heads, int head_dim) {
+    return static_cast<size_t>(rows) * static_cast<size_t>(num_heads) *
+           kMuseAttnVerifySplitK * (static_cast<size_t>(head_dim) + 2) * sizeof(float);
+}
+bool attention_verify_gqa16_bf16(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    float* partials,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int cache_rows,
+    int window,
+    bool is_ring);
+
 } // namespace ops

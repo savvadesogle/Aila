@@ -1520,4 +1520,307 @@ void append_muse_logits_scale_softcap_bf16_l0(
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_epis launch");
 }
 
+namespace {
+
+template <bool Pow2Ring, bool IsRing>
+struct MuseAttnVerifyGqa16Stage1Kernel {
+    static constexpr int kLanes = 16;
+    static constexpr int kHeadDim = 128;
+    static constexpr int kDPerLane = 8;
+    static constexpr int kQChunk = 2;
+    static constexpr int kHeadsPerKv = 16;
+    static constexpr int kSplitK = kMuseAttnVerifySplitK;
+    static constexpr int kWg = kHeadsPerKv * kLanes; // 256 threads = 16 subgroups sharing 1 KV head
+
+    const bf16* q_ptr;
+    const bf16* k_cache;
+    const bf16* v_cache;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    int rows;
+    int start_pos;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    int window;
+    float scale_log2e;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gid = static_cast<int>(item.get_group(0));
+
+        const int split = gid % kSplitK;
+        const int rest = gid / kSplitK;
+        const int kv_h = rest % num_kv_heads;
+        const int q_chunk_idx = rest / num_kv_heads;
+        const int q_base = q_chunk_idx * kQChunk;
+        const int q_cnt = (q_base + kQChunk <= rows) ? kQChunk : (rows - q_base);
+        const int head = kv_h * kHeadsPerKv + sg_id;
+        const int d_base = lane * kDPerLane;
+
+        const int q_pos0 = start_pos + q_base;
+        const int q_pos1 = q_pos0 + 1;
+        const int first_pos = (window > 0 && q_pos0 - window + 1 > 0) ? (q_pos0 - window + 1) : 0;
+        const int end_pos = start_pos + q_base + q_cnt;
+        const int total_vis = end_pos - first_pos;
+        const int chunk = (total_vis + kSplitK - 1) / kSplitK;
+        const int t_beg = split * chunk;
+        const int t_end = (t_beg + chunk < total_vis) ? (t_beg + chunk) : total_vis;
+
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+        if (t_beg >= t_end) {
+            if (lane == 0) {
+                for (int qi = 0; qi < q_cnt; ++qi) {
+                    const size_t ml_idx = static_cast<size_t>(q_base + qi) * ml_stride +
+                                          static_cast<size_t>(head) * kSplitK + split;
+                    partial_m[ml_idx] = -1.0e30f;
+                    partial_l[ml_idx] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        using vec8 = sycl::vec<bf16, 8>;
+        vec8 q_bf0 = *reinterpret_cast<const vec8*>(
+            q_ptr + (static_cast<size_t>(q_base) * num_heads + head) * kHeadDim + d_base);
+        vec8 q_bf1{};
+        if (q_cnt > 1) {
+            q_bf1 = *reinterpret_cast<const vec8*>(
+                q_ptr + (static_cast<size_t>(q_base + 1) * num_heads + head) * kHeadDim + d_base);
+        }
+        float acc0[kDPerLane];
+        float acc1[kDPerLane];
+        #pragma unroll
+        for (int e = 0; e < kDPerLane; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; }
+        float m0 = -1.0e30f, l0 = 0.0f;
+        float m1 = -1.0e30f, l1 = 0.0f;
+
+        const bf16* k_head = k_cache + static_cast<size_t>(kv_h) * cache_rows * kHeadDim + d_base;
+        const bf16* v_head = v_cache + static_cast<size_t>(kv_h) * cache_rows * kHeadDim + d_base;
+        const int mask = cache_rows - 1;
+        int slot = IsRing
+            ? (Pow2Ring ? ((first_pos + t_beg) & mask) : ((first_pos + t_beg) % cache_rows))
+            : (first_pos + t_beg);
+
+        const int win_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
+        for (int t = t_beg; t < t_end; ++t) {
+            const int k_pos = first_pos + t;
+            const vec8 kv = *reinterpret_cast<const vec8*>(k_head + static_cast<size_t>(slot) * kHeadDim);
+            const vec8 vv = *reinterpret_cast<const vec8*>(v_head + static_cast<size_t>(slot) * kHeadDim);
+
+            if (k_pos <= q_pos0) {
+                float dot0 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot0 = sycl::fma(static_cast<float>(q_bf0[e]), static_cast<float>(kv[e]), dot0);
+                }
+                const float s0 = sycl::reduce_over_group(sg, dot0, sycl::plus<float>{}) * scale_log2e;
+                if (s0 > m0) {
+                    const float eo = (m0 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m0 - s0);
+                    l0 = l0 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(acc0[e], eo, static_cast<float>(vv[e]));
+                    m0 = s0;
+                } else {
+                    const float ec = sycl::native::exp2(s0 - m0);
+                    l0 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc0[e]);
+                }
+            }
+            if (q_cnt > 1 && k_pos >= win_min1 && k_pos <= q_pos1) {
+                float dot1 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot1 = sycl::fma(static_cast<float>(q_bf1[e]), static_cast<float>(kv[e]), dot1);
+                }
+                const float s1 = sycl::reduce_over_group(sg, dot1, sycl::plus<float>{}) * scale_log2e;
+                if (s1 > m1) {
+                    const float eo = (m1 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m1 - s1);
+                    l1 = l1 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(acc1[e], eo, static_cast<float>(vv[e]));
+                    m1 = s1;
+                } else {
+                    const float ec = sycl::native::exp2(s1 - m1);
+                    l1 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc1[e]);
+                }
+            }
+
+            if constexpr (IsRing) {
+                if constexpr (Pow2Ring) {
+                    slot = (slot + 1) & mask;
+                } else {
+                    slot += 1;
+                    if (slot == cache_rows) slot = 0;
+                }
+            } else {
+                slot += 1;
+            }
+        }
+
+        const size_t ml_idx0 = static_cast<size_t>(q_base) * ml_stride +
+                               static_cast<size_t>(head) * kSplitK + split;
+        if (lane == 0) {
+            partial_m[ml_idx0] = m0;
+            partial_l[ml_idx0] = l0;
+        }
+        sycl::vec<float, 8> out0;
+        #pragma unroll
+        for (int e = 0; e < kDPerLane; ++e) out0[e] = acc0[e];
+        *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx0 * kHeadDim + d_base) = out0;
+
+        if (q_cnt > 1) {
+            const size_t ml_idx1 = static_cast<size_t>(q_base + 1) * ml_stride +
+                                   static_cast<size_t>(head) * kSplitK + split;
+            if (lane == 0) {
+                partial_m[ml_idx1] = m1;
+                partial_l[ml_idx1] = l1;
+            }
+            sycl::vec<float, 8> out1;
+            #pragma unroll
+            for (int e = 0; e < kDPerLane; ++e) out1[e] = acc1[e];
+            *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx1 * kHeadDim + d_base) = out1;
+        }
+    }
+};
+
+struct MuseAttnVerifyGqa16Stage2Kernel {
+    static constexpr int kLanes = 16;
+    static constexpr int kHeadDim = 128;
+    static constexpr int kDPerLane = 8;
+    static constexpr int kSplitK = kMuseAttnVerifySplitK;
+    static constexpr int kSgsPerWg = 8;
+    static constexpr int kWg = kSgsPerWg * kLanes;
+
+    const float* partial_o;
+    const float* partial_m;
+    const float* partial_l;
+    const bf16* gate_ptr;
+    bf16* out_ptr;
+    int total_qh;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(item.get_group(0)) * kSgsPerWg + sg_id;
+        if (qh >= total_qh) return;
+
+        const size_t base_ml = static_cast<size_t>(qh) * kSplitK;
+        const float m_s = partial_m[base_ml + lane];
+        const float l_s = partial_l[base_ml + lane];
+        const float g_max = sycl::reduce_over_group(
+            sg, (l_s > 0.0f) ? m_s : -1.0e30f, sycl::maximum<float>{});
+        const float alpha_s = (l_s > 0.0f) ? sycl::native::exp2(m_s - g_max) : 0.0f;
+        const float g_l = sycl::reduce_over_group(sg, l_s * alpha_s, sycl::plus<float>{});
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        const int d_base = lane * kDPerLane;
+        float acc[kDPerLane];
+        #pragma unroll
+        for (int e = 0; e < kDPerLane; ++e) acc[e] = 0.0f;
+
+        for (int s = 0; s < kSplitK; ++s) {
+            const float ws = sycl::group_broadcast(sg, alpha_s, s);
+            if (ws > 0.0f) {
+                const auto ov = *reinterpret_cast<const sycl::vec<float, 8>*>(
+                    partial_o + (base_ml + s) * kHeadDim + d_base);
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    acc[e] = sycl::fma(ov[e], ws, acc[e]);
+                }
+            }
+        }
+
+        const size_t out_off = static_cast<size_t>(qh) * kHeadDim + d_base;
+        sycl::vec<bf16, 8> out_v;
+        if (gate_ptr) {
+            const auto gv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_ptr + out_off);
+            #pragma unroll
+            for (int e = 0; e < kDPerLane; ++e) {
+                const float g = static_cast<float>(gv[e]);
+                const float sig = 1.0f / (1.0f + sycl::native::exp(-g));
+                out_v[e] = bf16((acc[e] * inv_l) * sig);
+            }
+        } else {
+            #pragma unroll
+            for (int e = 0; e < kDPerLane; ++e) {
+                out_v[e] = bf16(acc[e] * inv_l);
+            }
+        }
+        *reinterpret_cast<sycl::vec<bf16, 8>*>(out_ptr + out_off) = out_v;
+    }
+};
+
+} // namespace
+
+bool attention_verify_gqa16_bf16(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    float* partials,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int cache_rows,
+    int window,
+    bool is_ring) {
+    if (!q_ptr || !k_cache || !v_cache || !out_ptr || !partials) return false;
+    if (rows < 2 || rows > 16 || head_dim != 128 || num_kv_heads <= 0) return false;
+    if (num_heads != num_kv_heads * 16) return false;
+    if (cache_rows <= 0 || start_pos < 0) return false;
+    if (!is_ring && start_pos + rows > cache_rows) return false;
+    if (is_ring && window > 0 && rows > cache_rows) return false;
+
+    const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kMuseAttnVerifySplitK * 128u;
+    const size_t pm_elems = total_qh * kMuseAttnVerifySplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+    const int q_chunks = (rows + 1) / 2;
+    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kMuseAttnVerifySplitK;
+    const auto ndr1 = sycl::nd_range<1>(sycl::range<1>(wgs1 * 256u), sycl::range<1>(256u));
+    const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);
+
+    if (is_ring) {
+        if (pow2) {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16Stage1Kernel<true, true>{
+                q_ptr, k_cache, v_cache, partial_o, partial_m, partial_l,
+                rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+        } else {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16Stage1Kernel<false, true>{
+                q_ptr, k_cache, v_cache, partial_o, partial_m, partial_l,
+                rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+        }
+    } else {
+        q.parallel_for(ndr1, MuseAttnVerifyGqa16Stage1Kernel<false, false>{
+            q_ptr, k_cache, v_cache, partial_o, partial_m, partial_l,
+            rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+    }
+
+    const size_t wgs2 = (total_qh + MuseAttnVerifyGqa16Stage2Kernel::kSgsPerWg - 1) /
+                        MuseAttnVerifyGqa16Stage2Kernel::kSgsPerWg;
+    const auto ndr2 = sycl::nd_range<1>(
+        sycl::range<1>(wgs2 * MuseAttnVerifyGqa16Stage2Kernel::kWg),
+        sycl::range<1>(MuseAttnVerifyGqa16Stage2Kernel::kWg));
+    q.parallel_for(ndr2, MuseAttnVerifyGqa16Stage2Kernel{
+        partial_o, partial_m, partial_l, gate_ptr, out_ptr, static_cast<int>(total_qh)});
+    return true;
+}
+
 } // namespace ops

@@ -2,6 +2,7 @@
 #include "../memory/SessionMemory.hpp"
 #include "../ops/AttentionOps.hpp"
 #include "../ops/DFlash2Ops.hpp"
+#include "../ops/MuseGlimmerL0Ops.hpp"
 #include "profile/Profiling.hpp"
 #include "utils/EnvUtils.hpp"
 
@@ -566,6 +567,8 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     verify_logits_bf16_ = Tensor();
     verify_logits_f32_ = Tensor();
     verifyLogitsView_ = Tensor();
+    verify_attn_partials_rows_ = 0;
+    verify_attn_partials_ = Tensor();
     mask_q_capacity_ = 0;
     mask_kv_capacity_ = 0;
     kv_full_capacity_ = 0;
@@ -1317,8 +1320,22 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     const int FF = ff_dim_;
 
     // 1. Centered input RMSNorm (1 + w already synthesized, eps = rms_norm_eps).
+    static const bool s_prof_verify = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
+    const bool prof = s_prof_verify && (rows >= 2 && rows <= 32);
+    using ProfClock = std::chrono::steady_clock;
+    auto prof_ms = [](ProfClock::time_point a, ProfClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    struct VerifyProf {
+        double norm = 0, qkv_gate = 0, attn_prep = 0, attn_sdpa = 0, o_proj = 0, mlp_gu = 0, mlp_down = 0;
+        int layers = 0, last_pos = 0, last_rows = 0;
+    };
+    static thread_local VerifyProf s_vp{};
+    ProfClock::time_point pt0, pt1;
+    if (prof) { ctx.synchronize(); pt0 = ProfClock::now(); }
     ops::rms_norm(ctx, hidden_state, *layer.input_ln_weight, cfg_.rms_norm_eps,
                   buf_.normed, rows, H);
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.norm += prof_ms(pt0, pt1); pt0 = pt1; }
 
     auto forward_proj = [&](Projection& nf4_proj, MuseGlimmerLayer::Int4SymProj& i4_proj,
                             Tensor& in, Tensor& out) {
@@ -1347,6 +1364,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     // 2. QKV and the attention output gate share the same normalized input.
     forward_proj(layer.qkv_proj, layer.int4_qkv_proj, buf_.normed, buf_.qkv);
     forward_proj(layer.attn_gate_proj, layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate);
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.qkv_gate += prof_ms(pt0, pt1); pt0 = pt1; }
 
     if (decode) {
         bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
@@ -1410,11 +1428,41 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                            rows, nKv, headDim);
         ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
                                 headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
+        if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_prep += prof_ms(pt0, pt1); pt0 = pt1; }
 
         const int kv_len = start_pos + rows;
+        static const bool s_fast_verify_attn =
+            aila::env::read_flag("AILA_MUSE_FAST_VERIFY_ATTN", true);
+        const bool can_fast_verify_attn =
+            s_fast_verify_attn && rows >= 2 && rows <= 16 && headDim == 128 &&
+            nHeads == 16 * nKv &&
+            (reinterpret_cast<std::uintptr_t>(buf_.q.data()) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(buf_.attn_out.data()) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(buf_.attn_gate.data()) & 15u) == 0;
+        if (can_fast_verify_attn && verify_attn_partials_rows_ < rows) {
+            const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+            verify_attn_partials_ = Tensor::allocate(
+                ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
+            verify_attn_partials_rows_ = 16;
+        }
         if (ringLayer) {
             const int ringRows = kvLayer.rows;
-            if (kv_len <= window) {
+            if (can_fast_verify_attn && rows <= ringRows && (window <= 0 || rows <= window)) {
+                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ops::attention_verify_gqa16_bf16(
+                    ctx.queue(),
+                    buf_.q.data_as<bf16>(),
+                    k_cache.data_as<bf16>(),
+                    v_cache.data_as<bf16>(),
+                    buf_.attn_gate.data_as<bf16>(),
+                    buf_.attn_out.data_as<bf16>(),
+                    verify_attn_partials_.data_as<float>(),
+                    rows, start_pos, nHeads, nKv, headDim, ringRows,
+                    window, /*is_ring=*/true);
+            } else if (kv_len <= window) {
                 // No ring wrap yet (positions < window < ringRows): the first
                 // rows of the ring are the linear prefix.
                 ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
@@ -1464,7 +1512,18 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
             ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
 
-            if (!layer.sliding || kv_len <= cfg_.sliding_window) {
+            if (can_fast_verify_attn && kv_len <= cacheCapacity) {
+                ops::attention_verify_gqa16_bf16(
+                    ctx.queue(),
+                    buf_.q.data_as<bf16>(),
+                    k_cache.data_as<bf16>(),
+                    v_cache.data_as<bf16>(),
+                    buf_.attn_gate.data_as<bf16>(),
+                    buf_.attn_out.data_as<bf16>(),
+                    verify_attn_partials_.data_as<float>(),
+                    rows, start_pos, nHeads, nKv, headDim, cacheCapacity,
+                    layer.sliding ? cfg_.sliding_window : 0, /*is_ring=*/false);
+            } else if (!layer.sliding || kv_len <= cfg_.sliding_window) {
                 // Pure causal attention over the cache we just wrote.
                 ops::attention_prefill_cached(ctx, buf_.q, k_cache, v_cache, buf_.attn_out,
                                               buf_.scores_placeholder, rows, start_pos,
@@ -1499,13 +1558,16 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
 
     // 3. o_proj + centered post-attention norm (eps = post_norm_eps) applied to
     //    the sublayer output before the residual add.
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_sdpa += prof_ms(pt0, pt1); pt0 = pt1; }
     forward_proj(layer.o_proj, layer.int4_o_proj, buf_.attn_out, buf_.proj_out);
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.o_proj += prof_ms(pt0, pt1); pt0 = pt1; }
     ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
                             cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 
     // 4. Centered pre-FFN norm (eps = rms_norm_eps).
     ops::rms_norm(ctx, hidden_state, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
                   buf_.normed, rows, H);
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.norm += prof_ms(pt0, pt1); pt0 = pt1; }
 
     // 5. SwiGLU MLP: down(silu(gate(x)) * up(x)).
     bool swiglu_done = false;
@@ -1557,11 +1619,32 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, rows * FF);
         }
     }
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_gu += prof_ms(pt0, pt1); pt0 = pt1; }
     forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
+    if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_down += prof_ms(pt0, pt1); pt0 = pt1; }
 
     // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add.
     ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_ff_ln_weight,
                             cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+    if (prof) {
+        ctx.synchronize();
+        pt1 = ProfClock::now();
+        s_vp.norm += prof_ms(pt0, pt1);
+        s_vp.layers += 1;
+        s_vp.last_pos = start_pos;
+        s_vp.last_rows = rows;
+        if (layerIndex + 1 == stage_layer_end()) {
+            AILA_LOG_INFO("[VerifyProf] stage=[%d,%d) pos=%d rows=%d layers=%d: "
+                          "norm=%.2f qkv_gate=%.2f attn_prep=%.2f attn_sdpa=%.2f "
+                          "o_proj=%.2f mlp_gu=%.2f mlp_down=%.2f sum=%.2f ms",
+                          stage_layer_begin(), stage_layer_end(), s_vp.last_pos, s_vp.last_rows, s_vp.layers,
+                          s_vp.norm, s_vp.qkv_gate, s_vp.attn_prep, s_vp.attn_sdpa,
+                          s_vp.o_proj, s_vp.mlp_gu, s_vp.mlp_down,
+                          s_vp.norm + s_vp.qkv_gate + s_vp.attn_prep + s_vp.attn_sdpa +
+                              s_vp.o_proj + s_vp.mlp_gu + s_vp.mlp_down);
+            s_vp = {};
+        }
+    }
 }
 
 void MuseGlimmerBnb4Backend::apply_logits_epilogue(Context& ctx, int rows) {

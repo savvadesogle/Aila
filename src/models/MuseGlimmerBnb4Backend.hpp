@@ -491,6 +491,8 @@ private:
     Tensor verify_logits_f32_;
     int verify_logits_rows_ = 0;
     Tensor verifyLogitsView_;
+    Tensor verify_attn_partials_;
+    int verify_attn_partials_rows_ = 0;
 
     int runtime_seq_capacity_ = 0;
     int runtime_hidden_capacity_ = 0;
