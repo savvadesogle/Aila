@@ -1451,6 +1451,7 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
         o_out_buf_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
         gate_buf_ = Tensor::allocate(ctx, {B, I}, aila::DType::bf16);
         up_buf_ = Tensor::allocate(ctx, {B, I}, aila::DType::bf16);
+        gu_scratch_buf_ = Tensor::allocate(ctx, {B, 2 * I}, aila::DType::bf16);
         mlp_out_buf_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
         draft_hidden_out_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
 
@@ -2375,9 +2376,27 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     if (B >= 5 && B <= 16) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
-                        used_gu_fast = lw.gate_up_nf4.is_int4sym
-                            ? aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)
-                            : aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                        if (lw.gate_up_nf4.is_int4sym) {
+                            // Unfused BK=256 (342 GB/s) + SwigluRows beats fused BK=128 (238 GB/s).
+                            if (gu_scratch_buf_.valid() && (I % 16) == 0 && (H % 256) == 0) {
+                                const auto gu_v = aurex::TensorView::make_2d(
+                                    gu_scratch_buf_.data_as<bf16>(), B, 2 * I, aurex::DType::BF16);
+                                if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, 64)) {
+                                    barrier();
+                                    used_gu_fast = aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, y_v);
+                                    if (!used_gu_fast) {
+                                        throw std::runtime_error("DFlash2 L0: append_swiglu_rows_bf16_l0 failed");
+                                    }
+                                }
+                            }
+                            if (!used_gu_fast) {
+                                used_gu_fast = aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
+                                    actx, cl, w_v, s_v, x_v, y_v, 64);
+                            }
+                        } else {
+                            used_gu_fast = aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(
+                                actx, cl, w_v, s_v, x_v, y_v, 64);
+                        }
                     }
                     if (!used_gu_fast && !lw.gate_up_nf4.is_int4sym && s_l0_nf4_r8 && B == 8 &&
                         ::ops::append_dflash2_nf4_gate_up_swiglu_r8_l0(

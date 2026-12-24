@@ -317,6 +317,7 @@ private:
     Tensor o_out_buf_;         // [B, H] bf16
     Tensor gate_buf_;          // [B, inter] bf16
     Tensor up_buf_;            // [B, inter] bf16
+    Tensor gu_scratch_buf_;    // [B, 2*inter] bf16 (unfused b256 gate_up scratch)
     Tensor mlp_out_buf_;       // [B, H] bf16
     Tensor draft_hidden_out_;  // [B, H] bf16
 
