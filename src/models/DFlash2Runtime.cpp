@@ -22,6 +22,39 @@ double elapsed_ms(Clock::time_point t0, Clock::time_point t1) {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
+// aurex::sample_topk_topp_rows_bf16 accepts at most 4 rows per call (its
+// SampleRandomU4 kernel argument carries u[4]), while a DFlash2 verify block
+// is up to block_size rows (16 for Muse Glimmer). Sample in 4-row chunks;
+// the per-row results and optional top-k tables are contiguous, so the
+// chunk offsets match the single-call layout.
+void sample_topk_topp_rows_chunked(aurex::Context& ctx,
+                                   const bf16* logits,
+                                   int rows,
+                                   int vocab_size,
+                                   float inv_temperature,
+                                   int top_k,
+                                   float top_p,
+                                   const float* random_u_host,
+                                   int32_t* d_result,
+                                   int32_t* out_topk_ids,
+                                   float* out_topk_probs) {
+    constexpr int kMaxRowsPerCall = 4;
+    if (rows <= 0) return;
+    sycl::event last{};
+    for (int off = 0; off < rows; off += kMaxRowsPerCall) {
+        const int chunk = std::min(kMaxRowsPerCall, rows - off);
+        const size_t logits_off = static_cast<size_t>(off) * static_cast<size_t>(vocab_size);
+        const size_t topk_off = static_cast<size_t>(off) * static_cast<size_t>(top_k);
+        last = aurex::sample_topk_topp_rows_bf16(
+            ctx, logits + logits_off, chunk, vocab_size,
+            inv_temperature, top_k, top_p, random_u_host + off,
+            d_result + off,
+            out_topk_ids ? out_topk_ids + topk_off : nullptr,
+            out_topk_probs ? out_topk_probs + topk_off : nullptr);
+    }
+    last.wait_and_throw();
+}
+
 void restore_ple_conv_partial(Context& ctx,
                               float* dst_conv,
                               const float* ckpt_conv,
@@ -1061,10 +1094,10 @@ DFlash2StepResult DFlash2Runtime::StepQwen35(
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         std::vector<float> u_target(static_cast<size_t>(B), 0.0f);
         for (int r = 0; r < B; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
-        aurex::sample_topk_topp_rows_bf16(
+        sample_topk_topp_rows_chunked(
             ctx.aurex(), verify_logits->data_as<bf16>(), B, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
-            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_);
         const auto t5_s = Clock::now();
         res.emitted_tokens.clear();
         res.emitted_tokens.reserve(static_cast<size_t>(std::min(B, max_emit_tokens)));
@@ -1603,10 +1636,10 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
         std::vector<float> u_target(static_cast<size_t>(verify_rows), 0.0f);
         for (int r = 0; r < verify_rows; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
-        aurex::sample_topk_topp_rows_bf16(
+        sample_topk_topp_rows_chunked(
             dctx.aurex(), verify_logits->data_as<bf16>(), verify_rows, V,
             sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
-            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_);
         evaluate_sampled_block_verify(
             proposals, draft_dist, target_topk_ids_host_, target_topk_probs_host_,
             sample_ids_host_, verify_rows, eff_k, max_emit_tokens, sampling, is_eos, res);
