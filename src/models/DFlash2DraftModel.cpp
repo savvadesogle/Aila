@@ -2079,6 +2079,13 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
                 const auto s_v = aurex::TensorView::make_2d(
                     const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+                if (rows >= 5 && rows <= 16) {
+                    const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    if (aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)) {
+                        return;
+                    }
+                }
                 // Launch 4-row chunks back-to-back WITHOUT an inter-chunk barrier for L3 weight reuse!
                 for (int off = 0; off < rows; off += 4) {
                     const int chunk = std::min(4, rows - off);
@@ -2220,12 +2227,20 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const_cast<void*>(lw.gate_up_nf4.packed.data()), 2 * I, H / 2, aurex::DType::U8);
                     const auto s_v = aurex::TensorView::make_2d(
                         const_cast<void*>(lw.gate_up_nf4.absmax.data()), 2 * I, H / 64, sc_dt);
-                    if (s_l0_nf4_r8 && B == 8 &&
+                    bool used_gu_fast = false;
+                    if (B >= 5 && B <= 16) {
+                        const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                        used_gu_fast = aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    }
+                    if (!used_gu_fast && s_l0_nf4_r8 && B == 8 &&
                         ::ops::append_dflash2_nf4_gate_up_swiglu_r8_l0(
                             actx, cl, lw.gate_up_nf4.packed.data_as<uint8_t>(), lw.gate_up_nf4.absmax.data(),
                             lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16,
                             conv_out_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B, I, H, 64)) {
-                    } else {
+                        used_gu_fast = true;
+                    }
+                    if (!used_gu_fast) {
                         for (int off = 0; off < B; off += 4) {
                             const int chunk = std::min(4, B - off);
                             const auto x_v = (chunk == 1)
@@ -2308,15 +2323,23 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 const auto s_v = aurex::TensorView::make_2d(
                     const_cast<void*>(lm_head.scale_ptr), V, H / lm_head.group_size,
                     lm_head.scale_is_bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-                for (int off = 0; off < proposals; off += 4) {
-                    const int chunk = std::min(4, proposals - off);
-                    const auto x_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
-                    const auto y_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
+                const bool used_lm_16 = (proposals >= 5 && proposals <= 16) &&
+                    aurex::detail::append_gemm_nf4_16x128_l0(
+                        actx, cl, w_v, s_v,
+                        aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16),
+                        lm_head.group_size);
+                if (!used_lm_16) {
+                    for (int off = 0; off < proposals; off += 4) {
+                        const int chunk = std::min(4, proposals - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
+                    }
                 }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::BF16_NT) {
                 const auto a_v = aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
