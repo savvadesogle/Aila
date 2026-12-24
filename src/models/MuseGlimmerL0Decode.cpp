@@ -957,9 +957,28 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 bf16* v_cache = kvLayer.v.data_as<bf16>();
                 const int window = layer.sliding ? cfg_.sliding_window : 0;
 
-                if (!append_i4_proj(layer.int4_qkv_proj, normed_ptr, qkv_ptr) ||
-                    !append_i4_proj(layer.int4_attn_gate_proj, normed_ptr, attn_gate_ptr)) {
-                    throw std::runtime_error("append_i4_proj(qkv/gate) returned false");
+                // C1m-2: Dual-output qkv+attn_gate in ONE L0 launch (36+32=68 WGs filling A770's 64 slots).
+                const auto& pq = layer.int4_qkv_proj;
+                const auto& pg = layer.int4_attn_gate_proj;
+                const auto wq_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pq.packed.data()), pq.out_features, pq.in_features / 2, aurex::DType::U8);
+                const auto sq_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pq.scales.data()), pq.out_features, pq.in_features / pq.group_size,
+                    pq.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto cq_v = aurex::TensorView::make_2d(qkv_ptr, rows, pq.out_features, aurex::DType::BF16);
+                const auto wg_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pg.packed.data()), pg.out_features, pg.in_features / 2, aurex::DType::U8);
+                const auto sg_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(pg.scales.data()), pg.out_features, pg.in_features / pg.group_size,
+                    pg.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto cg_v = aurex::TensorView::make_2d(attn_gate_ptr, rows, pg.out_features, aurex::DType::BF16);
+                const auto xn_v = aurex::TensorView::make_2d(normed_ptr, rows, pq.in_features, aurex::DType::BF16);
+                if (!aurex::detail::append_gemm_int4_dual_16x256_l0(
+                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size)) {
+                    if (!append_i4_proj(pq, normed_ptr, qkv_ptr) ||
+                        !append_i4_proj(pg, normed_ptr, attn_gate_ptr)) {
+                        throw std::runtime_error("append_i4_proj(qkv/gate) returned false");
+                    }
                 }
                 l0_barrier(cl);
 

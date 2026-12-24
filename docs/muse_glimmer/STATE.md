@@ -7,10 +7,10 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `fbc6f10` (+ этот `C1m` коммит) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `913e871` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `2397c6f` (+ `C1m-2`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `80c46bf` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila (C1m) ↔ Aurex@913e871`** — всегда указывать оба sha.
+Пара **`Aila (C1m-2) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 
