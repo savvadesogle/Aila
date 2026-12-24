@@ -1350,51 +1350,98 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     int32_t* head_ids_ptr = is_pp ? muse_head_ids_dev_.data_as<int32_t>() : block_ids_dev_.data_as<int32_t>();
 
     const auto t0 = Clock::now();
-    if (is_pp && muse_embed_via_host_ && muse_mask_embeds_cached_ && target.embed_host_.valid()) {
-        // Fast PP path: mask rows [1..B-1] are cached on the tail GPU; only
-        // copy the single anchor token embedding (13 KB) directly from host mmap.
-        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
-        const int64_t vocab_rows = target.embed_host_.shape[0];
-        if (anchor_token < 0 || anchor_token >= vocab_rows) {
-            throw std::runtime_error("DFlash2Runtime::StepMuse: anchor token out of range");
-        }
-        dctx.memcpy_h2d(block_embeds_dev_.data(),
-                        target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
-                        row_bytes);
-    } else if (is_pp && target.PipelineTransport()) {
-        std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
-        block_ids_host[0] = anchor_token;
-        ctx.memcpy_h2d(head_ids_ptr, block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
-        target.EmbedTokens(ctx, head_ids_ptr, B, muse_head_embeds_dev_);
-        target.PipelineTransport()->CopyDeviceToDevice(
-            ctx, muse_head_embeds_dev_.data(), dctx, block_embeds_dev_.data(),
-            static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
-    } else {
-        std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
-        block_ids_host[0] = anchor_token;
-        ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
-        target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_);
-    }
-    const auto t1 = Clock::now();
-
-    Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
-    const auto t2 = Clock::now();
-
-    bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
-    Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
-    lm_target.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
-    const auto t3 = Clock::now();
-
     const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
         ? sampling->banned_tokens : nullptr;
+    const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
+
     std::vector<int32_t> proposals;
     DFlash2DraftDist draft_dist{};
-    draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
-                                  anchor_token, proposals,
-                                  (do_sample || banned) ? sampling : nullptr,
-                                  do_sample ? &draft_dist : nullptr);
-    const auto t4 = Clock::now();
+    bool used_l0_draft = false;
+    Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
+
+    // 1-4. Try monolithic Level Zero Draft + LM Head + TopK + Selector fast path on tail GPU.
+    // This also activates the QTile=4 Split-K block attention kernel (C1e-dflash-attn) and
+    // skips eager SYCL launch overhead for all 5 draft layers.
+    {
+        DFlash2LmHeadL0Desc lm_desc{};
+        if (lm_target.lm_head_nf4_enabled_) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
+            lm_desc.weight_ptr = lm_target.lm_head_nf4_weight_.data();
+            lm_desc.scale_ptr = lm_target.lm_head_nf4_absmax_.data();
+            lm_desc.scale_is_bf16 = (lm_target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        } else if (lm_target.lm_head_q8_enabled_) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
+            lm_desc.weight_ptr = lm_target.lm_head_q8_weight_.data();
+            lm_desc.scale_ptr = lm_target.lm_head_q8_scale_.data();
+            lm_desc.weight_is_u8 = (lm_target.lm_head_q8_weight_.dtype() == aila::DType::u8);
+            lm_desc.scale_is_bf16 = (lm_target.lm_head_q8_scale_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        }
+
+        const bool has_host_anchor = (is_pp && muse_embed_via_host_ && muse_mask_embeds_cached_ &&
+                                      target.embed_host_.valid() &&
+                                      anchor_token >= 0 && anchor_token < target.embed_host_.shape[0]);
+        if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
+                target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+            const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
+            t1 = Clock::now();
+            used_l0_draft = draft_.TryRunDraftAndSelectL0(
+                dctx, state, anchor_host_src, mask_dev, nullptr,
+                start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
+                proposals, nullptr, sel_sampling, do_sample ? &draft_dist : nullptr);
+            if (used_l0_draft) {
+                t2 = Clock::now();
+                t3 = t2;
+                t4 = t2;
+            }
+        }
+    }
+
+    if (!used_l0_draft) {
+        if (is_pp && muse_embed_via_host_ && muse_mask_embeds_cached_ && target.embed_host_.valid()) {
+            // Fast PP path: mask rows [1..B-1] are cached on the tail GPU; only
+            // copy the single anchor token embedding (13 KB) directly from host mmap.
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            const int64_t vocab_rows = target.embed_host_.shape[0];
+            if (anchor_token < 0 || anchor_token >= vocab_rows) {
+                throw std::runtime_error("DFlash2Runtime::StepMuse: anchor token out of range");
+            }
+            dctx.memcpy_h2d(block_embeds_dev_.data(),
+                            target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                            row_bytes);
+        } else if (is_pp && target.PipelineTransport()) {
+            std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+            block_ids_host[0] = anchor_token;
+            ctx.memcpy_h2d(head_ids_ptr, block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+            target.EmbedTokens(ctx, head_ids_ptr, B, muse_head_embeds_dev_);
+            target.PipelineTransport()->CopyDeviceToDevice(
+                ctx, muse_head_embeds_dev_.data(), dctx, block_embeds_dev_.data(),
+                static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
+        } else {
+            std::vector<int32_t> block_ids_host(static_cast<size_t>(B), cfg.mask_token_id);
+            block_ids_host[0] = anchor_token;
+            ctx.memcpy_h2d(block_ids_dev_.data(), block_ids_host.data(), static_cast<size_t>(B) * sizeof(int32_t));
+            target.EmbedTokens(ctx, block_ids_dev_.data_as<int>(), B, block_embeds_dev_);
+        }
+        t1 = Clock::now();
+
+        Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+        t2 = Clock::now();
+
+        bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
+        Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+        lm_target.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
+        t3 = Clock::now();
+
+        draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+                                      anchor_token, proposals, sel_sampling,
+                                      do_sample ? &draft_dist : nullptr);
+        t4 = Clock::now();
+    }
 
     std::vector<int32_t> verify_ids_host(static_cast<size_t>(B));
     verify_ids_host[0] = anchor_token;
