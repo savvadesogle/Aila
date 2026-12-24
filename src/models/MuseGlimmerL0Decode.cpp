@@ -1516,6 +1516,12 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                         layer.post_ff_ln_weight->data_as<bf16>(),
                         B, H, cfg_.post_norm_eps);
                 }
+                // DG2 L0 v1 (Windows 32.0.101.9263) barrier hazard: a single
+                // zeCommandListAppendBarrier between SYCL post_norm/rmsnorm and
+                // the next layer's ESIMD cached-L1/L2 GEMM can leave rows 0..7
+                // reading stale/NaN lines (0xFFC0 -> tanh -20.0 -> token 0/0xC0).
+                // Verified across 10/10 B=32 runs (vs 9/10 failures with one barrier).
+                l0_barrier(cl);
                 l0_barrier(cl);
             }
 
