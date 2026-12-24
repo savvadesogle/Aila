@@ -1206,7 +1206,7 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
     bf16* gu_scratch = nullptr;            // [kMaxBatch, 2 * FF]
     size_t gu_scratch_bytes = 0;
     uint64_t clock = 0;
-    std::array<Entry, 4> entries{};
+    std::array<Entry, 16> entries{};
 
     ~L0BatchPlan() {
         if (actx && actx->ze_compute_queue() && ev_done) {

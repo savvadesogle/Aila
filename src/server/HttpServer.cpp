@@ -4233,7 +4233,9 @@ int RunHttpServer(const ServerOptions& options,
 
     if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > wire::kMaxDecodeBatchSize ||
         options.maxDecodeBatchSize > options.maxSessions) {
-        throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
+        throw std::invalid_argument("--decode-batch-size must be 1.." +
+                                    std::to_string(wire::kMaxDecodeBatchSize) +
+                                    " and not exceed --sessions");
     }
 
     const bool isDiffusionLlm = hasLlm && options.backend == "diffusion_gemma_nf4";
