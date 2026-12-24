@@ -1169,8 +1169,35 @@ bool DFlash2DraftModel::Load(Context& ctx,
                         const float v = std::abs(bf16_to_f32(row[k0 + i]));
                         if (v > amax) amax = v;
                     }
-                    // Quantize against the exact BF16-rounded scale so runtime dequant matches!
-                    const float scale = options.nf4_bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                    // MSE-clipped scale search (matches convert_to_int4sym.py) so outliers
+                    // in the 5-layer drafter do not crush EAL while keeping INT4Sym speed!
+                    static constexpr float kAlphas[5] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f};
+                    float best_scale = options.nf4_bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                    if (amax > 0.0f) {
+                        float vals[kGs];
+                        for (int i = 0; i < kGs; ++i) vals[i] = bf16_to_f32(row[k0 + i]);
+                        float best_err = 1e30f;
+                        for (float alpha : kAlphas) {
+                            const float sc = options.nf4_bf16_scales
+                                ? static_cast<float>(bf16(amax * (alpha / 7.0f)))
+                                : (amax * (alpha / 7.0f));
+                            if (sc <= 0.0f) continue;
+                            const float inv_c = 1.0f / sc;
+                            float err = 0.0f;
+                            for (int i = 0; i < kGs; ++i) {
+                                int q = static_cast<int>(std::rint(vals[i] * inv_c));
+                                if (q < -8) q = -8;
+                                if (q > 7) q = 7;
+                                const float d = static_cast<float>(q) * sc - vals[i];
+                                err += d * d;
+                            }
+                            if (err < best_err) {
+                                best_err = err;
+                                best_scale = sc;
+                            }
+                        }
+                    }
+                    const float scale = best_scale;
                     s_row[g] = scale;
                     const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
                     uint8_t* pg = p_row + g * (kGs / 2);
