@@ -913,6 +913,18 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                 const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(y_p, rows, FF, aurex::DType::BF16);
+                // C1m: Unfused BK=256 (340.6 GB/s) + vectorized SwiGLU beats fused BK=128 (238 GB/s)
+                // by 1.37x (0.432 vs 0.593 ms/layer = -8.4 ms across 52 layers) with zero extra VRAM.
+                const size_t gu_bytes = static_cast<size_t>(rows) * static_cast<size_t>(2 * FF) * sizeof(bf16);
+                if (plan.splitk_part_scratch && plan.splitk_part_bytes >= gu_bytes &&
+                    p.out_features == 2 * FF && (p.in_features & 255) == 0 && (FF & 15) == 0) {
+                    const auto gu_v = aurex::TensorView::make_2d(
+                        reinterpret_cast<bf16*>(plan.splitk_part_scratch), rows, 2 * FF, aurex::DType::BF16);
+                    if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, p.group_size)) {
+                        l0_barrier(cl);
+                        return aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, y_v);
+                    }
+                }
                 return aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
                     actx, cl, w_v, s_v, x_v, y_v, p.group_size);
             };
