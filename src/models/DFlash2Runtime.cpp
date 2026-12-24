@@ -3212,18 +3212,32 @@ void DFlash2Runtime::BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& targe
     if (!IsReady() || count <= 0) return;
     const auto& cfg = draft_.Config();
     Context& dctx = ctx_ ? *ctx_ : ctx;
+    const int sw_cap = (cfg.sliding_window > 0) ? (cfg.sliding_window + cfg.block_size) : count;
+    const int capture_rows = std::min(count, sw_cap);
+    const int capture_off = count - capture_rows;
     bf16* dst = aux_capture_buf_.data_as<bf16>();
     int cap = std::max(kPrefillChunkCap, cfg.block_size);
-    if (count > cap) {
-        aux_capture_tmp_ = Tensor::allocate(dctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+    if (capture_rows > cap) {
+        aux_capture_tmp_ = Tensor::allocate(dctx, {capture_rows, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
         dst = aux_capture_tmp_.data_as<bf16>();
-        cap = count;
+        cap = capture_rows;
     } else {
         aux_capture_tmp_ = Tensor{};
     }
     aux_capture_active_rows_ = count;
-    aux_capture_row_offset_ = 0;
+    aux_capture_row_offset_ = capture_off;
     BeginMuseCapture(target, dst, cap);
+    if (capture_off > 0) {
+        if (muse_stages_.size() <= 1) {
+            target.dflash2_capture_.aux_row_offset = -capture_off;
+        } else {
+            for (auto& st : muse_stages_) {
+                if (st->is_last_stage || !st->stage_tap_layer_indices.empty()) {
+                    st->backend->dflash2_capture_.aux_row_offset = -capture_off;
+                }
+            }
+        }
+    }
 }
 
 void DFlash2Runtime::EndAuxCapture(MuseGlimmerBnb4Backend& target) noexcept {

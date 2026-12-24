@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — Фаза C1 закрыта)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — Фаза C1i закрыта, переход к C1j)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `445b2c0` (+ этот `docs`-коммит) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `c6fa705` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `38a36ed` (+ этот `C1i-3` коммит) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `1907551` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@445b2c0 ↔ Aurex@c6fa705`** — всегда указывать оба sha.
+Пара **`Aila (C1i-3) ↔ Aurex@1907551`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 
@@ -25,7 +25,10 @@
 | **C1f** (`TryRunDraftAndSelectL0` in `StepMuse`) | `498bde4` / `d3d4692` | `81.96` (pk `83.89`) | `30.83` / `24.19` / `27.51` | **`78.29`** (pk **`79.72`**) | `L0:attn = 0.140 ms` (`QTile=4`), но NF4 4×4-row |
 | **C1g** (L0 `16×128` NF4 GEMM) | `8531895` / `5076860` | `87.01` (pk **`89.73`**) | `31.80` / `24.30` / `28.05` | `78.01` (pk `79.59`) | `lmhead 10.56→3.14 ms` (`3.36×`), `sum 33.7→22.0 ms` |
 | **C1h** (`kv_cap=4096` + `C1-review` fixes) | `b4230a1` / `5076860` | `87.41` (pk `89.18`) | `31.72` / `75.48` / `53.60` | — | `p=1700` repeat `24.3→75.5 tok/s` (`3.11×`!) |
-| **C1i-1/2/2b** (`INT4Sym`+MSE-clip драфтер) | **`445b2c0`** / **`c6fa705`** | **`92.08`** (pk **`95.24`**) | **`32.25`** / **`78.27`** / **`55.26`** | — | `backbone 18.06→11.46 ms`, `mlp 2.53→1.39 ms (1.82×)` |
+| **C1i-1/2/2b** (`INT4Sym`+MSE-clip драфтер) | `445b2c0` / `c6fa705` | `92.08` (pk `95.24`) | `32.25` / `78.27` / `55.26` | — | `backbone 18.06→11.46 ms`, `mlp 2.53→1.39 ms (1.82×)` |
+| **C1i-3** (`SplitK=4` + `Dev` `per_kernel` JIT + Should-fix #3) | **`C1i-3`** / **`1907551`** | **`111.04`** (pk **`113.43`**) | `25.59` / **`94.61`** / **`60.10`** | — | `verify 116.4→94.1 ms`, `draft 23.67 (nf4) → 16.83 ms (i4s, −28.9%)`, `L0:mlp 0.998 ms`, `L0:attn 0.092 ms` |
+
+- **Честный контроль `C1i-3` на одном бинарнике (`Dev` `per_kernel` JIT + `Aurex@1907551`, `30,22` NF4, `EAL=13.800`):** `nf4` драфтер **`106.31 tok/s`** (`p=1700` r2 `90.59`, `draft=23.67 ms`, `verify=93.79 ms`) vs **`int4sym`+MSE-clip `111.04 tok/s`** (пик **`113.43`**, `p=1700` r2 **`94.61`**, `draft=16.83 ms`, `verify=94.14 ms`) — чистый вклад `int4sym` **`+4.4%` (`−6.84 ms/step`, `1.41×` быстрее draft)**. Примечание: общий скачок `verify 116.4→94.1 ms` включает и `SplitK=4`, и пересборку `build-aot` в `-Profile Dev` (`AOT=OFF, per_kernel` JIT, вместо прежнего `build-aot`) — перепроверим `Dev-AOT` `per_kernel` на релизном профиле. (Отдельный 7-arg `EsimdInt4SymGemm16x128FactoredKernel` и 8-arg `...SplitKKernel` исключили разный dead-arg-elimination в `icx-cl`.)
 
 - **Честная дуэль живого чата (`445b2c0`, `30,22` NF4, `reasoning_effort=low`, `T=0`, `max_tokens=256`, все 3 ответа `finish=stop`, идентичные `108/243/251` tok, `logs\live_{i4s,nf4}_*.log`):**
   - Арифметика (`108t`): **`30.66`** (`int4sym`) vs `29.19 tok/s` (`nf4`) — `+5.0%`.

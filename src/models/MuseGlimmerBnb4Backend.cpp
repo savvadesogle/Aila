@@ -2042,14 +2042,24 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
                 const auto& caps = *dflash2_capture_.capture_layer_indices;
                 for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
                     if (caps[static_cast<size_t>(tap)] == i + 1) {
-                        // The concat buffer is [rows, taps * H]; each chunk
-                        // scatters its rows at the global row offset.
-                        bf16* tap_dst = dflash2_capture_.aux_hidden_concat_dev +
-                            static_cast<size_t>(dflash2_capture_.aux_row_offset + row_begin) *
-                                static_cast<size_t>(caps.size()) *
-                                static_cast<size_t>(H);
-                        ops::dflash2_scatter_tap_bf16(ctx, chunk_hidden, tap_dst, chunk, H,
-                                                      static_cast<int>(caps.size()), tap);
+                        // The concat buffer is [cap_rows, taps * H]. Negative aux_row_offset
+                        // skips leading prompt rows outside the drafter's sliding window.
+                        const int global_begin = dflash2_capture_.aux_row_offset + row_begin;
+                        const int global_end = global_begin + chunk;
+                        if (global_end > 0) {
+                            const int skip = global_begin < 0 ? -global_begin : 0;
+                            const int dst_row = global_begin < 0 ? 0 : global_begin;
+                            const int scatter_rows = chunk - skip;
+                            bf16* tap_dst = dflash2_capture_.aux_hidden_concat_dev +
+                                static_cast<size_t>(dst_row) *
+                                    static_cast<size_t>(caps.size()) *
+                                    static_cast<size_t>(H);
+                            ops::dflash2_scatter_tap_bf16(
+                                ctx,
+                                chunk_hidden + static_cast<size_t>(skip) * static_cast<size_t>(H),
+                                tap_dst, scatter_rows, H,
+                                static_cast<int>(caps.size()), tap);
+                        }
                         break;
                     }
                 }
