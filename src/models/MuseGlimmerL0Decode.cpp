@@ -1174,7 +1174,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
 // control blocks to eliminate ~1000+ eager SYCL launches per batch step.
 // =========================================================================
 struct MuseGlimmerBnb4Backend::L0BatchPlan {
-    static constexpr int kMaxBatch = 8;
+    static constexpr int kMaxBatch = 16;
     struct Entry {
         ze_command_list_handle_t cl = nullptr;
         int batch_size = 0;

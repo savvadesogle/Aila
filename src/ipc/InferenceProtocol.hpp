@@ -127,10 +127,10 @@ Limits extended_context_limits() noexcept;
 // ceilings to 8 (e.g. dual-GPU PP 4+4 micro-batch Ping-Pong) and scales the
 // aggregate outstanding token ceiling accordingly.
 inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
-inline constexpr uint32_t kExtendedMaxSessions = 8;
-inline constexpr uint32_t kExtendedMaxActiveRequests = 8;
+inline constexpr uint32_t kExtendedMaxSessions = 16;
+inline constexpr uint32_t kExtendedMaxActiveRequests = 16;
 inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
-    8ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
+    16ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 Limits extended_sessions_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1
@@ -151,7 +151,7 @@ bool validate_limits(const Limits& requested, ValidationError& error,
                      const Limits& ceiling = hard_limits());
 // Optional continuous_batching_v1. One retains the original scheduling path;
 // larger values bound compatible decode rows without changing admission limits.
-inline constexpr uint32_t kMaxDecodeBatchSize = 8;
+inline constexpr uint32_t kMaxDecodeBatchSize = 16;
 bool validate_decode_batch_size(uint32_t size, const Limits& limits, ValidationError& error);
 bool negotiate(const Limits& requested, const std::vector<std::string>& requiredCapabilities,
                const Limits& offered, const std::vector<std::string>& availableCapabilities,

@@ -556,7 +556,7 @@ private:
     // waits on the SYCL queue, not ze_compute_queue). Stored on the backend
     // rather than per Session because ctx.queue() and buf_* are shared.
     bool sycl_dirty_ = false;
-    std::array<aurex::ArgmaxMarginResult, 8> last_l0_argmax_{};
+    std::array<aurex::ArgmaxMarginResult, 16> last_l0_argmax_{};
     int last_l0_argmax_rows_ = 0;
     std::unique_ptr<L0BatchPlan, L0BatchPlanDeleter> l0_batch_plan_;
 };

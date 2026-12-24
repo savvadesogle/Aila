@@ -2123,10 +2123,10 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
             result.cliProvided.reuseSessions = true;
         } else if (name == "--sessions") {
-            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8, name));
+            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16, name));
             result.cliProvided.sessions = true;
         } else if (name == "--decode-batch-size") {
-            options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8, name));
+            options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16, name));
             result.cliProvided.decodeBatchSize = true;
         } else if (name == "--max-new-tokens") {
             if (value == "auto") {
@@ -2378,16 +2378,16 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
         throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
     }
-    if (options.maxSessions < 1 || options.maxSessions > 8) {
-        throw std::invalid_argument("--sessions must be in 1..8");
+    if (options.maxSessions < 1 || options.maxSessions > 16) {
+        throw std::invalid_argument("--sessions must be in 1..16");
     }
     if (!cliProvided.decodeBatchSize && !filePresence.decodeBatchSize &&
         options.maxDecodeBatchSize > options.maxSessions) {
         options.maxDecodeBatchSize = options.maxSessions;
     }
-    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 8 ||
+    if (options.maxDecodeBatchSize < 1 || options.maxDecodeBatchSize > 16 ||
         options.maxDecodeBatchSize > options.maxSessions) {
-        throw std::invalid_argument("--decode-batch-size must be in 1..8 and <= --sessions");
+        throw std::invalid_argument("--decode-batch-size must be in 1..16 and <= --sessions");
     }
     if (!IsValidMtpMode(options.mtp)) {
         throw std::invalid_argument("--mtp must be auto, on or off");
