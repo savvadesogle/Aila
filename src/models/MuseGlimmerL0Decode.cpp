@@ -210,10 +210,12 @@ void MuseGlimmerBnb4Backend::L0DecodePlanDeleter::operator()(L0DecodePlan* p) co
 
 void MuseGlimmerBnb4Backend::InvalidateL0DecodePlan(Session& session) noexcept {
     session.l0_plan_.reset();
+    session.l0_verify_plan_.reset();
 }
 
 void MuseGlimmerBnb4Backend::Session::DestroyL0Plan() noexcept {
     l0_plan_.reset();
+    l0_verify_plan_.reset();
 }
 
 bool MuseGlimmerBnb4Backend::CanUseL0DecodeStage(bool input_is_hidden, bool emit_logits) const {
@@ -673,5 +675,464 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
     } else {
         last_l0_argmax_rows_ = 0;
     }
+    return true;
+}
+
+// =========================================================================
+// C1k: Multi-row Level Zero Verify Command Lists (rows in [2..16], INT4Sym)
+// Eliminates ~1000+ eager SYCL submissions per verify step across 52 layers.
+// =========================================================================
+struct MuseGlimmerBnb4Backend::L0VerifyPlan {
+    static constexpr size_t kMaxSlots = 4;
+    struct Entry {
+        ze_command_list_handle_t cl = nullptr;
+        int rows = 0;
+        bool input_is_hidden = false;
+        bool emit_logits = false;
+        bool emit_all_rows_logits = false;
+        bool dflash_capture = false;
+        const void* capture_dst = nullptr;
+        const void* capture_caps = nullptr;
+        int capture_taps = 0;
+        uint64_t policy_epoch = 0;
+        const void* key_hidden = nullptr;
+        const void* key_normed = nullptr;
+        const void* key_qkv = nullptr;
+        const void* key_q = nullptr;
+        const void* key_attn_gate = nullptr;
+        const void* key_attn_out = nullptr;
+        const void* key_proj_out = nullptr;
+        const void* key_gate = nullptr;
+        const void* key_logits = nullptr;
+        const void* key_k0 = nullptr;
+        const void* key_v0 = nullptr;
+        uint64_t last_used = 0;
+    };
+
+    aurex::Context* actx = nullptr;
+    ze_event_pool_handle_t ev_pool = nullptr;
+    ze_event_handle_t ev_done = nullptr;
+    aurex::GraphControl* d_ctrl = nullptr;
+    aurex::GraphControl* h_ctrl = nullptr;
+    bf16* h_embed_rows = nullptr; // [16, H] pinned host staging
+    size_t embed_row_bytes = 0;
+    float* attn_partials = nullptr;
+    float* splitk_part_scratch = nullptr;
+    size_t splitk_part_bytes = 0;
+    uint64_t clock = 0;
+    std::array<Entry, kMaxSlots> entries{};
+
+    ~L0VerifyPlan() {
+        if (actx && actx->ze_compute_queue() && ev_done) {
+            try { (void)zeCommandQueueSynchronize(actx->ze_compute_queue(), UINT64_MAX); } catch (...) {}
+        }
+        for (auto& e : entries) {
+            if (e.cl) { zeCommandListDestroy(e.cl); e.cl = nullptr; }
+        }
+        if (ev_done) { zeEventDestroy(ev_done); ev_done = nullptr; }
+        if (ev_pool) { zeEventPoolDestroy(ev_pool); ev_pool = nullptr; }
+        if (actx && actx->ze_context()) {
+            auto zctx = actx->ze_context();
+            if (d_ctrl) { zeMemFree(zctx, d_ctrl); d_ctrl = nullptr; }
+            if (h_ctrl) { zeMemFree(zctx, h_ctrl); h_ctrl = nullptr; }
+            if (h_embed_rows) { zeMemFree(zctx, h_embed_rows); h_embed_rows = nullptr; }
+            if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
+            if (splitk_part_scratch) { zeMemFree(zctx, splitk_part_scratch); splitk_part_scratch = nullptr; }
+        }
+    }
+};
+
+void MuseGlimmerBnb4Backend::L0VerifyPlanDeleter::operator()(L0VerifyPlan* p) const noexcept {
+    delete p;
+}
+
+bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& session,
+                                                     const int* token_ids_device,
+                                                     int rows, bool input_is_hidden,
+                                                     bool emit_logits, bool emit_all_rows_logits,
+                                                     int start_pos,
+                                                     const int* host_token_ids) {
+    static const bool s_enabled = aila::env::read_flag("AILA_MUSE_VERIFY_GRAPH", true);
+    if (!s_enabled) return false;
+    if (!is_int4sym_ || rows < 2 || rows > 16) return false;
+    if (cfg_.head_dim != 128 || cfg_.num_key_value_heads <= 0 ||
+        cfg_.num_attention_heads != cfg_.num_key_value_heads * 16) {
+        return false;
+    }
+    if ((hidden_size_ & 7) != 0) return false;
+    if (!input_is_hidden && (!stage_cfg_.is_first_stage() || !embed_host_.valid())) return false;
+    const bool want_head = stage_cfg_.is_last_stage() && emit_logits;
+    if (want_head && (!emit_all_rows_logits || !final_norm_weight_ ||
+                      (!lm_head_nf4_enabled_ && !lm_head_q8_enabled_))) {
+        return false;
+    }
+    const bool dflash_capture = (dflash2_capture_.aux_hidden_concat_dev != nullptr &&
+                                 dflash2_capture_.capture_layer_indices != nullptr);
+    if (dflash_capture && dflash2_capture_.aux_row_offset != 0) return false;
+    if (dflash_capture && dflash2_capture_.aux_max_rows < rows) return false;
+
+    const int l_begin = stage_layer_begin();
+    const int l_end = stage_layer_end();
+    if (l_end <= l_begin) return false;
+    for (int i = l_begin; i < l_end; ++i) {
+        const auto& layer = layers_[static_cast<size_t>(i)];
+        if (!layer.input_ln_weight || !layer.pre_ff_ln_weight ||
+            !layer.post_attn_ln_weight || !layer.post_ff_ln_weight ||
+            !layer.q_norm_weight || !layer.k_norm_weight) {
+            return false;
+        }
+        if (!int4_proj_l0_eligible(layer.int4_qkv_proj) ||
+            !int4_proj_l0_eligible(layer.int4_attn_gate_proj) ||
+            !int4_proj_l0_eligible(layer.int4_o_proj) ||
+            !int4_proj_l0_eligible(layer.int4_gate_up_proj) ||
+            !int4_proj_l0_eligible(layer.int4_down_proj)) {
+            return false;
+        }
+    }
+
+    auto& actx = ctx.aurex();
+    if (!actx.ze_compute_queue() || !actx.ze_context() || !actx.ze_device()) return false;
+
+    if (!session.l0_verify_plan_ || session.l0_verify_plan_->actx != &actx) {
+        session.l0_verify_plan_.reset();
+        auto plan = std::unique_ptr<L0VerifyPlan, L0VerifyPlanDeleter>(new L0VerifyPlan());
+        plan->actx = &actx;
+        plan->embed_row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
+        auto zctx = actx.ze_context();
+        auto zdev = actx.ze_device();
+        auto alloc_dev = [&](size_t bytes) -> void* {
+            ze_device_mem_alloc_desc_t dd{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+            void* p = nullptr;
+            l0_check(zeMemAllocDevice(zctx, &dd, bytes, 64, zdev, &p), "L0Verify zeMemAllocDevice");
+            return p;
+        };
+        auto alloc_host = [&](size_t bytes) -> void* {
+            ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+            void* p = nullptr;
+            l0_check(zeMemAllocHost(zctx, &hd, bytes, 64, &p), "L0Verify zeMemAllocHost");
+            return p;
+        };
+        plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(sizeof(aurex::GraphControl)));
+        plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(sizeof(aurex::GraphControl)));
+        std::memset(plan->h_ctrl, 0, sizeof(aurex::GraphControl));
+        if (!input_is_hidden) {
+            plan->h_embed_rows = static_cast<bf16*>(alloc_host(16u * plan->embed_row_bytes));
+        }
+        plan->attn_partials = static_cast<float*>(
+            alloc_dev(ops::muse_attn_verify_partials_bytes(16, cfg_.num_attention_heads, 128)));
+        // Largest SplitK=4 target projection: grid_n <= 64 -> N <= 8192, M <= 16, SK=4, float.
+        plan->splitk_part_bytes = static_cast<size_t>(4) * 16u * 8192u * sizeof(float);
+        plan->splitk_part_scratch = static_cast<float*>(alloc_dev(plan->splitk_part_bytes));
+
+        ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
+        l0_check(zeEventPoolCreate(zctx, &epd, 1, &zdev, &plan->ev_pool), "L0Verify zeEventPoolCreate");
+        ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+        l0_check(zeEventCreate(plan->ev_pool, &ed, &plan->ev_done), "L0Verify zeEventCreate");
+        session.l0_verify_plan_ = std::move(plan);
+    }
+
+    auto& plan = *session.l0_verify_plan_;
+    if (!input_is_hidden && !plan.h_embed_rows) {
+        ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+        void* p = nullptr;
+        l0_check(zeMemAllocHost(actx.ze_context(), &hd, 16u * plan.embed_row_bytes, 64, &p),
+                 "L0Verify h_embed_rows");
+        plan.h_embed_rows = static_cast<bf16*>(p);
+    }
+
+    bf16* hidden_ptr = buf_.hidden.data_as<bf16>();
+    bf16* normed_ptr = buf_.normed.data_as<bf16>();
+    bf16* qkv_ptr = buf_.qkv.data_as<bf16>();
+    bf16* q_ptr = buf_.q.data_as<bf16>();
+    bf16* attn_gate_ptr = buf_.attn_gate.data_as<bf16>();
+    bf16* attn_out_ptr = buf_.attn_out.data_as<bf16>();
+    bf16* proj_out_ptr = buf_.proj_out.data_as<bf16>();
+    bf16* gate_ptr = buf_.gate.data_as<bf16>();
+    bf16* logits_ptr = want_head ? verify_logits_bf16_.data_as<bf16>() : nullptr;
+    const void* k0 = session.kv(0).k.data();
+    const void* v0 = session.kv(0).v.data();
+    const void* cap_dst = dflash_capture ? static_cast<const void*>(dflash2_capture_.aux_hidden_concat_dev) : nullptr;
+    const void* cap_caps = dflash_capture ? static_cast<const void*>(dflash2_capture_.capture_layer_indices) : nullptr;
+    const int cap_taps = dflash_capture ? static_cast<int>(dflash2_capture_.capture_layer_indices->size()) : 0;
+
+    int slot = -1;
+    for (size_t s = 0; s < L0VerifyPlan::kMaxSlots; ++s) {
+        const auto& e = plan.entries[s];
+        if (e.cl && e.rows == rows && e.input_is_hidden == input_is_hidden &&
+            e.emit_logits == emit_logits && e.emit_all_rows_logits == emit_all_rows_logits &&
+            e.dflash_capture == dflash_capture && e.capture_dst == cap_dst &&
+            e.capture_caps == cap_caps && e.capture_taps == cap_taps &&
+            e.policy_epoch == policy_epoch_ &&
+            e.key_hidden == hidden_ptr && e.key_normed == normed_ptr &&
+            e.key_qkv == qkv_ptr && e.key_q == q_ptr &&
+            e.key_attn_gate == attn_gate_ptr && e.key_attn_out == attn_out_ptr &&
+            e.key_proj_out == proj_out_ptr && e.key_gate == gate_ptr &&
+            e.key_logits == logits_ptr && e.key_k0 == k0 && e.key_v0 == v0) {
+            slot = static_cast<int>(s);
+            break;
+        }
+    }
+
+    if (slot < 0) {
+        size_t victim = 0;
+        for (size_t s = 1; s < L0VerifyPlan::kMaxSlots; ++s) {
+            if (!plan.entries[s].cl) { victim = s; break; }
+            if (plan.entries[s].last_used < plan.entries[victim].last_used) victim = s;
+        }
+        auto& entry = plan.entries[victim];
+        if (entry.cl) {
+            zeCommandListDestroy(entry.cl);
+            entry.cl = nullptr;
+        }
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        try {
+            l0_check(zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &cl), "L0Verify cmdListCreate");
+            const int H = hidden_size_;
+            const int FF = ff_dim_;
+            const int V = cfg_.vocab_size;
+            const int nHeads = cfg_.num_attention_heads;
+            const int nKv = cfg_.num_key_value_heads;
+
+            auto append_i4_proj = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+                    p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(y_p, rows, p.out_features, aurex::DType::BF16);
+                return aurex::detail::append_gemm_int4_16x128_splitk_l0(
+                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_part_scratch, plan.splitk_part_bytes, p.group_size);
+            };
+            auto append_i4_gu_swiglu = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+                    p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(y_p, rows, FF, aurex::DType::BF16);
+                return aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
+                    actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+            };
+
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan.d_ctrl, plan.h_ctrl, sizeof(aurex::GraphControl), nullptr, 0, nullptr),
+                     "L0Verify copy d_ctrl");
+            if (!input_is_hidden) {
+                l0_check(zeCommandListAppendMemoryCopy(
+                             cl, normed_ptr, plan.h_embed_rows,
+                             static_cast<size_t>(rows) * plan.embed_row_bytes, nullptr, 0, nullptr),
+                         "L0Verify copy h_embed_rows");
+                l0_barrier(cl);
+                ops::append_muse_rms_norm_rows_bf16_l0(
+                    actx, cl, normed_ptr, nullptr, hidden_ptr, rows, H, cfg_.rms_norm_eps);
+            }
+            l0_barrier(cl);
+
+            const auto& first_layer = layers_[static_cast<size_t>(l_begin)];
+            ops::append_muse_rms_norm_rows_bf16_l0(
+                actx, cl, hidden_ptr, first_layer.input_ln_weight->data_as<bf16>(),
+                normed_ptr, rows, H, cfg_.rms_norm_eps);
+            l0_barrier(cl);
+
+            for (int i = l_begin; i < l_end; ++i) {
+                const auto& layer = layers_[static_cast<size_t>(i)];
+                const int local_idx = i - l_begin;
+                auto& kvLayer = session.kv(static_cast<std::size_t>(local_idx));
+                bf16* k_cache = kvLayer.k.data_as<bf16>();
+                bf16* v_cache = kvLayer.v.data_as<bf16>();
+                const int window = layer.sliding ? cfg_.sliding_window : 0;
+
+                if (!append_i4_proj(layer.int4_qkv_proj, normed_ptr, qkv_ptr) ||
+                    !append_i4_proj(layer.int4_attn_gate_proj, normed_ptr, attn_gate_ptr)) {
+                    throw std::runtime_error("append_i4_proj(qkv/gate) returned false");
+                }
+                l0_barrier(cl);
+
+                ops::append_muse_verify_prepare_qkv_d128_ctrl_l0(
+                    actx, cl, qkv_ptr, q_ptr,
+                    layer.q_norm_weight->data_as<bf16>(),
+                    layer.k_norm_weight->data_as<bf16>(),
+                    k_cache, v_cache, plan.d_ctrl,
+                    rows, nHeads, nKv, kvLayer.rows, kvLayer.ring,
+                    cfg_.rms_norm_eps, layer.ropeTheta);
+                l0_barrier(cl);
+
+                if (!ops::append_muse_attention_verify_gqa16_ctrl_l0(
+                        actx, cl, q_ptr, k_cache, v_cache, attn_gate_ptr, attn_out_ptr,
+                        plan.attn_partials, plan.d_ctrl,
+                        rows, nHeads, nKv, 128, kvLayer.rows, window, kvLayer.ring)) {
+                    throw std::runtime_error("append_muse_attention_verify_gqa16_ctrl_l0 returned false");
+                }
+                l0_barrier(cl);
+
+                if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
+                    throw std::runtime_error("append_i4_proj(o_proj) returned false");
+                }
+                l0_barrier(cl);
+
+                ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                    actx, cl, hidden_ptr, proj_out_ptr,
+                    layer.post_attn_ln_weight->data_as<bf16>(),
+                    layer.pre_ff_ln_weight->data_as<bf16>(),
+                    normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                l0_barrier(cl);
+
+                if (!append_i4_gu_swiglu(layer.int4_gate_up_proj, normed_ptr, gate_ptr)) {
+                    throw std::runtime_error("append_i4_gu_swiglu returned false");
+                }
+                l0_barrier(cl);
+
+                if (!append_i4_proj(layer.int4_down_proj, gate_ptr, proj_out_ptr)) {
+                    throw std::runtime_error("append_i4_proj(down_proj) returned false");
+                }
+                l0_barrier(cl);
+
+                if (i + 1 < l_end) {
+                    const auto& next_layer = layers_[static_cast<size_t>(i + 1)];
+                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        next_layer.input_ln_weight->data_as<bf16>(),
+                        normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                } else if (want_head) {
+                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        final_norm_weight_->data_as<bf16>(),
+                        normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                } else {
+                    ops::append_muse_post_norm_residual_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        rows, H, cfg_.post_norm_eps);
+                }
+                l0_barrier(cl);
+
+                if (dflash_capture) {
+                    const auto& caps = *dflash2_capture_.capture_layer_indices;
+                    for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
+                        if (caps[static_cast<size_t>(tap)] == i + 1) {
+                            ops::append_muse_dflash2_scatter_tap_bf16_l0(
+                                actx, cl, hidden_ptr, dflash2_capture_.aux_hidden_concat_dev,
+                                rows, H, static_cast<int>(caps.size()), tap);
+                            l0_barrier(cl);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (want_head) {
+                if (lm_head_nf4_enabled_) {
+                    const auto w_v = aurex::TensorView::make_2d(
+                        lm_head_nf4_weight_.data(), V, H / 2, aurex::DType::U8);
+                    const auto s_v = aurex::TensorView::make_2d(
+                        lm_head_nf4_absmax_.data(), V, H / 64,
+                        lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                    const auto x_v = aurex::TensorView::make_2d(normed_ptr, rows, H, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(logits_ptr, rows, V, aurex::DType::BF16);
+                    const bool used_16 = (rows >= 5) &&
+                        aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    if (!used_16) {
+                        for (int off = 0; off < rows; off += 4) {
+                            const int chunk = std::min(4, rows - off);
+                            const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                            const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                        }
+                    }
+                } else {
+                    const auto w_v = aurex::TensorView::make_2d(
+                        lm_head_q8_weight_.data(), V, H, aurex::DType::I8);
+                    const auto s_v = aurex::TensorView::make_2d(
+                        lm_head_q8_scale_.data(), V, H / 64,
+                        lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                    for (int off = 0; off < rows; off += 4) {
+                        const int chunk = std::min(4, rows - off);
+                        const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                    }
+                }
+                l0_barrier(cl);
+                ops::append_muse_logits_scale_softcap_bf16_l0(
+                    actx, cl, logits_ptr, static_cast<int64_t>(rows) * static_cast<int64_t>(V),
+                    cfg_.output_multiplier, cfg_.final_logit_softcapping);
+            }
+
+            l0_barrier(cl, plan.ev_done);
+            l0_check(zeCommandListClose(cl), "L0Verify zeCommandListClose");
+        } catch (const std::exception& ex) {
+            if (cl) zeCommandListDestroy(cl);
+            AILA_LOG_WARN("[MuseGlimmer L0Verify] build failed (rows=%d layers=[%d,%d)), falling back to eager: %s",
+                          rows, l_begin, l_end, ex.what());
+            return false;
+        }
+
+        entry.cl = cl;
+        entry.rows = rows;
+        entry.input_is_hidden = input_is_hidden;
+        entry.emit_logits = emit_logits;
+        entry.emit_all_rows_logits = emit_all_rows_logits;
+        entry.dflash_capture = dflash_capture;
+        entry.capture_dst = cap_dst;
+        entry.capture_caps = cap_caps;
+        entry.capture_taps = cap_taps;
+        entry.policy_epoch = policy_epoch_;
+        entry.key_hidden = hidden_ptr;
+        entry.key_normed = normed_ptr;
+        entry.key_qkv = qkv_ptr;
+        entry.key_q = q_ptr;
+        entry.key_attn_gate = attn_gate_ptr;
+        entry.key_attn_out = attn_out_ptr;
+        entry.key_proj_out = proj_out_ptr;
+        entry.key_gate = gate_ptr;
+        entry.key_logits = logits_ptr;
+        entry.key_k0 = k0;
+        entry.key_v0 = v0;
+        slot = static_cast<int>(victim);
+        AILA_LOG_INFO("[MuseGlimmer L0Verify] compiled stage layers=[%d,%d) rows=%d input_hidden=%d emit_logits=%d capture=%d head=%s",
+                      l_begin, l_end, rows, input_is_hidden ? 1 : 0, emit_logits ? 1 : 0,
+                      dflash_capture ? 1 : 0, lm_head_nf4_enabled_ ? "nf4" : "q8");
+    }
+
+    auto& active = plan.entries[static_cast<size_t>(slot)];
+    active.last_used = ++plan.clock;
+    plan.h_ctrl->step = start_pos;
+    plan.h_ctrl->seq_len = start_pos + rows;
+
+    bool drained_sycl = false;
+    if (!input_is_hidden) {
+        int32_t tmp_ids[16]{};
+        const int32_t* ids_src = host_token_ids;
+        if (!ids_src) {
+            ctx.memcpy_d2h(tmp_ids, token_ids_device, static_cast<size_t>(rows) * sizeof(int32_t));
+            drained_sycl = true;
+            ids_src = tmp_ids;
+        }
+        const int64_t vocab_rows = embed_host_.shape[0];
+        for (int r = 0; r < rows; ++r) {
+            const int32_t tok = ids_src[r];
+            if (tok < 0 || tok >= vocab_rows) {
+                throw std::runtime_error("MuseGlimmerBnb4Backend: verify token id out of range");
+            }
+            std::memcpy(plan.h_embed_rows + static_cast<size_t>(r) * static_cast<size_t>(hidden_size_),
+                        embed_host_.ptr + static_cast<size_t>(tok) * plan.embed_row_bytes,
+                        plan.embed_row_bytes);
+        }
+    }
+
+    if (sycl_dirty_ && !drained_sycl) {
+        ctx.synchronize();
+    }
+    sycl_dirty_ = false;
+
+    l0_check(zeEventHostReset(plan.ev_done), "L0Verify zeEventHostReset");
+    l0_check(zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &active.cl, nullptr),
+             "L0Verify zeCommandQueueExecuteCommandLists");
+    l0_check(zeEventHostSynchronize(plan.ev_done, UINT64_MAX), "L0Verify zeEventHostSynchronize");
     return true;
 }

@@ -106,6 +106,10 @@ class MuseGlimmerBnb4Backend : public IModelBackend {
     struct L0DecodePlanDeleter {
         void operator()(L0DecodePlan* p) const noexcept;
     };
+    struct L0VerifyPlan;
+    struct L0VerifyPlanDeleter {
+        void operator()(L0VerifyPlan* p) const noexcept;
+    };
 
 public:
     // Shared pipeline-parallel primitives (src/models/PipelineParallel.hpp).
@@ -176,6 +180,7 @@ public:
         std::shared_ptr<const SessionOwner> owner_;
         std::vector<KvLayer> kvLayers_;
         std::unique_ptr<L0DecodePlan, L0DecodePlanDeleter> l0_plan_;
+        std::unique_ptr<L0VerifyPlan, L0VerifyPlanDeleter> l0_verify_plan_;
         uint64_t l0PlanCompileCount_ = 0;
         int capacity_ = 0;
         int currentLen_ = 0;
@@ -288,7 +293,8 @@ public:
     // Note: on a PP-head model, ForwardLegacyLogits returns a view resident on
     // the TAIL stage device (*tail.ctx), NOT on head `ctx`.
     Tensor& ForwardLegacyLogits(Context& ctx, Session& session,
-                                const int* tokenIdsDevice, int count);
+                                const int* tokenIdsDevice, int count,
+                                const int* hostTokenIds = nullptr);
     // One token for each distinct Session, in the supplied row order. B=1
     // retains Forward's original decode path; B=2..4 shares each layer's
     // projection weight reads while attention, KV writes and the position of
@@ -419,7 +425,8 @@ private:
                                         const int* tokenIdsDevice, int count,
                                         int micro_chunk);
     Tensor& ForwardVerifyPipelined(Context& ctx, Session& session,
-                                   const int* tokenIdsDevice, int count);
+                                   const int* tokenIdsDevice, int count,
+                                   const int* hostTokenIds = nullptr);
     void apply_logits_epilogue(Context& ctx, int rows);
     void apply_logits_epilogue_tensors(Context& ctx, Tensor& logits_bf16,
                                        Tensor& logits_f32, int rows);
@@ -447,6 +454,12 @@ private:
                                  int start_pos,
                                  const int* host_token_ids = nullptr,
                                  const L0DecodeRelay* relay = nullptr);
+    bool TryForwardL0VerifyStage(Context& ctx, Session& session,
+                                 const int* token_ids_device,
+                                 int rows, bool input_is_hidden,
+                                 bool emit_logits, bool emit_all_rows_logits,
+                                 int start_pos,
+                                 const int* host_token_ids = nullptr);
     static void InvalidateL0DecodePlan(Session& session) noexcept;
 
     MuseGlimmerTextConfig cfg_{};

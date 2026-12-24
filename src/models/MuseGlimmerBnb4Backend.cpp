@@ -1850,7 +1850,8 @@ void MuseGlimmerBnb4Backend::ForwardLmHead(Context& ctx, Tensor& input, Tensor& 
 }
 
 Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& session,
-                                                    const int* token_ids_device, int count) {
+                                                    const int* token_ids_device, int count,
+                                                    const int* host_token_ids) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -1861,7 +1862,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& sessi
             "MuseGlimmerBnb4Backend::ForwardLegacyLogits: token IDs must be non-null and count positive");
     }
     if (is_pipeline_head()) {
-        return ForwardVerifyPipelined(ctx, session, token_ids_device, count);
+        return ForwardVerifyPipelined(ctx, session, token_ids_device, count, host_token_ids);
     }
     if (!stage_cfg_.is_first_stage() || !stage_cfg_.is_last_stage()) {
         throw std::logic_error(
@@ -1870,7 +1871,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardLegacyLogits(Context& ctx, Session& sessi
     const int V = cfg_.vocab_size;
     ensure_verify_logits(ctx, count);
     ForwardStage(ctx, session, token_ids_device, count, /*input_is_hidden=*/false,
-                 /*emit_logits=*/true, /*emit_all_rows_logits=*/true);
+                 /*emit_logits=*/true, /*emit_all_rows_logits=*/true,
+                 /*advance_session=*/true, /*explicit_start_pos=*/-1, host_token_ids);
     verifyLogitsView_ = Tensor::view(ctx, verify_logits_bf16_.data_as<bf16>(),
                                      {count, static_cast<int64_t>(V)});
     return verifyLogitsView_;
@@ -1984,6 +1986,17 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     if (decode && !emit_all_rows_logits && !dflash_capture && !g_debug_hidden_callback) {
         if (TryForwardL0DecodeStage(ctx, session, token_ids_device, input_is_hidden,
                                    emit_logits, start_pos, host_token_ids, relay)) {
+            if (used_l0) *used_l0 = true;
+            if (advance_session) {
+                session.advance(rows);
+            }
+            return;
+        }
+    }
+    if (!decode && rows >= 2 && rows <= 16 && !g_debug_hidden_callback &&
+        (emit_all_rows_logits || !emit_logits)) {
+        if (TryForwardL0VerifyStage(ctx, session, token_ids_device, rows, input_is_hidden,
+                                    emit_logits, emit_all_rows_logits, start_pos, host_token_ids)) {
             if (used_l0) *used_l0 = true;
             if (advance_session) {
                 session.advance(rows);
@@ -2466,7 +2479,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
 // each boundary, lets every stage capture its owned taps via dflash2_capture_,
 // and emits all-row logits directly on the tail GPU (zero 6.5 MB PCIe copy back).
 Tensor& MuseGlimmerBnb4Backend::ForwardVerifyPipelined(
-    Context& ctx, Session& session, const int* tokenIdsDevice, int count) {
+    Context& ctx, Session& session, const int* tokenIdsDevice, int count,
+    const int* hostTokenIds) {
     if (session.peer_sessions_.size() != pp_peers_.size()) {
         throw std::runtime_error("MuseGlimmer PP verify: peer session count mismatch");
     }
@@ -2487,7 +2501,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyPipelined(
 
     ForwardStage(ctx, session, tokenIdsDevice, count, /*input_is_hidden=*/false,
                  /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
-                 /*advance_session=*/false, /*explicit_start_pos=*/-1);
+                 /*advance_session=*/false, /*explicit_start_pos=*/-1, hostTokenIds);
 
     Context* cur_ctx = &ctx;
     void* cur_hidden = buf_.hidden.data();

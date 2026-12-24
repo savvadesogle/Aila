@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — Фаза C1i закрыта, переход к C1j)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C1k L0Verify закрыт: **126.4 tok/s**!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `38a36ed` (+ этот `C1i-3` коммит) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `1907551` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `9a76edf` (+ этот `C1k` коммит) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `b4f17b6` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila (C1i-3) ↔ Aurex@1907551`** — всегда указывать оба sha.
+Пара **`Aila (C1k) ↔ Aurex@b4f17b6`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 
@@ -26,7 +26,16 @@
 | **C1g** (L0 `16×128` NF4 GEMM) | `8531895` / `5076860` | `87.01` (pk **`89.73`**) | `31.80` / `24.30` / `28.05` | `78.01` (pk `79.59`) | `lmhead 10.56→3.14 ms` (`3.36×`), `sum 33.7→22.0 ms` |
 | **C1h** (`kv_cap=4096` + `C1-review` fixes) | `b4230a1` / `5076860` | `87.41` (pk `89.18`) | `31.72` / `75.48` / `53.60` | — | `p=1700` repeat `24.3→75.5 tok/s` (`3.11×`!) |
 | **C1i-1/2/2b** (`INT4Sym`+MSE-clip драфтер) | `445b2c0` / `c6fa705` | `92.08` (pk `95.24`) | `32.25` / `78.27` / `55.26` | — | `backbone 18.06→11.46 ms`, `mlp 2.53→1.39 ms (1.82×)` |
-| **C1i-3** (`SplitK=4` + `Dev` `per_kernel` JIT + Should-fix #3) | **`C1i-3`** / **`1907551`** | **`111.04`** (pk **`113.43`**) | `25.59` / **`94.61`** / **`60.10`** | — | `verify 116.4→94.1 ms`, `draft 23.67 (nf4) → 16.83 ms (i4s, −28.9%)`, `L0:mlp 0.998 ms`, `L0:attn 0.092 ms` |
+| **C1i-3** (`SplitK=4` + `Dev` `per_kernel` JIT + Should-fix #3) | `a49de5e` / `1907551` | `111.04` (pk `113.43`) | `25.59` / `94.61` / `60.10` | — | `verify 116.4→94.1 ms`, `draft 23.67 (nf4) → 16.83 ms (i4s, −28.9%)`, `L0:mlp 0.998 ms`, `L0:attn 0.092 ms` |
+| **C1k** (`L0Verify` command lists `M=2..16` + 7-arg `SplitK=4` L0) | **`C1k`** / **`b4f17b6`** | **`126.37`** (pk **`129.03`**) | `25.98` / **`101.11`** / **`63.36`** | — | `verify(16) 94.1→76.5–84.4 ms`, `math 48.6`, `code 64.3`, `ru_free 23.6 tok/s`! |
+
+- **Живой чат после `C1k` (`L0Verify`, `30,22` NF4, `int4sym`+MSE-clip, `reasoning_effort=low`, `T=0`, все `finish=stop`, `logs\c1k_off_err.log`):**
+  - `math` (`102t`): `30.66` (`C1i-2b`) → `35.30` (`C1i-3`) → **`48.61 tok/s` (`2.10s`, `+58.5%`!)**
+  - `code` (`215t`): `42.26` → `49.76` → **`64.32 tok/s` (`3.34s`, `+52.2%`!)**
+  - `ru_free` (`247t`): `17.54` → `19.84` → **`23.55 tok/s` (`10.49s`, `+34.3%`!)**
+  - `tmpl_r2` (`128t`): `80.32` → **`92.29 tok/s` (`1.39s`)**; `bench_real p=80`: **`126.37`** (pk **`129.03`**); `p=1700` r2: **`101.11 tok/s`**.
+  - `verify(16)` (steady-state steps 183→186): **`76.5 ms/step`** (`draft=16.3 ms/step`, `total=92.8 ms/step`).
+- **Следующий главный рычаг (`C1m`):** `EsimdInt4SymGemm16x128FactoredKernel` сейчас читает веса лишь на **`~195 GB/s`** (`attn_gate 133`, `qkv 116`, `o_proj 142`, `mlp_down 158`, `mlp_gu 236 GB/s`), тогда как `M=1` GEMV даёт **`348 GB/s` (`38.4 ms`)**! Подъём `16×128` до `~300+ GB/s` должен опустить `verify(16)` с `76.5 ms → ~48 ms` (**`~190 tok/s` шаблон, `~95 tok/s` код, `~35+ tok/s` русский чат**).
 
 - **Честный контроль `C1i-3` на одном бинарнике (`Dev` `per_kernel` JIT + `Aurex@1907551`, `30,22` NF4, `EAL=13.800`):** `nf4` драфтер **`106.31 tok/s`** (`p=1700` r2 `90.59`, `draft=23.67 ms`, `verify=93.79 ms`) vs **`int4sym`+MSE-clip `111.04 tok/s`** (пик **`113.43`**, `p=1700` r2 **`94.61`**, `draft=16.83 ms`, `verify=94.14 ms`) — чистый вклад `int4sym` **`+4.4%` (`−6.84 ms/step`, `1.41×` быстрее draft)**. Примечание: общий скачок `verify 116.4→94.1 ms` включает и `SplitK=4`, и пересборку `build-aot` в `-Profile Dev` (`AOT=OFF, per_kernel` JIT, вместо прежнего `build-aot`) — перепроверим `Dev-AOT` `per_kernel` на релизном профиле. (Отдельный 7-arg `EsimdInt4SymGemm16x128FactoredKernel` и 8-arg `...SplitKKernel` исключили разный dead-arg-elimination в `icx-cl`.)
 

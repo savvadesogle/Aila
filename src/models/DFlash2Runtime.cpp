@@ -1527,7 +1527,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             ~CaptureGuard() { rt.EndMuseCapture(b); }
         } guard{*this, target};
         BeginMuseCapture(target, aux_capture_buf_.data_as<bf16>(), aux_cap);
-        verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, verify_rows);
+        verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, verify_rows, verify_ids_host.data());
         if (is_pp) {
             MergeMusePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), verify_rows);
         }

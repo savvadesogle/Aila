@@ -100,4 +100,48 @@ bool attention_verify_gqa16_bf16(
     int window,
     bool is_ring);
 
+// --- C1k: Multi-row Level Zero verify helpers (rows in [2..16]) ---
+void append_muse_rms_norm_rows_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* x, const bf16* w, bf16* out,
+    int rows, int hidden_size, float eps);
+
+void append_muse_post_norm_residual_rows_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* hidden, const bf16* sublayer, const bf16* w,
+    int rows, int hidden_size, float eps);
+
+void append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out,
+    int rows, int hidden_size, float post_eps, float next_eps);
+
+// Fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store.
+// Reads interleaved [rows, (nQ + 2*nKv) * 128] qkv_rows, writes contiguous [rows, nQ * 128] q_out,
+// and writes K/V directly to k_cache/v_cache slots starting at d_ctrl->step.
+void append_muse_verify_prepare_qkv_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* k_cache, bf16* v_cache,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads_q, int num_kv_heads,
+    int ring_rows, bool is_ring, float eps, float theta);
+
+// L0 command-list version of attention_verify_gqa16_bf16 reading start_pos from d_ctrl->step.
+bool append_muse_attention_verify_gqa16_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr, const bf16* k_cache, const bf16* v_cache,
+    const bf16* gate_ptr, bf16* out_ptr, float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads, int num_kv_heads, int head_dim,
+    int cache_rows, int window, bool is_ring);
+
+// L0 command-list DFlash-2 tap scatter: [rows, H] -> [rows, num_taps * H] at tap_idx.
+void append_muse_dflash2_scatter_tap_bf16_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* src_hidden, bf16* dst_concat,
+    int rows, int hidden_size, int num_taps, int tap_idx);
+
 } // namespace ops
