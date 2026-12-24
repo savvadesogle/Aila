@@ -303,6 +303,9 @@ public:
     bool SupportsDecodeBatch() const noexcept;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* deviceTokenIds);
+    void run_decode_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
+                                const int* deviceTokenIds, bool inputIsHidden,
+                                bool emitLogits);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);

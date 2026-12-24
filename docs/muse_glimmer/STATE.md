@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C1l Prompt Lookup закрыт: **151.60 / pk 155.62 tok/s**!)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2 PP=2 batching работает: **B=4 = 49.72 tok/s / 1.92×**!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b745611` (+ `C1l`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `2ef4d39` (+ `C2`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `80c46bf` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila (C1l) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
+Пара **`Aila (C2) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 

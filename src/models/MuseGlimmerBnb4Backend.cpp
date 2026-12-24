@@ -2577,33 +2577,18 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
 }
 
 bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
-    // Cross-session decode batching would need a per-stage batched relay, and
-    // a follower stage owns only a slice of the layer stack (its own KV), so
-    // every pipeline stage declines it and the engine keeps issuing single-row
-    // relayed steps. Single-device sessions still batch B=1..4.
-    return sessionOwner_ != nullptr && !is_pipeline_stage() && !is_int4sym_;
+    // C2: Support B=1..4 decode batching on both single-GPU and PP=2+ head stage
+    // (for both NF4 and INT4Sym). Followers decode only via the head's relay.
+    if (!sessionOwner_) return false;
+    if (is_pipeline_stage()) {
+        return !pp_peers_.empty() && pp_transport_ != nullptr;
+    }
+    return true;
 }
 
-Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
-    Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
-    if (sessions.empty() || sessions.size() > 4) {
-        throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: batch size must be 1..4");
-    }
-    if (!deviceTokenIds) {
-        throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: token IDs must be non-null");
-    }
-    if (&ctx != context_) {
-        throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
-    }
-    if (is_pipeline_stage()) {
-        throw std::invalid_argument(
-            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: pipeline-parallel stages decode through "
-            "the stage relay (SupportsDecodeBatch() == false)");
-    }
-
+void MuseGlimmerBnb4Backend::run_decode_batch_stage(
+    Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds,
+    bool inputIsHidden, bool emitLogits) {
     const int batchSize = static_cast<int>(sessions.size());
     const int H = hidden_size_;
     const int headDim = cfg_.head_dim;
@@ -2613,54 +2598,44 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
 
     std::array<int, 4> positions{};
     for (int row = 0; row < batchSize; ++row) {
-        if (!sessions[static_cast<size_t>(row)]) {
-            throw std::invalid_argument(
-                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: Session must be non-null");
-        }
-        ValidateSession(*sessions[static_cast<size_t>(row)]);
-        for (int earlier = 0; earlier < row; ++earlier) {
-            if (sessions[static_cast<size_t>(earlier)] == sessions[static_cast<size_t>(row)]) {
-                throw std::invalid_argument(
-                    "MuseGlimmerBnb4Backend::ForwardDecodeBatch: duplicate Session");
-            }
-        }
         positions[static_cast<size_t>(row)] = sessions[static_cast<size_t>(row)]->CurrentLength();
-        if (positions[static_cast<size_t>(row)] >=
-            sessions[static_cast<size_t>(row)]->Capacity()) {
-            throw std::invalid_argument(
-                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context window exceeded");
-        }
-    }
-    if (batchSize == 1) {
-        return Forward(ctx, *sessions.front(), deviceTokenIds, 1);
     }
 
     ensure_runtime_buffers(ctx, batchSize);
-    // Mark SYCL dirty before enqueuing batch kernels so any subsequent L0
-    // replay on another Session drains ctx.queue() even if a throw occurs.
     mark_sycl_dirty();
 
     auto row_view = [&](Tensor& tensor, int row, int width) {
         auto* pointer = tensor.data_as<bf16>() + static_cast<size_t>(row) * width;
         return Tensor::view(ctx, pointer, {1, static_cast<int64_t>(width)});
     };
+    auto forward_proj_batch = [&](Projection& nf4_proj, MuseGlimmerLayer::Int4SymProj& i4_proj,
+                                  Tensor& in, Tensor& out) {
+        if (i4_proj.valid()) {
+            const auto w_v = aurex::TensorView::make_2d(
+                i4_proj.packed.data(), i4_proj.out_features, i4_proj.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                i4_proj.scales.data(), i4_proj.out_features, i4_proj.in_features / i4_proj.group_size,
+                i4_proj.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = aurex::TensorView::make_2d(in.data(), batchSize, i4_proj.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), batchSize, i4_proj.out_features, aurex::DType::BF16);
+            // C1m-2: EsimdInt4SymGemm16x256Kernel handles M=2..16 in ~52 ms across 52L!
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size);
+            return;
+        }
+        nf4_proj.ForwardDecodeRows(ctx, linear_scratch_, in, out, batchSize);
+    };
 
-    run_embed_lookup(ctx, deviceTokenIds, batchSize, buf_.normed);
-    ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, batchSize, H);
+    if (!inputIsHidden) {
+        run_embed_lookup(ctx, deviceTokenIds, batchSize, buf_.normed);
+        ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, batchSize, H);
+    }
 
-    // Only the layers owned by this stage take part: a follower stage's
-    // layers_ entries outside [stage_layer_begin(), stage_layer_end()) are
-    // unloaded placeholders, and its KV cache is indexed stage-locally.
     for (int layerIndex = stage_layer_begin(); layerIndex < stage_layer_end(); ++layerIndex) {
         auto& layer = layers_[static_cast<std::size_t>(layerIndex)];
-
-        // Projections read each weight once for all rows; attention, RoPE and
-        // the KV write stay per Session because every row has its own position.
         ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
                       buf_.normed, batchSize, H);
-        layer.qkv_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed, buf_.qkv, batchSize);
-        layer.attn_gate_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed,
-                                               buf_.attn_gate, batchSize);
+        forward_proj_batch(layer.qkv_proj, layer.int4_qkv_proj, buf_.normed, buf_.qkv);
+        forward_proj_batch(layer.attn_gate_proj, layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate);
 
         const ops::DecodeAttnWindow window{layer.sliding ? cfg_.sliding_window : 0, 0, -1};
         const int cacheIndex = layerIndex - stage_layer_begin();
@@ -2669,13 +2644,10 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
             Session::KvLayer& kvLayer = session.kv(static_cast<std::size_t>(cacheIndex));
             Tensor& kCache = kvLayer.k;
             Tensor& vCache = kvLayer.v;
-            bf16* qkv_row = buf_.qkv.data_as<bf16>() +
-                            static_cast<size_t>(row) * fused_qkv_dim_;
+            bf16* qkv_row = buf_.qkv.data_as<bf16>() + static_cast<size_t>(row) * fused_qkv_dim_;
             Tensor q_view = Tensor::view(ctx, qkv_row, {1, static_cast<int64_t>(q_dim_)});
-            Tensor k_view = Tensor::view(ctx, qkv_row + q_dim_,
-                                         {1, static_cast<int64_t>(kv_dim_)});
-            Tensor v_view = Tensor::view(ctx, qkv_row + q_dim_ + kv_dim_,
-                                         {1, static_cast<int64_t>(kv_dim_)});
+            Tensor k_view = Tensor::view(ctx, qkv_row + q_dim_, {1, static_cast<int64_t>(kv_dim_)});
+            Tensor v_view = Tensor::view(ctx, qkv_row + q_dim_ + kv_dim_, {1, static_cast<int64_t>(kv_dim_)});
             const int startPos = positions[static_cast<size_t>(row)];
             Tensor gate_view = row_view(buf_.attn_gate, row, q_dim_);
             Tensor out_view = row_view(buf_.attn_out, row, q_dim_);
@@ -2727,13 +2699,17 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
             }
         }
 
-        layer.o_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.attn_out,
-                                       buf_.proj_out, batchSize);
+        forward_proj_batch(layer.o_proj, layer.int4_o_proj, buf_.attn_out, buf_.proj_out);
         ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
                                 cfg_.post_norm_eps, buf_.norm_scratch, batchSize, H);
         ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
                       buf_.normed, batchSize, H);
-        if (!layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, batchSize)) {
+        if (layer.int4_gate_up_proj.valid()) {
+            // Unfused C1m b256 gate_up (340 GB/s) + split/swiglu beats fused BK=128!
+            forward_proj_batch(layer.gate_up_proj, layer.int4_gate_up_proj, buf_.normed, buf_.gate_up);
+            ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, batchSize, FF);
+            ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, batchSize * FF);
+        } else if (!layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, batchSize)) {
             for (int row = 0; row < batchSize; ++row) {
                 auto normalized = row_view(buf_.normed, row, H);
                 auto gate = row_view(buf_.gate, row, FF);
@@ -2742,29 +2718,118 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
                 ops::fused_gate_up_swiglu(ctx, gateUp, gate, FF);
             }
         }
-        layer.down_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.gate,
-                                          buf_.proj_out, batchSize);
+        forward_proj_batch(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
         ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
                                 cfg_.post_norm_eps, buf_.norm_scratch, batchSize, H);
     }
 
-    ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
-                  buf_.normed, batchSize, H);
-    Tensor logits_rows = Tensor::view(
-        ctx, buf_.logits.data(),
-        {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
-    run_lm_head(ctx, buf_.normed, logits_rows, batchSize);
-    apply_logits_epilogue(ctx, batchSize);
+    if (emitLogits) {
+        ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
+                      buf_.normed, batchSize, H);
+        Tensor logits_rows = Tensor::view(
+            ctx, buf_.logits.data(),
+            {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+        run_lm_head(ctx, buf_.normed, logits_rows, batchSize);
+        apply_logits_epilogue(ctx, batchSize);
+    }
+}
 
-    // Publish logical lengths only after every row's complete forward has
-    // been submitted. The caller drains/handles asynchronous device failures.
-    // If a row's kernel throws mid-batch, the logical lengths stay at their
-    // pre-call values: the KV rows already written at positions[row] are only
-    // partially updated, but the decode path always writes position
-    // startPos[row] of every layer before reading it, so a later forward
-    // overwrites that slot before any attention sees it and the caches stay
-    // consistent without a rollback.
-    for (auto* session : sessions) session->advance(1);
+Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
+    Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
+    if (sessions.empty() || sessions.size() > 4) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: batch size must be 1..4");
+    }
+    if (!deviceTokenIds) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: token IDs must be non-null");
+    }
+    if (&ctx != context_) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context does not match the loaded model");
+    }
+    if (is_pipeline_stage() && (pp_peers_.empty() || !pp_transport_)) {
+        throw std::invalid_argument(
+            "MuseGlimmerBnb4Backend::ForwardDecodeBatch: must be called on head stage");
+    }
+
+    const int batchSize = static_cast<int>(sessions.size());
+    for (int row = 0; row < batchSize; ++row) {
+        if (!sessions[static_cast<size_t>(row)]) {
+            throw std::invalid_argument(
+                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: Session must be non-null");
+        }
+        ValidateSession(*sessions[static_cast<size_t>(row)]);
+        for (int earlier = 0; earlier < row; ++earlier) {
+            if (sessions[static_cast<size_t>(earlier)] == sessions[static_cast<size_t>(row)]) {
+                throw std::invalid_argument(
+                    "MuseGlimmerBnb4Backend::ForwardDecodeBatch: duplicate Session");
+            }
+        }
+        const int pos = sessions[static_cast<size_t>(row)]->CurrentLength();
+        if (pos >= sessions[static_cast<size_t>(row)]->Capacity()) {
+            throw std::invalid_argument(
+                "MuseGlimmerBnb4Backend::ForwardDecodeBatch: context window exceeded");
+        }
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            if (p >= sessions[static_cast<size_t>(row)]->peer_sessions_.size() ||
+                !sessions[static_cast<size_t>(row)]->peer_sessions_[p]) {
+                throw std::invalid_argument(
+                    "MuseGlimmerBnb4Backend::ForwardDecodeBatch: missing PP peer session");
+            }
+            if (sessions[static_cast<size_t>(row)]->peer_sessions_[p]->CurrentLength() != pos) {
+                throw std::invalid_argument(
+                    "MuseGlimmerBnb4Backend::ForwardDecodeBatch: PP peer session length mismatch");
+            }
+        }
+    }
+    if (batchSize == 1) {
+        return Forward(ctx, *sessions.front(), deviceTokenIds, 1);
+    }
+
+    if (pp_peers_.empty()) {
+        run_decode_batch_stage(ctx, sessions, deviceTokenIds, /*inputIsHidden=*/false, /*emitLogits=*/true);
+        for (auto* session : sessions) session->advance(1);
+    } else {
+        const std::size_t hidden_bytes = StageHiddenBytes(batchSize);
+        run_decode_batch_stage(ctx, sessions, deviceTokenIds, /*inputIsHidden=*/false, /*emitLogits=*/false);
+        Context* cur_ctx = &ctx;
+        const void* cur_hidden = StageHiddenData();
+        MuseGlimmerBnb4Backend* cur_backend = this;
+        std::vector<Session*> peer_sessions(static_cast<std::size_t>(batchSize));
+        for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            for (int row = 0; row < batchSize; ++row) {
+                peer_sessions[static_cast<std::size_t>(row)] =
+                    sessions[static_cast<size_t>(row)]->peer_sessions_[p].get();
+            }
+            peer.backend->ensure_runtime_buffers(*peer.ctx, batchSize);
+            cur_backend->mark_sycl_dirty();
+            peer.backend->mark_sycl_dirty();
+            pp_transport_->CopyDeviceToDevice(
+                *cur_ctx, cur_hidden, *peer.ctx, peer.backend->StageHiddenData(), hidden_bytes);
+            const bool is_last = (p + 1 == pp_peers_.size());
+            peer.backend->run_decode_batch_stage(
+                *peer.ctx, peer_sessions, nullptr, /*inputIsHidden=*/true, /*emitLogits=*/is_last);
+            cur_ctx = peer.ctx.get();
+            cur_hidden = peer.backend->StageHiddenData();
+            cur_backend = peer.backend.get();
+        }
+        auto& tail = pp_peers_.back();
+        const std::size_t logit_bytes =
+            static_cast<std::size_t>(batchSize) * static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
+        tail.backend->mark_sycl_dirty();
+        mark_sycl_dirty();
+        pp_transport_->CopyDeviceToDevice(
+            *tail.ctx, tail.backend->StageLogitsData(), ctx, buf_.logits.data(), logit_bytes);
+        for (auto* session : sessions) {
+            session->advance(1);
+            for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
+                session->peer_sessions_[p]->advance(1);
+            }
+        }
+    }
+
     logitsView_ = Tensor::view(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
