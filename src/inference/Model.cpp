@@ -1035,6 +1035,9 @@ public:
         if (model->dflash2 && dflash2State) {
             const bool restoredOk = model->dflash2->RestoreSnapshot(
                 model->device->context, *dflash2State, restored, dflash2Valid);
+            if (restoredOk) {
+                dflash2State->TruncateTokens(restored);
+            }
             dflash2Valid = (restored > 0) && restoredOk;
         }
         stage.Complete();
@@ -1297,6 +1300,7 @@ private:
                     if (dflash2StartPos == 0) dflash2State->Reset();
                     model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
                                                      static_cast<int>(tokenIds.size()));
+                    dflash2State->RecordTokens(dflash2StartPos, tokenIds.data(), static_cast<int>(tokenIds.size()));
                     dflash2Valid = true;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                         if (cache->HasSnapshotAt(dflash2State->prefix_len)) {

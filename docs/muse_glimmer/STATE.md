@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C1m b256 закрыт: **148.48 / pk 149.26 tok/s**!)
+## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C1l Prompt Lookup закрыт: **151.60 / pk 155.62 tok/s**!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `2397c6f` (+ `C1m-2`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b745611` (+ `C1l`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `80c46bf` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila (C1m-2) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
+Пара **`Aila (C1l) ↔ Aurex@80c46bf`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 
@@ -28,7 +28,9 @@
 | **C1i-1/2/2b** (`INT4Sym`+MSE-clip драфтер) | `445b2c0` / `c6fa705` | `92.08` (pk `95.24`) | `32.25` / `78.27` / `55.26` | — | `backbone 18.06→11.46 ms`, `mlp 2.53→1.39 ms (1.82×)` |
 | **C1i-3** (`SplitK=4` + `Dev` `per_kernel` JIT + Should-fix #3) | `a49de5e` / `1907551` | `111.04` (pk `113.43`) | `25.59` / `94.61` / `60.10` | — | `verify 116.4→94.1 ms`, `draft 23.67 (nf4) → 16.83 ms (i4s, −28.9%)`, `L0:mlp 0.998 ms`, `L0:attn 0.092 ms` |
 | **C1k** (`L0Verify` command lists `M=2..16` + 7-arg `SplitK=4` L0) | `fbc6f10` / `b4f17b6` | `126.37` (pk `129.03`) | `25.98` / `101.11` / `63.36` | — | `verify(16) 94.1→76.5–84.4 ms`, `math 48.6`, `code 64.3`, `ru_free 23.6 tok/s`! |
-| **C1m** (`BK=256` 128B-burst + unfused `mlp_gu` + SwiGLU) | **`C1m`** / **`913e871`** | **`148.48`** (pk **`149.26`**) | `27.06` / **`116.92`** / `71.99` | — | `52L micro 71.7→53.1 ms (1.35×)`, `mlp_gu 340.6 GB/s`, `verify(16) 76.9→60.1–68.5 ms`, `draft 16.0 ms`! |
+| **C1m** (`BK=256` 128B-burst + unfused `mlp_gu` + SwiGLU) | `2397c6f` / `913e871` | `148.48` (pk `149.26`) | `27.06` / `116.92` / `71.99` | — | `52L micro 71.7→53.1 ms (1.35×)`, `mlp_gu 340.6 GB/s`, `verify(16) 76.9→60.1–68.5 ms`, `draft 16.0 ms`! |
+| **C1m-2** (`dual qkv+attn_gate` + `M=2..4` eager fix) | `b745611` / `80c46bf` | `146.83` (pk `149.52`) | `27.15` / **`117.15`** / `72.15` | — | `M=2..4 eager 117.8→52.1 ms (2.26×)`, `-52` launches/verify, `draft 15.88 ms` |
+| **C1l** (`Prompt Lookup + DFlash-2`, окно 4096) | **`C1l`** / **`80c46bf`** | **`151.60`** (pk **`155.62`**) | `27.09` / `111.62` / `69.35` | — | `draft=0 ms` на 15/15 повторах (`226.6 tok/s` instant!); `math=67.06`, `code=46.10`, `ru_free=32.80`, `tmpl_r1=72.00 tok/s`! |
 
 - **Живой чат после `C1k` (`L0Verify`, `30,22` NF4, `int4sym`+MSE-clip, `reasoning_effort=low`, `T=0`, все `finish=stop`, `logs\c1k_off_err.log`):**
   - `math` (`102t`): `30.66` (`C1i-2b`) → `35.30` (`C1i-3`) → **`48.61 tok/s` (`2.10s`, `+58.5%`!)**

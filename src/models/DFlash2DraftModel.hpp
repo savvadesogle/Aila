@@ -103,8 +103,37 @@ public:
         std::vector<bf16> suspended_kv;
         int suspended_start_pos = 0;
         int suspended_count = 0;
+        // C1l: Host-side token history for zero-VRAM Prompt Lookup inside DFlash-2.
+        // lookup_tokens[i] mirrors KV position i (0 <= i < prefix_len).
+        std::vector<int32_t> lookup_tokens;
+        int lookup_cooldown = 0;
 
-        void Reset() noexcept { prefix_len = 0; }
+        void Reset() noexcept {
+            prefix_len = 0;
+            lookup_tokens.clear();
+            lookup_cooldown = 0;
+        }
+        void TruncateTokens(int new_len) noexcept {
+            if (new_len < 0) new_len = 0;
+            if (static_cast<size_t>(new_len) < lookup_tokens.size()) {
+                lookup_tokens.resize(static_cast<size_t>(new_len));
+            }
+            lookup_cooldown = 0;
+        }
+        void RecordTokens(int start_pos, const int32_t* toks, int count) {
+            if (!toks || count <= 0 || start_pos < 0) return;
+            const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(count);
+            if (start_pos == 0) {
+                lookup_tokens.assign(toks, toks + count);
+                return;
+            }
+            if (static_cast<size_t>(start_pos) <= lookup_tokens.size()) {
+                if (need > lookup_tokens.size()) lookup_tokens.resize(need);
+                for (int i = 0; i < count; ++i) {
+                    lookup_tokens[static_cast<size_t>(start_pos + i)] = toks[i];
+                }
+            }
+        }
     };
 
     DFlash2DraftModel();

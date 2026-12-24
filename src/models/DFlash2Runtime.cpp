@@ -1274,6 +1274,7 @@ int32_t DFlash2Runtime::PrefillMuse(Context& ctx,
         throw std::invalid_argument("DFlash2Runtime::PrefillMuse: empty prompt_tokens");
     }
     state.Reset();
+    state.RecordTokens(0, prompt_tokens.data(), static_cast<int>(prompt_tokens.size()));
     const auto& cfg = draft_.Config();
     const int total = static_cast<int>(prompt_tokens.size());
     const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
@@ -1374,12 +1375,73 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     std::vector<float> draft_margins;
     DFlash2DraftDist draft_dist{};
     bool used_l0_draft = false;
+    bool used_prompt_lookup = false;
     Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
+
+    // C1l: Zero-VRAM Prompt Lookup inside DFlash-2 (greedy only).
+    // When the recent suffix matches an earlier occurrence in the last 4096 tokens,
+    // skip the ~16 ms drafter and verify the copied continuation directly.
+    static const int s_muse_prompt_lookup =
+        aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+    static const int s_muse_lookup_min_ngram =
+        std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
+    static const int s_muse_lookup_max_ngram =
+        std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MAX_NGRAM", 8), s_muse_lookup_min_ngram, 32);
+    static const int s_muse_lookup_window =
+        std::max(64, aila::env::read_int_raw("AILA_MUSE_LOOKUP_WINDOW", 4096));
+    if (s_muse_prompt_lookup > 0 && !do_sample && B >= 5 && max_emit_tokens >= 2 &&
+        state.lookup_tokens.size() >= static_cast<size_t>(s_muse_lookup_min_ngram) &&
+        start_pos > 0 && static_cast<size_t>(start_pos) <= state.lookup_tokens.size()) {
+        if (state.lookup_cooldown > 0) {
+            state.lookup_cooldown -= 1;
+        } else {
+            const auto& hist = state.lookup_tokens;
+            const int end_pos = start_pos;
+            const int search_lo = std::max(s_muse_lookup_min_ngram - 1, end_pos - s_muse_lookup_window);
+            const int min_avail = 4;
+            int best_pos = -1;
+            int best_len = 0;
+            // Search backwards for the longest suffix match ending at anchor_token.
+            for (int p = end_pos - 1 - min_avail; p >= search_lo; --p) {
+                if (hist[static_cast<size_t>(p)] != anchor_token) continue;
+                int mlen = 1;
+                const int max_m = std::min({s_muse_lookup_max_ngram, p + 1, end_pos});
+                while (mlen < max_m &&
+                       hist[static_cast<size_t>(p - mlen)] == hist[static_cast<size_t>(end_pos - mlen)]) {
+                    ++mlen;
+                }
+                if (mlen >= s_muse_lookup_min_ngram && mlen > best_len) {
+                    best_len = mlen;
+                    best_pos = p;
+                    if (best_len == s_muse_lookup_max_ngram) break;
+                }
+            }
+            if (best_pos >= 0) {
+                const int avail = std::min(B - 1, end_pos - 1 - best_pos);
+                if (avail >= min_avail) {
+                    proposals.resize(static_cast<size_t>(B - 1), anchor_token);
+                    for (int j = 0; j < avail; ++j) {
+                        proposals[static_cast<size_t>(j)] = hist[static_cast<size_t>(best_pos + 1 + j)];
+                    }
+                    // If the match ends near the tip, cycle the repeat span for remaining draft slots.
+                    for (int j = avail; j < B - 1; ++j) {
+                        proposals[static_cast<size_t>(j)] = hist[static_cast<size_t>(best_pos + 1 + (j % avail))];
+                    }
+                    used_prompt_lookup = true;
+                    used_l0_draft = true;
+                    t1 = Clock::now();
+                    t2 = t1;
+                    t3 = t1;
+                    t4 = t1;
+                }
+            }
+        }
+    }
 
     // 1-4. Try monolithic Level Zero Draft + LM Head + TopK + Selector fast path on tail GPU.
     // This also activates the QTile=4 Split-K block attention kernel (C1e-dflash-attn) and
     // skips eager SYCL launch overhead for all 5 draft layers.
-    {
+    if (!used_prompt_lookup) {
         DFlash2LmHeadL0Desc lm_desc{};
         if (lm_target.lm_head_nf4_enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
@@ -1578,8 +1640,20 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     if (res.commit_len > 0) {
         draft_.AppendTargetContext(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                    start_pos, res.commit_len);
+        state.RecordTokens(start_pos, &anchor_token, 1);
+        if (res.commit_len > 1) {
+            state.RecordTokens(start_pos + 1, res.emitted_tokens.data(), res.commit_len - 1);
+        }
+        if (used_prompt_lookup && res.accept_len < 3) {
+            state.lookup_cooldown = 2;
+        }
     }
     const auto t8 = Clock::now();
+    static const bool s_log_lookup = aila::env::read_flag("AILA_DFLASH2_LOG_STATS", false);
+    if (s_log_lookup && used_prompt_lookup) {
+        AILA_LOG_INFO("[DFlash2 Lookup] step=%d pos=%d accept=%d/%d (draft skipped!)",
+                      stats_.verify_steps + 1, start_pos, res.accept_len, B - 1);
+    }
 
     stats_.verify_steps += 1;
     stats_.total_emitted += static_cast<uint64_t>(res.commit_len);
