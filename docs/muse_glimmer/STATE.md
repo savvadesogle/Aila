@@ -7,10 +7,10 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b4230a1` (+ этот `docs`-коммит) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `5076860` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `445b2c0` (+ этот `docs`-коммит) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `c6fa705` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@b4230a1 ↔ Aurex@5076860`** — всегда указывать оба sha.
+Пара **`Aila@445b2c0 ↔ Aurex@c6fa705`** — всегда указывать оба sha.
 
 ### Итоги Фазы C1 (24.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `shared_ctx=1`, `DFlash-2` NF4)
 
@@ -24,11 +24,15 @@
 | **C1e-gemm v3 + dflash-attn** | `7ed6df3` / `d3d4692` | `85.14` (pk `86.71`) | `30.11` / `24.20` / `27.15` | `74.94` (pk `77.04`) | scale-factored `INT4Sym` `1.31×` (`verify 132→112.7 ms`) |
 | **C1f** (`TryRunDraftAndSelectL0` in `StepMuse`) | `498bde4` / `d3d4692` | `81.96` (pk `83.89`) | `30.83` / `24.19` / `27.51` | **`78.29`** (pk **`79.72`**) | `L0:attn = 0.140 ms` (`QTile=4`), но NF4 4×4-row |
 | **C1g** (L0 `16×128` NF4 GEMM) | `8531895` / `5076860` | `87.01` (pk **`89.73`**) | `31.80` / `24.30` / `28.05` | `78.01` (pk `79.59`) | `lmhead 10.56→3.14 ms` (`3.36×`), `sum 33.7→22.0 ms` |
-| **C1h** (`kv_cap=4096` + `C1-review` fixes) | **`b4230a1`** / **`5076860`** | **`87.41`** (pk `89.18`) | `31.72` / **`75.48`** / **`53.60`** | — | `p=1700` repeat `24.3→75.5 tok/s` (`3.11×`!) |
+| **C1h** (`kv_cap=4096` + `C1-review` fixes) | `b4230a1` / `5076860` | `87.41` (pk `89.18`) | `31.72` / `75.48` / `53.60` | — | `p=1700` repeat `24.3→75.5 tok/s` (`3.11×`!) |
+| **C1i-1/2/2b** (`INT4Sym`+MSE-clip драфтер) | **`445b2c0`** / **`c6fa705`** | **`92.08`** (pk **`95.24`**) | **`32.25`** / **`78.27`** / **`55.26`** | — | `backbone 18.06→11.46 ms`, `mlp 2.53→1.39 ms (1.82×)` |
 
-- **Честный замер качества и скорости на живом чате (`b4230a1`, `30,22` NF4, `xhigh`, `T=0`, `max_tokens=256`, `quality_check_*.log`):**
-  - Вывод полностью осмысленный и логичный (русская арифметика `2+2*3=8`, Python `binary_search`, объяснение PP vs TP). *(`ANSWER` пуст при `max_tokens=256` из-за `default_reasoning_effort=xhigh` — для коротких ответов нужен `reasoning_effort=low` или больше `max_tokens`.)*
-  - Реальная скорость на свободном диалоге (при низком `EAL` ~3–4): `28.11 tok/s` (арифметика), `34.66 tok/s` (Python-код), `20.69 tok/s` (PP vs TP incl. prefill). Высокие `87.4 / 75.5 tok/s` в `bench_real.ps1` достигаются при **`EAL = 14.28 / 16`** на повторяющемся шаблоне.
+- **Честная дуэль живого чата (`445b2c0`, `30,22` NF4, `reasoning_effort=low`, `T=0`, `max_tokens=256`, все 3 ответа `finish=stop`, идентичные `108/243/251` tok, `logs\live_{i4s,nf4}_*.log`):**
+  - Арифметика (`108t`): **`30.66`** (`int4sym`) vs `29.19 tok/s` (`nf4`) — `+5.0%`.
+  - Python-код (`243t`): **`42.26`** (`int4sym`) vs `39.65 tok/s` (`nf4`) — `+6.6%`.
+  - PP vs TP, свободный русский (`251t`): **`17.54`** (`int4sym`) vs `16.80 tok/s` (`nf4`) — `+4.4%` *(ниже `26 tok/s` без DF2!)*.
+  - Суммарно (3 промпта): `draft` **`3190 vs 4087 ms (−21.9%)`**, `EAL` **`3.648 vs 3.562 (+2.4%)`**, `pos_acc = [70.3%, 47.9%, 31.5%, 23.0%, 20.0%, 15.8%, ..., 1.8%]`.
+  - **Ключевой вывод для реального чата:** `verify B=16` стоит `117.7 ms` (`3.0×` дороже `B=1` `38.4 ms`), а на свободном русском принимается лишь `~2.4` токена → следующий главный рычаг после `C1i-3` (`SplitK=4`) — **adaptive `verify` / `confidence cut` (`rows=4..8` при низкой уверенности драфтера)** + `C2` batching!
 - **Проверка по Gemini Notebook (`Intel DG2 / Arc A770 Optimization Docs`, Xe-HPG PRM):** на DG2/A770 **нет pure-BF16 vector ALU** (*"Instructions with pure bfloat16 operands are not supported"*) — только mixed-mode через FP32 с `RNDZ`, `ExecSize<=8` и без broadcast; BF16 нативен только в `dpas`/`dpasw`. Это объясняет провал `pure_bf16` в микро-бенче `v6` и успех scale-factored `INT4Sym` (`d3d4692`).
 - **Тесты (`b4230a1`):** `SessionTests`, `Dflash2E2ETests`, `PpTests` (virtual + `--real-pp`) — **PASS**.
 - **Ревью и ресерч:** `C:\aila\_research\reports\C1-review.md` (Should-fix #1, #2, #4 закрыты в `b4230a1`), `C:\aila\_research\reports\urakozz-intel-arc-notes.md`.
