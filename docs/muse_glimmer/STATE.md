@@ -40,8 +40,10 @@
    - Для `verify`: `fact_b128_sk4` (`v7`: `attn_gate 0.152→0.108`, `qkv 0.154→0.141`, `mlp_down 0.461→0.438 ms`) + быстрый fused reduce; убрать оставшийся Should-fix #3 из `C1-review.md` (кап `BeginAuxCapture(Muse)` на `sliding_window + block_size`).
 2. **C2 — Батчинг `B=2..4..8` на `PP=2` + `SupportsPipelinePingPong`:**
    - Не зависит от `EAL` драфтера; кратно растит суммарный throughput (на A770 `M=4` почти бесплатен по весам).
-3. **C3 — Микробенч `13.3 KB AllReduce` (intra-socket vs cross-socket):**
-   - Go/No-Go порог `< 55 us` p90 cross-socket перед решением `TP=2×PP=2` vs `TP=4` (на двухсокетном PCIe Gen3 x16).
+3. **C3 — ЗАКРЫТ (24.12, `bench_c3_allreduce.cpp`): NO-GO для naive WDDM `Execute+Sync` TP.**
+   - PCIe топология: Socket 0 = GPU `0 (05:00)` + `1 (09:00)`, Socket 1 = GPU `2 (85:00)` + `3 (89:00)`; `zeDeviceCanAccessPeer = 0` на всех 6 парах.
+   - `13.3 KB` host-pinned AllReduce (`p90`): pair `167–211 us` (`COPY_ENG`) / `186–223 us` (`COMPUTE`); `all4` `237 us` (`COPY_ENG`) / `254 us` (`COMPUTE`) — ×3–4.6 выше порога `55 us` (`18–26 ms/tok` только на sync).
+   - Вывод: фокус на **`2×PP=2` + `C2` batching + `C1i`**. TP — только как R&D через persistent host-mapped spin-wait без `Execute+Sync`.
 4. **Опциональные R&D (по `urakozz-intel-arc-notes.md`):** Hadamard `l0-int8` prefill (FWHT на GPU при загрузке), гибрид `DFlash-2 + Prompt Lookup`, а также остаток `Phase A` (`A2b`, `A3c`, `A6b`).
 
 *(Ниже — архивный снимок от 24.12 по итогам Фазы B.)*
