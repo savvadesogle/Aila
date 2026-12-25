@@ -746,6 +746,7 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
     float* attn_partials = nullptr;
     float* splitk_part_scratch = nullptr;
     size_t splitk_part_bytes = 0;
+    float* splitk_down_scratch = nullptr; // Dedicated SplitK buffer (avoids L2 thrash with gu_v)
     uint64_t* h_prof_ts = nullptr;
     double prof_tick_ns = 0.0;
     int prof_steps = 0;
@@ -769,6 +770,7 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
             if (h_embed_rows) { zeMemFree(zctx, h_embed_rows); h_embed_rows = nullptr; }
             if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
             if (splitk_part_scratch) { zeMemFree(zctx, splitk_part_scratch); splitk_part_scratch = nullptr; }
+            if (splitk_down_scratch) { zeMemFree(zctx, splitk_down_scratch); splitk_down_scratch = nullptr; }
             if (h_prof_ts) { zeMemFree(zctx, h_prof_ts); h_prof_ts = nullptr; }
         }
     }
@@ -855,6 +857,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
         // Largest SplitK=4 target projection: grid_n <= 64 -> N <= 8192, M <= 16, SK=4, float.
         plan->splitk_part_bytes = static_cast<size_t>(4) * 16u * 8192u * sizeof(float);
         plan->splitk_part_scratch = static_cast<float*>(alloc_dev(plan->splitk_part_bytes));
+        plan->splitk_down_scratch = static_cast<float*>(alloc_dev(plan->splitk_part_bytes));
 
         ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
         l0_check(zeEventPoolCreate(zctx, &epd, 1, &zdev, &plan->ev_pool), "L0Verify zeEventPoolCreate");
@@ -946,7 +949,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(y_p, rows, p.out_features, aurex::DType::BF16);
                 return aurex::detail::append_gemm_int4_16x128_splitk_l0(
-                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_part_scratch, plan.splitk_part_bytes, p.group_size, p.s4_ba);
+                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_down_scratch, plan.splitk_part_bytes, p.group_size, p.s4_ba);
             };
             auto append_i4_gu_swiglu = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
                 const auto w_v = aurex::TensorView::make_2d(
@@ -1317,6 +1320,8 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
     size_t attn_partials_stride_f32 = 0;
     bf16* gu_scratch = nullptr;            // [kMaxBatch, 2 * FF]
     size_t gu_scratch_bytes = 0;
+    float* splitk_down_scratch = nullptr;
+    size_t splitk_down_bytes = 0;
     uint64_t clock = 0;
     std::array<Entry, 16> entries{};
 
@@ -1343,6 +1348,7 @@ struct MuseGlimmerBnb4Backend::L0BatchPlan {
             if (h_embed_rows) zeMemFree(actx->ze_context(), h_embed_rows);
             if (attn_partials) zeMemFree(actx->ze_context(), attn_partials);
             if (gu_scratch) zeMemFree(actx->ze_context(), gu_scratch);
+            if (splitk_down_scratch) zeMemFree(actx->ze_context(), splitk_down_scratch);
         }
     }
 };
@@ -1428,6 +1434,8 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         plan->attn_partials = static_cast<float*>(alloc_dev(L0BatchPlan::kMaxBatch * per_row_part_bytes));
         plan->gu_scratch_bytes = static_cast<size_t>(L0BatchPlan::kMaxBatch) * static_cast<size_t>(2 * ff_dim_) * sizeof(bf16);
         plan->gu_scratch = static_cast<bf16*>(alloc_dev(plan->gu_scratch_bytes));
+        plan->splitk_down_bytes = static_cast<size_t>(4) * static_cast<size_t>(L0BatchPlan::kMaxBatch) * 8192u * sizeof(float);
+        plan->splitk_down_scratch = static_cast<float*>(alloc_dev(plan->splitk_down_bytes));
         ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
         l0_check(zeEventPoolCreate(zctx, &epd, 1, &zdev, &plan->ev_pool), "L0Batch zeEventPoolCreate");
         ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
@@ -1509,7 +1517,8 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                     p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                 const auto x_v = aurex::TensorView::make_2d(x_p, B, p.in_features, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(y_p, B, p.out_features, aurex::DType::BF16);
-                return aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size, p.s4_ba);
+                return aurex::detail::append_gemm_int4_16x128_splitk_l0(
+                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_down_scratch, plan.splitk_down_bytes, p.group_size, p.s4_ba);
             };
 
             l0_check(zeCommandListAppendMemoryCopy(

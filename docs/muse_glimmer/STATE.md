@@ -3,12 +3,12 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C9-3` (`PP=2 PipelinePingPong`, `--sessions 32`) закрыт: **`2× A770 B=32` = `411.75 tok/s` (`16.00×` к `B=1`!), `B=2: 34.65→46.72 (+34.8%)`, `B=16: 223.66→234.57 (+4.9%)`, `6/6` exact match, `0 UTF-8`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **Фаза C9 закрыта** (`C9-1..C9-5`, `C9-3b`): `7K` **`3,209 t/s`**, `14K` **`3,064 t/s`**, `30K` **`2,582 t/s`**, **`2× A770 B=32` = `411.75 tok/s`**, `B=16` `236.47 tok/s` (`SK=4`), **`DFlash-2 Q5` `math 82.24 / ru_free 38.96`**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-4` (поверх `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `e9a40f4` (`C9-4` BK=256 SplitK=2/4, поверх `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-4b/C9-5/C9-3b` (поверх `07e1475` `C9-4`, `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **`C9-3` `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1` default) + `--sessions 32` (`InferenceProtocol.hpp`, `ServerConfig.cpp`, `Model.cpp`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
   - Включены `SupportsPipelinePingPong()` / `ForwardDecodeStage0()` / `ForwardDecodeStageTail()` (микробатчи `B/2 + B/2`, `hostTokenIds` без лишнего D2H, `ops::argmax` на GPU 1 без `6.4 MB` D2D logits copy).
@@ -21,7 +21,10 @@
   - Точный профиль `AILA_MUSE_VERIFY_L0_PROF=1` (`c94_b256_sk1_samebin_err.log`, `26,26`, `rows=16`): `Stage 0 bb=28.404 ms`, `Stage 1 bb=28.352 + head=2.235 = 30.587 ms` → **GPU `58.992 ms`** (из `62.49 ms` wall; `~3.50 ms` = PP `Send/Recv` + `argmax`). По слою (L0): `mlp_gu 0.482`, `mlp_down 0.325`, `qkv_gate 0.185`, `o_proj 0.100`, `attn 0.041`, `norms 0.035`, `prep 0.013 ms`.
   - Отбраковано: `EsimdInt4SymGemm16x256TripleKernel` (`Q+K+V` в `DFlash-2 draft`): нейтрально (`10.285→10.300 ms`), откачено.
   - Opt-in **`EsimdInt4SymGemm16x256SplitKKernel<2/4>`** (`Aurex e9a40f4`, `AILA_I4_16X256_SK=4`, `default=1`): **`mlp_down 0.325→0.297 ms (−8.6%)`**, **`o_proj 0.100→0.092 ms (−8.0%)`**, **GPU `verify(16) 58.992→57.747 ms (−1.25 ms)`**, wall `62.49→62.03 ms` (`SK=2`: `59.899 ms`). Оставлено opt-in (из-за `+0.013 ms` на `mlp_gu` от L2-конкуренции за `splitk_part_scratch` и дрейфа `EAL 3.99→3.78` на `<think>`); кандидат на `K>=16384` + отдельный буфер.
-  - *(Найден пре-существующий баг `reuse_sessions=1`: при реюзе сессии >`2048` ток. `MuseGlimmerBnb4Backend::Truncate` бросает `rewind of 2337 tokens exceeds the retained sliding ring rewind of 2048 tokens; call Reset() to re-prefill instead` — записано в BACKLOG `C9-3b`.)*
+  - **`C9-4b` (`Aurex c7ab242`, `MuseGlimmerL0Decode.cpp`):** выделенный `splitk_down_scratch` в `L0VerifyPlan` и `L0BatchPlan` + `AILA_I4_16X256_SK_MIN_K=16384`. `mlp_gu` остался чисто **`0.482 ms`**, `mlp_down 0.325→0.312 ms (−4.0%)` (`c94b_sk4_dn_2626`); `L0Batch`: `B=16 232.52→` **`236.47 tok/s (+1.7%)`**, `B=32 405.78→` **`409.14 tok/s (+0.8%)`** (`c94b_b32_sk{1,4}.json`, `0 Event 4101`).
+  - **`C9-5` (`MuseGlobalKvInt8.cpp`):** `GlobalInt8PrefillXmxI8Dpas1Bar64KeyKernel` (`AILA_MUSE_I8_DPAS_1BAR=3`, `33 KB` SLM, 1 барьер/64 ключа): `7K 3,209.2→3,231.0 (+0.7%)`, `14K 3,063.6→3,062.9`, `30K 2,582.0→2,558.0 (−0.9%)` (`c95_1bar_ab.json`) — оставлен дефолт **`1BAR=2` (`32-key`)**. Качество `W4A8=1` vs `3` (`c95_w4a8_quality.json`, `max_tokens=1536`, `0 UTF-8`, `0 Event 4101`): оба **5/6 формально** (`code_unit 6/6`, `json_strict ok`, `needle_en 0.987`, `needle_ru 0.995`, `summary_en 4/4`; `math_exact` `154.8:True`, `fin=length`) → **`W4A8=1` остаётся дефолтом** как более быстрый.
+  - **`C9-3b` (`Model.cpp:990`):** перехват `std::invalid_argument` на глубоком `Truncate` (>2048) для `MuseGlimmerBnb4Backend` → `Truncate(*cache, 0)`. Проверено `c93b_verify.json` (`2k 4722t → 4k 9472t` HTTP 200, `bad_utf8=0`, `0 Event 4101`).
+  - **Разбор утилизации `38% / 58%` (Task Manager, `B=1` + `DFlash-2`):** Stage 0 `[0,26)` = `27.8 / 73.4 = 37.9%`, Stage 1 `[26,52) + lm_head + draft` = `41.3 / 73.4 = 56.3%` (последовательный бабл `PP=2`; при `B=32` Ping-Pong обе карты работают одновременно). Следующие фазы **`C10`** (`SpecPingPong` / `Lookup SpecStage0` / `13L pre-verify`) и **`C11`** (использование свободной VRAM `5–7 GiB/GPU`: `P/D disagg`, `Radix Prefix Cache`, `128K–256K`, rewind `4×w`) записаны в `BACKLOG.md`.
 
 - **Бинари и тестовые артефакты (25.12):**
   - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` синхронизированы (`build-server` под `566104f`; после коммита `C9-2` пересинхронизировать `buildId`).

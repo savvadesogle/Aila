@@ -987,7 +987,19 @@ public:
         SyncPendingAuxL0();
         MutateCache([&] {
             if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
-            restored = ModelBackend().Truncate(*cache, length);
+            if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                try {
+                    restored = ModelBackend().Truncate(*cache, length);
+                } catch (const std::invalid_argument&) {
+                    if (length > 0) {
+                        restored = ModelBackend().Truncate(*cache, 0);
+                    } else {
+                        throw;
+                    }
+                }
+            } else {
+                restored = ModelBackend().Truncate(*cache, length);
+            }
             if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
                           std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                 // Never leave a restored checkpoint stranded in the middle of an image span.
