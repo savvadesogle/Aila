@@ -164,6 +164,9 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_RING_PREFILL_INT8` | `0` | Пре-квантизация sliding-окна 1 раз/слой (`~2 MiB` scratch, `~0 ms`) → `s8×s8/u8×s8 dpas K=32` на всех 39 sliding-слоях |
 | `AILA_MUSE_I8_DPAS_8ROW` | `1` | 8-row / 16-thread вариант `INT8 dpas` (`24.8 KB` SLM) |
 | `AILA_MUSE_I8_DPAS_G16` | `1` | **Полная GQA 16:1 в 1 WG** (`4×2×2=16t`) + double-buffered SLM (`32.5 KB`, `3→2` барьера/тайл) |
+| `AILA_MUSE_I8_DPAS_1BAR` | `0` | **C8-1:** `1`=4-row (`16t`), **`2`=8-row (`32t`)** full-`D=128`, `Q=4`, `dpas<8,4>`, **1 барьер/32 ключа**, `16.5 KB` SLM (`attn_sdpa 110.5→90.5 ms`) |
+| `AILA_MUSE_FUSED_SWIGLU_QUANT` | `1` | **C8-1:** слитый `split_gate_up + silu(g)*u + quant_s8` (`ptok`/`pgrp64`) прямо в `oneDNN down_proj` (`−7.36 GB/chunk`, `mlp 183.4→160.3 ms`) |
+| `AILA_MUSE_GI8_DECODE_DP4A` | `0` | **C6-3 v6:** ESIMD `dp4a` 1-thread-per-Q-head decode/verify для INT8 global KV (`30K` decode `13.4→~22.3–24.1 t/s`, быстрее BF16!) |
 | `AILA_MUSE_PREFILL_CHUNK` | auto | Принудительный размер prefill micro-chunk (`64..4096`) |
 
 ### `lm_head`, PP, Decode и DFlash-2

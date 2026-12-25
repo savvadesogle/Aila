@@ -3,7 +3,36 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C6-3 v2`** (`s8×s8/u8×s8 dpas K=32`) закрыт: **`INT8` global KV (`370.5` vs `572.0 MiB`, `−35.2%`) теперь БЫСТРЕЕ `BF16` KV на prefill `attn_sdpa` (`130.75` vs `135.37 ms` @ `pos=4418`, `141.18` vs `147.42 ms` @ `pos=5442`, `2,656 tok/s` `PROF=0`), `0` спиллов, `0 UTF-8`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C8-1` (`a719ef5`) + `C8-2` (`26,26 mc=768`) + `C6-3 v6` (`dp4a`)** закрыты: **`all-52 INT8` теперь быстрее `BF16` KV и на prefill (`3,184 t/s` 7K, `3,073 t/s` 14K, `2,548–2,595 t/s` 30K), и на decode (`24.23 t/s` 7K, `23.81 t/s` 14K, `~22.3–24.1 t/s` 30K vs BF16 `19.32 t/s`!), `−35.2%` VRAM, `0 UTF-8`, `0 Event 4101`!**)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C6-3 v6` (поверх `a719ef5`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
+
+- **Качество `eval_quality_suite.py --max-tokens 1536` (`0 UTF-8`, `0 Event 4101`):**
+  - `bf16_ref`: **6/6 PASS** (`math_exact` 1253t stop, `code_unit` 6/6, `json_strict` ok, `needle_en/ru` PASS, `summary_en` 4/4).
+  - `w4a8_ptok` (`W4A8=1`): **6/6 PASS** (`math_exact` 1202t stop, `needle_en` Jaccard `1.000`, `needle_ru` `0.946`).
+  - `w4a8_hyb` (`W4A8=3`): **6/6 PASS** (`needle_en` `0.994`, `needle_ru` `0.951`).
+  - `all_i8_g16` (`C6-3 v5`): **6/6 PASS** (`math_exact` 1475t stop, `json_strict` `0.927`, `needle_en` `0.990`, `needle_ru` `0.947`).
+  - `C8-1` (`FSG=1 + 1BAR=2`): `all_i8_g16` **6/6 PASS**; `all_i8_hyb` `code_unit 6/6`, `json_strict ok`, `needle_en/ru 0.988/0.925`, `summary_en 4/4`, `math_exact` (`10:24` и `154.8` внутри `reasoning`).
+  - `C6-3 v6` (`dp4a(zero32, q_i32, ki)`): `code_unit 6/6 stop`, `json_strict ok stop` (`0.958`), **`needle_en 8921/8921 (1.000)`**, `needle_ru` **`0.952`**, `summary_en 4/4` (`0.811`), `math_exact` (`10:24` и `154.8` внутри `reasoning`). *(Пойман и исправлен баг порядка операндов `esimd::dp4a(acc, src1, src2)` — подтверждено на железе `test_dp4a.cpp`!)*
+- **`C8-2` PP=2 сплит и `micro_chunk` (`all-52 INT8`, `--gen-tokens 1`, `--reuse-sessions 0`):**
+  - `30,22 mc=auto`: `7K 2.734s (2,603 t/s)`, `14K 5.703s (2,467 t/s)`, `30K 14.734s (2,056 t/s)` (vs `BF16g` `2.812 / 6.000 / 16.969s`).
+  - `28,24 mc=auto`: `2.610 / 5.469 / 14.172s`; **`mc=768`**: `2.578 / 5.406 / 13.953s` (лучше `512/1024/1536`).
+  - `27,25 mc=768`: `2.516 / 5.250 / 13.328s`; **`26,26 mc=768`**: **`2.485s (2,864 t/s) / 5.141s (2,737 t/s) / 13.266s (2,284 t/s)`** *(оптимум; `DFlash-2` работает на `26,26`, `ru_free 35.33 t/s`)*.
+- **`C8-1` (`a719ef5`, `26,26 mc=768`):**
+  - Fused `split_gate_up + silu + quant_s8` (`AILA_MUSE_FUSED_SWIGLU_QUANT=1`, `ptok` и `pgrp64`): `7K 2.468→2.297s (3,099 t/s, +7.5%)`, `14K 5.141→4.891s`, `30K 13.266→12.672s`.
+  - `GlobalInt8PrefillXmxI8Dpas1BarKernel<8>` (`AILA_MUSE_I8_DPAS_1BAR=2`, full `D=128`, `Q=4`, `dpas<8,4>`, **1 барьер/32 ключа**, `16.5 KB` SLM): `7K 2.234s (3,186 t/s)`, `14K 4.609s (3,053 t/s)`, `30K 11.781s (2,572 t/s)`.
+  - `PROF=1` (`Stage 0 [0,30)`, `rows=1024`): `attn_sdpa 110.53→` **`90.50 ms (−18.1%)`**, `mlp_gu+down 183.44→` **`160.25 ms (−12.6%)`**, `sum 365.28→` **`319.93 ms (−12.4%)`**.
+- **`C6-3 v6` (`GlobalInt8Stage1EsimdDp4a{1R,2R}CtrlKernel`, `AILA_MUSE_GI8_DECODE_DP4A=1`, `26,26 mc=768`, `+64t`):**
+  - `BF16` global KV: `7K 23.27 t/s (3,057 t/s TTFT)`, `14K 22.02 t/s (2,805 t/s)`, `30K 19.32 t/s (2,087 t/s)`.
+  - Старый `INT8`: `7K 20.58 t/s`, `14K 17.65 t/s`, `30K 13.43 t/s`.
+  - **Новый `C6-3 v6` `dp4a`:** **`7K 24.23 t/s (3,184 t/s TTFT)`**, **`14K 23.81 t/s (3,073 t/s)`**, **`30K ~22.3–24.1 t/s (2,548–2,595 t/s TTFT)`** *(масштабирование `7K→30K` почти плоское: `~+2 ms/tok` vs `+8.8` BF16 / `+25.9` old INT8!)*.
+
+---
+
+## Где мы (архив C6-3 v2, обновлено 2026-12-25)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|

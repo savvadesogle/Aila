@@ -2335,6 +2335,338 @@ struct GlobalInt8PrefillXmxI8Dpas1BarKernel {
     }
 };
 
+// C6-3 v6: ESIMD dp4a 1-thread-per-Q-head GQA-16 Split-K decode/verify attention
+// over INT8 Global KV. Eliminates per-key cross-lane reduce_over_group, quantizes Q
+// once to int8 (32x dp4a per key), uses 16-key interleaved blocks across kSplitK=16,
+// double-buffered 8.25 KB SLM (1 barrier/16 keys), and rescales O_acc once per 16 keys!
+template <bool UseCtrl, bool TwoRows>
+SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
+    sycl::nd_item<1> it,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    const aurex::GraphControl* d_ctrl,
+    int rows,
+    int start_pos_val,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows,
+    float scale_log2e) {
+    constexpr uint32_t kKvBankStride = 4096u; // 2048 K + 2048 V
+    constexpr uint32_t kKBase = 0u;
+    constexpr uint32_t kVBase = 2048u;
+    constexpr uint32_t kScBankStride = 128u;  // 64 K_sc + 64 V_sc
+    constexpr uint32_t kKScBase = 8192u;
+    constexpr uint32_t kVScBase = 8256u;
+    constexpr uint32_t kSlmBytes = 8448u;     // 8.25 KB total
+    esimd::slm_init<kSlmBytes>();
+
+    const int tid = static_cast<int>(it.get_local_linear_id()); // 0..15 (Q head within KV group)
+    const int gid = static_cast<int>(it.get_group(0));
+    const int split = gid % kSplitK;
+    const int tmp = gid / kSplitK;
+    const int kv_h = tmp % num_kv_heads;
+    const int q_chunk = tmp / num_kv_heads;
+    const int q_base = q_chunk * 2;
+    const int q_cnt = TwoRows ? ((rows - q_base >= 2) ? 2 : 1) : 1;
+    const int head = kv_h * 16 + tid;
+    const int start_pos = UseCtrl ? d_ctrl->step : start_pos_val;
+    const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+
+    // Quantize Q once per 128 dims into 32 packed int32 words.
+    const size_t q0_off = (static_cast<size_t>(q_base) * static_cast<size_t>(num_heads) +
+                           static_cast<size_t>(head)) * kD;
+    esimd::simd<float, 64> q0f0 = esimd::convert<float>(esimd::block_load<bf16, 64>(q_ptr + q0_off, kA16));
+    esimd::simd<float, 64> q0f1 = esimd::convert<float>(esimd::block_load<bf16, 64>(q_ptr + q0_off + 64, kA16));
+    const float am0a = esimd::hmax<float>(esimd::abs<float>(q0f0));
+    const float am0b = esimd::hmax<float>(esimd::abs<float>(q0f1));
+    const float amax0 = (am0a > am0b) ? am0a : am0b;
+    const float q0_sc = ((amax0 > 0.0f) ? (amax0 * (1.0f / 127.0f)) : 1.0f) * scale_log2e;
+    const float q0_inv = (amax0 > 0.0f) ? (127.0f / amax0) : 0.0f;
+    esimd::simd<int8_t, 128> q0_i8;
+    q0_i8.template select<64, 1>(0) = esimd::convert<int8_t>(
+        esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(q0f0 * q0_inv))));
+    q0_i8.template select<64, 1>(64) = esimd::convert<int8_t>(
+        esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(q0f1 * q0_inv))));
+    esimd::simd<int32_t, 32> q0_i32 = q0_i8.template bit_cast_view<int32_t>().read();
+
+    esimd::simd<int32_t, 32> q1_i32(0);
+    float q1_sc = 0.0f;
+    if constexpr (TwoRows) {
+        if (q_cnt > 1) {
+            const size_t q1_off = q0_off + static_cast<size_t>(num_heads) * kD;
+            esimd::simd<float, 64> q1f0 = esimd::convert<float>(esimd::block_load<bf16, 64>(q_ptr + q1_off, kA16));
+            esimd::simd<float, 64> q1f1 = esimd::convert<float>(esimd::block_load<bf16, 64>(q_ptr + q1_off + 64, kA16));
+            const float am1a = esimd::hmax<float>(esimd::abs<float>(q1f0));
+            const float am1b = esimd::hmax<float>(esimd::abs<float>(q1f1));
+            const float amax1 = (am1a > am1b) ? am1a : am1b;
+            q1_sc = ((amax1 > 0.0f) ? (amax1 * (1.0f / 127.0f)) : 1.0f) * scale_log2e;
+            const float q1_inv = (amax1 > 0.0f) ? (127.0f / amax1) : 0.0f;
+            esimd::simd<int8_t, 128> q1_i8;
+            q1_i8.template select<64, 1>(0) = esimd::convert<int8_t>(
+                esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(q1f0 * q1_inv))));
+            q1_i8.template select<64, 1>(64) = esimd::convert<int8_t>(
+                esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(q1f1 * q1_inv))));
+            q1_i32 = q1_i8.template bit_cast_view<int32_t>().read();
+        }
+    }
+
+    const int hi0 = start_pos + q_base;
+    const int hi1 = hi0 + q_cnt - 1;
+    const int total_keys = hi1 + 1;
+
+    const size_t kv_sc_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows);
+    const int8_t* k_head = k_i8 + kv_sc_base * kD;
+    const int8_t* v_head = v_i8 + kv_sc_base * kD;
+    const float* ks_head = k_scale + kv_sc_base;
+    const float* vs_head = v_scale + kv_sc_base;
+
+    esimd::simd<float, 128> acc0(0.0f);
+    esimd::simd<float, 128> acc1(0.0f);
+    float m0 = -1.0e30f, l0 = 0.0f;
+    float m1 = -1.0e30f, l1 = 0.0f;
+    const esimd::simd<int32_t, 32> zero32(0);
+    const esimd::simd<int, 16> iota16(0, 1);
+    int parity = 0;
+
+    // Interleaved 16-key blocks across kSplitK=16 -> adjacent DRAM bursts.
+    for (int t_blk = split * 16; t_blk < total_keys; t_blk += kSplitK * 16) {
+        const uint32_t kv_bank = static_cast<uint32_t>(parity) * kKvBankStride;
+        const uint32_t sc_bank = static_cast<uint32_t>(parity) * kScBankStride;
+
+        const int t_lane = t_blk + tid;
+        const bool lane_valid = (t_lane < total_keys);
+        const int slot = lane_valid ? t_lane : 0;
+        const esimd::simd<uint32_t, 32> kw = esimd::block_load<uint32_t, 32>(
+            reinterpret_cast<const uint32_t*>(k_head + static_cast<size_t>(slot) * kD), kA16);
+        const esimd::simd<uint32_t, 32> vw = esimd::block_load<uint32_t, 32>(
+            reinterpret_cast<const uint32_t*>(v_head + static_cast<size_t>(slot) * kD), kA16);
+        esimd::slm_block_store<uint32_t, 32>(kKBase + kv_bank + static_cast<uint32_t>(tid * 128), kw);
+        esimd::slm_block_store<uint32_t, 32>(kVBase + kv_bank + static_cast<uint32_t>(tid * 128), vw);
+        const float ks_l = lane_valid ? ks_head[slot] : 0.0f;
+        const float vs_l = lane_valid ? vs_head[slot] : 0.0f;
+        esimd::slm_scalar_store<float>(kKScBase + sc_bank + static_cast<uint32_t>(tid * 4), ks_l);
+        esimd::slm_scalar_store<float>(kVScBase + sc_bank + static_cast<uint32_t>(tid * 4), vs_l);
+        esimd::barrier(); // Double-buffered -> 1 barrier per 16 keys!
+
+        const esimd::simd<float, 16> ksc = esimd::slm_block_load<float, 16>(kKScBase + sc_bank);
+        const esimd::simd<float, 16> vsc = esimd::slm_block_load<float, 16>(kVScBase + sc_bank);
+        const bool valid0 = (t_blk <= hi0);
+        const bool full0 = (t_blk + 15 <= hi0);
+        const esimd::simd_mask<16> inv0 = (iota16 + t_blk) > hi0;
+
+        esimd::simd<float, 16> ev0(0.0f);
+        esimd::simd<float, 16> ev1(0.0f);
+
+        if constexpr (!TwoRows) {
+            if (valid0) {
+                esimd::simd<float, 16> s0;
+#pragma unroll 4
+                for (int kk = 0; kk < 16; ++kk) {
+                    const esimd::simd<int32_t, 32> ki =
+                        esimd::slm_block_load<int32_t, 32>(kKBase + kv_bank + static_cast<uint32_t>(kk * 128));
+                    const esimd::simd<int32_t, 32> dp = esimd::dp4a<int32_t>(zero32, q0_i32, ki);
+                    s0[kk] = static_cast<float>(esimd::reduce<int32_t>(dp, std::plus<>{}));
+                }
+                s0 *= ksc * q0_sc;
+                if (!full0) s0.merge(-1.0e30f, inv0);
+                const float blk_max = esimd::hmax<float>(s0);
+                const float nm0 = (l0 == 0.0f) ? blk_max : ((blk_max > m0) ? blk_max : m0);
+                const float c0 = (l0 == 0.0f) ? 0.0f : esimd::exp2(m0 - nm0);
+                esimd::simd<float, 16> e0 = esimd::exp2(esimd::max<float>(s0 - nm0, -126.0f));
+                if (!full0) e0.merge(0.0f, inv0);
+                l0 = l0 * c0 + esimd::reduce<float>(e0, std::plus<>{});
+                m0 = nm0;
+                acc0 *= c0;
+                ev0 = e0 * vsc;
+#pragma unroll 4
+                for (int kk = 0; kk < 16; ++kk) {
+                    const float ev = float(ev0[kk]);
+                    esimd::simd<uint32_t, 32> vw =
+                        esimd::slm_block_load<uint32_t, 32>(kVBase + kv_bank + static_cast<uint32_t>(kk * 128));
+                    esimd::simd<int8_t, 128> vq = vw.template bit_cast_view<int8_t>().read();
+                    acc0.template select<32, 1>(0)  += ev * esimd::convert<float>(vq.template select<32, 1>(0).read());
+                    acc0.template select<32, 1>(32) += ev * esimd::convert<float>(vq.template select<32, 1>(32).read());
+                    acc0.template select<32, 1>(64) += ev * esimd::convert<float>(vq.template select<32, 1>(64).read());
+                    acc0.template select<32, 1>(96) += ev * esimd::convert<float>(vq.template select<32, 1>(96).read());
+                }
+            }
+        } else {
+            esimd::simd<float, 16> s0(0.0f), s1(0.0f);
+            const bool do1 = (q_cnt > 1) && (t_blk <= hi1);
+            const bool full1 = (t_blk + 15 <= hi1);
+            const esimd::simd_mask<16> inv1 = (iota16 + t_blk) > hi1;
+#pragma unroll 4
+            for (int kk = 0; kk < 16; ++kk) {
+                const esimd::simd<int32_t, 32> ki =
+                    esimd::slm_block_load<int32_t, 32>(kKBase + kv_bank + static_cast<uint32_t>(kk * 128));
+                if (valid0) {
+                    const esimd::simd<int32_t, 32> dp0 = esimd::dp4a<int32_t>(zero32, q0_i32, ki);
+                    s0[kk] = static_cast<float>(esimd::reduce<int32_t>(dp0, std::plus<>{}));
+                }
+                if (do1) {
+                    const esimd::simd<int32_t, 32> dp1 = esimd::dp4a<int32_t>(zero32, q1_i32, ki);
+                    s1[kk] = static_cast<float>(esimd::reduce<int32_t>(dp1, std::plus<>{}));
+                }
+            }
+            if (valid0) {
+                s0 *= ksc * q0_sc;
+                if (!full0) s0.merge(-1.0e30f, inv0);
+                const float blk_max0 = esimd::hmax<float>(s0);
+                const float nm0 = (l0 == 0.0f) ? blk_max0 : ((blk_max0 > m0) ? blk_max0 : m0);
+                const float c0 = (l0 == 0.0f) ? 0.0f : esimd::exp2(m0 - nm0);
+                esimd::simd<float, 16> e0 = esimd::exp2(esimd::max<float>(s0 - nm0, -126.0f));
+                if (!full0) e0.merge(0.0f, inv0);
+                l0 = l0 * c0 + esimd::reduce<float>(e0, std::plus<>{});
+                m0 = nm0;
+                acc0 *= c0;
+                ev0 = e0 * vsc;
+            }
+            if (do1) {
+                s1 *= ksc * q1_sc;
+                if (!full1) s1.merge(-1.0e30f, inv1);
+                const float blk_max1 = esimd::hmax<float>(s1);
+                const float nm1 = (l1 == 0.0f) ? blk_max1 : ((blk_max1 > m1) ? blk_max1 : m1);
+                const float c1 = (l1 == 0.0f) ? 0.0f : esimd::exp2(m1 - nm1);
+                esimd::simd<float, 16> e1 = esimd::exp2(esimd::max<float>(s1 - nm1, -126.0f));
+                if (!full1) e1.merge(0.0f, inv1);
+                l1 = l1 * c1 + esimd::reduce<float>(e1, std::plus<>{});
+                m1 = nm1;
+                acc1 *= c1;
+                ev1 = e1 * vsc;
+            }
+            if (valid0 || do1) {
+#pragma unroll 4
+                for (int kk = 0; kk < 16; ++kk) {
+                    esimd::simd<uint32_t, 32> vw =
+                        esimd::slm_block_load<uint32_t, 32>(kVBase + kv_bank + static_cast<uint32_t>(kk * 128));
+                    esimd::simd<int8_t, 128> vq = vw.template bit_cast_view<int8_t>().read();
+                    const esimd::simd<float, 32> vf0 = esimd::convert<float>(vq.template select<32, 1>(0).read());
+                    const esimd::simd<float, 32> vf1 = esimd::convert<float>(vq.template select<32, 1>(32).read());
+                    const esimd::simd<float, 32> vf2 = esimd::convert<float>(vq.template select<32, 1>(64).read());
+                    const esimd::simd<float, 32> vf3 = esimd::convert<float>(vq.template select<32, 1>(96).read());
+                    if (valid0) {
+                        const float e = float(ev0[kk]);
+                        acc0.template select<32, 1>(0)  += e * vf0;
+                        acc0.template select<32, 1>(32) += e * vf1;
+                        acc0.template select<32, 1>(64) += e * vf2;
+                        acc0.template select<32, 1>(96) += e * vf3;
+                    }
+                    if (do1) {
+                        const float e = float(ev1[kk]);
+                        acc1.template select<32, 1>(0)  += e * vf0;
+                        acc1.template select<32, 1>(32) += e * vf1;
+                        acc1.template select<32, 1>(64) += e * vf2;
+                        acc1.template select<32, 1>(96) += e * vf3;
+                    }
+                }
+            }
+        }
+        parity ^= 1;
+    }
+
+    const size_t ml_idx0 = static_cast<size_t>(q_base) * ml_stride +
+                           static_cast<size_t>(head) * kSplitK + split;
+    partial_m[ml_idx0] = m0;
+    partial_l[ml_idx0] = l0;
+    esimd::block_store<float, 64>(partial_o + ml_idx0 * kD, acc0.template select<64, 1>(0).read(), kA16);
+    esimd::block_store<float, 64>(partial_o + ml_idx0 * kD + 64, acc0.template select<64, 1>(64).read(), kA16);
+
+    if constexpr (TwoRows) {
+        if (q_cnt > 1) {
+            const size_t ml_idx1 = static_cast<size_t>(q_base + 1) * ml_stride +
+                                   static_cast<size_t>(head) * kSplitK + split;
+            partial_m[ml_idx1] = m1;
+            partial_l[ml_idx1] = l1;
+            esimd::block_store<float, 64>(partial_o + ml_idx1 * kD, acc1.template select<64, 1>(0).read(), kA16);
+            esimd::block_store<float, 64>(partial_o + ml_idx1 * kD + 64, acc1.template select<64, 1>(64).read(), kA16);
+        }
+    }
+}
+
+template <bool TwoRows>
+struct GlobalInt8Stage1EsimdDp4aKernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    int rows;
+    int start_pos_val;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        gi8_s1_esimd_dp4a_body<false, TwoRows>(
+            it, q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
+            nullptr, rows, start_pos_val, num_heads, num_kv_heads, cache_rows, scale_log2e);
+    }
+};
+
+struct GlobalInt8Stage1EsimdDp4a1RCtrlKernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    const aurex::GraphControl* d_ctrl;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        gi8_s1_esimd_dp4a_body<true, false>(
+            it, q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
+            d_ctrl, 1, 0, num_heads, num_kv_heads, cache_rows, scale_log2e);
+    }
+};
+
+struct GlobalInt8Stage1EsimdDp4a2RCtrlKernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    const aurex::GraphControl* d_ctrl;
+    int rows;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        gi8_s1_esimd_dp4a_body<true, true>(
+            it, q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
+            d_ctrl, rows, 0, num_heads, num_kv_heads, cache_rows, scale_log2e);
+    }
+};
+
 } // namespace
 
 bool muse_global_kv_int8_enabled() noexcept {
@@ -2377,12 +2709,35 @@ bool attention_verify_global_int8_d128(
 
     const int q_chunks = (rows + 1) / 2;
     const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kSplitK;
-    q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(wgs1 * 256u), sycl::range<1>(256u)),
-        GlobalInt8Stage1Kernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
-                                      partial_o, partial_m, partial_l, nullptr,
-                                      rows, start_pos, num_heads, num_kv_heads,
-                                      cache_rows, scale_log2e});
+    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", false);
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(q_ptr) |
+                             reinterpret_cast<std::uintptr_t>(k_i8) |
+                             reinterpret_cast<std::uintptr_t>(v_i8) |
+                             reinterpret_cast<std::uintptr_t>(partials)) & 15u) == 0;
+    if (s_dec_dp4a && aligned16) {
+        if (rows == 1) {
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs1 * 16u), sycl::range<1>(16u)),
+                GlobalInt8Stage1EsimdDp4aKernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                                       partial_o, partial_m, partial_l,
+                                                       rows, start_pos, num_heads, num_kv_heads,
+                                                       cache_rows, scale_log2e});
+        } else {
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs1 * 16u), sycl::range<1>(16u)),
+                GlobalInt8Stage1EsimdDp4aKernel<true>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                                      partial_o, partial_m, partial_l,
+                                                      rows, start_pos, num_heads, num_kv_heads,
+                                                      cache_rows, scale_log2e});
+        }
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(wgs1 * 256u), sycl::range<1>(256u)),
+            GlobalInt8Stage1Kernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                          partial_o, partial_m, partial_l, nullptr,
+                                          rows, start_pos, num_heads, num_kv_heads,
+                                          cache_rows, scale_log2e});
+    }
     const size_t wgs2 = (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) /
                         GlobalInt8Stage2Kernel::kSgsPerWg;
     q.parallel_for(
@@ -2857,10 +3212,22 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     int rows, int num_heads, int num_kv_heads, int cache_rows) {
     if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr || !partials || !d_ctrl) return false;
     if (rows < 1 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
+    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", false);
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(q_ptr) |
+                             reinterpret_cast<std::uintptr_t>(k_i8) |
+                             reinterpret_cast<std::uintptr_t>(v_i8) |
+                             reinterpret_cast<std::uintptr_t>(partials)) & 15u) == 0;
+    const bool use_dp4a = s_dec_dp4a && aligned16;
     if (false) {
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
             GlobalInt8Stage1Kernel<true>{});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            GlobalInt8Stage1EsimdDp4a1RCtrlKernel{});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            GlobalInt8Stage1EsimdDp4a2RCtrlKernel{});
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
             GlobalInt8Stage2Kernel{});
@@ -2874,10 +3241,15 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     float* partial_l = partial_m + pm_elems;
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
 
-    // Note: GlobalInt8Stage1Kernel<true> reads d_ctrl->step, so IGC dead-arg
-    // eliminates `start_pos_val`, leaving exactly 14 live kernel arguments.
-    ze_kernel_handle_t z1 = get_or_load_g8<GlobalInt8Stage1Kernel<true>>(
-        actx, "muse_attn_gi8_s1_ctrl", 14);
+    const bool dp4a_1r = use_dp4a && (rows == 1);
+    ze_kernel_handle_t z1 = use_dp4a
+        ? (dp4a_1r
+               ? get_or_load_g8<GlobalInt8Stage1EsimdDp4a1RCtrlKernel>(
+                     actx, "muse_attn_gi8_s1_dp4a_1r_ctrl", 13)
+               : get_or_load_g8<GlobalInt8Stage1EsimdDp4a2RCtrlKernel>(
+                     actx, "muse_attn_gi8_s1_dp4a_2r_ctrl", 14))
+        : get_or_load_g8<GlobalInt8Stage1Kernel<true>>(
+              actx, "muse_attn_gi8_s1_ctrl", 14);
     l0_check_g8(zeKernelSetArgumentValue(z1, 0, sizeof(q_ptr), &q_ptr), "gi8_s1 a0");
     l0_check_g8(zeKernelSetArgumentValue(z1, 1, sizeof(k_i8), &k_i8), "gi8_s1 a1");
     l0_check_g8(zeKernelSetArgumentValue(z1, 2, sizeof(v_i8), &v_i8), "gi8_s1 a2");
@@ -2887,12 +3259,19 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     l0_check_g8(zeKernelSetArgumentValue(z1, 6, sizeof(partial_m), &partial_m), "gi8_s1 a6");
     l0_check_g8(zeKernelSetArgumentValue(z1, 7, sizeof(partial_l), &partial_l), "gi8_s1 a7");
     l0_check_g8(zeKernelSetArgumentValue(z1, 8, sizeof(d_ctrl), &d_ctrl), "gi8_s1 a8");
-    l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(rows), &rows), "gi8_s1 a9");
-    l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_heads), &num_heads), "gi8_s1 a10");
-    l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a11");
-    l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(cache_rows), &cache_rows), "gi8_s1 a12");
-    l0_check_g8(zeKernelSetArgumentValue(z1, 13, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a13");
-    l0_check_g8(zeKernelSetGroupSize(z1, 256, 1, 1), "gi8_s1 gs");
+    if (dp4a_1r) {
+        l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(num_heads), &num_heads), "gi8_s1 a9");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a10");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(cache_rows), &cache_rows), "gi8_s1 a11");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a12");
+    } else {
+        l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(rows), &rows), "gi8_s1 a9");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_heads), &num_heads), "gi8_s1 a10");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a11");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(cache_rows), &cache_rows), "gi8_s1 a12");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 13, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a13");
+    }
+    l0_check_g8(zeKernelSetGroupSize(z1, use_dp4a ? 16u : 256u, 1, 1), "gi8_s1 gs");
     const int q_chunks = (rows + 1) / 2;
     ze_group_count_t d1{static_cast<uint32_t>(q_chunks * num_kv_heads * kSplitK), 1, 1};
     l0_check_g8(zeCommandListAppendLaunchKernel(cl, z1, &d1, nullptr, 0, nullptr), "gi8_s1 launch");
