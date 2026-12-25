@@ -108,6 +108,18 @@
 | C11-5 | **Расширение `L0VerifyPlan::kMaxSlots` (`4 → 16`) + бакетинг хвостов `oneDNN`** (`64/128/256`) | `~10–30 MiB` | Убирает cold JIT-паузы и перекомпиляции L0 при переменном `rows` | — | todo |
 | — | **NO-GO (не делать):** `Q8`/`BF16` `lm_head` (медленнее), `embed_tokens` на GPU (`2.56 GiB`, `<0.7%`), дублирование `DFlash-2` на Stage 0 (тапы `37/49` на Stage 1), `BF16` копия весов / `DualPipe` / `Chimera` (не влезает / медленнее `W4A8`), `codebooks` на GPU (`17×` медленнее host) | — | — | — | won't do |
 
+### Фаза C12 — находки из `B-Line` (`nxtlvlyt/b-line` / `Niluthon/Xenithium`) и `DBlaze` (`nxtlvltech`, исследование 25.12)
+
+> Примечание: сам движок `B-Line`/`Xenithium` рассчитан на Linux (`xe` driver, Arc Pro B-серии Xe2 и P2P `XEN_P2P_MODE`), тогда как у нас Windows WDDM A770 (`zeDeviceCanAccessPeer=0`). Поэтому **не портируем движок**, а забираем **drop-in веса, адаптеры и применимые идеи**.
+
+| id | тема | источник / формат | ожидаемый эффект и проверка | owner | статус |
+|---|---|---|---|---|---|
+| C12-1 | **A/B `DBlaze-P8` как drop-in замена `Muse-Glimmer-1.5-30B-assistant`** (тот же 81-тензорный DFlash-2 layout, `target_layer_ids=[1,13,25,37,49]`, `--drafter-wide 15`, **~2.77B размороженных весов** во всех 5 слоях, zero-contamination on-policy training) | `nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8` (`safetensors` → наш `Q5/int4sym-all`) | Самый быстрый кандидат на рост **`EAL`** и скорости живого чата (`math 82.24 / code 44.30 / ru_free 38.96 / EAL 3.977`) **без единой правки ядер**! | — | todo |
+| C12-2 | **`KVQSA-13Global` sparse attention** для 13 NoPE global-слоёв (`~106 MiB`, Apache-2.0, `block_size=4`, `--qsa-topk 512`, `>99%` fidelity) + опциональный **`host-RAM global KV offload`** (`128 GB RAM`, pinned DMA по аналогии с `XEN_MUSE_KV_HOST=1`) | `nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-KVQSA-13Global` (`muse_kvqsa_13global.safetensors`) | Переводит чтение 13 global KV в `O(1)` main + `O(T/4)` индекс; в связке с `C11-3` открывает **`512K–1M` контекст** на `2× 16 GB A770` | — | todo |
+| C12-3 | **A/B `QAT-g256`** против `INT4Sym g64` в `oneDNN 3.11.4 s8×s4` prefill | `nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-QAT-g256` (байт-в-байт репак Meta `Muse-Glimmer-1.5-30B-INT4`) | В **4× меньше** FP32-рескейлов внутри XMX/oneDNN + качество QAT; проверить поддержку `g256` в `oneDNN 3.11.4` | — | todo |
+| C12-4 | **INT8 сжатие меж-GPU activation relay (`WIRE_I8`)** (идея `XEN_MUSE_WIRE_I8`) | `MuseGlimmerBnb4Backend.cpp` / `MuseGlimmerL0Decode.cpp` | В **2× меньше** трафика между Stage 0 и Stage 1 (`prefill mc=768`: `10.2→5.1 MB`, `verify(16)`: `213→107 KB`); проверить на `PP=2` WDDM и качество | — | todo |
+| C12-5 | **R&D: `DSpine-b16` (adjacent causal injection)** как следующее поколение драфтера вместо пост-хок selector в DFlash-2 | arXiv / `tencent/Qwen3.8-27B-DSpine-b16` | Выше `EAL` на коде/математике/агентах; пока **нет готового чекпоинта для Muse Glimmer** — отслеживать релизы | — | todo |
+
 ## Ссылки
 
 - Отчёты-источники: `C:\aila\_research\reviews\2026-12-23\` (`neon-rev.md`, `carbon-rev.md`,
