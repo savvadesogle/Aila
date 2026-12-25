@@ -60,10 +60,123 @@ struct TransposeScalesBf16Kernel {
     }
 };
 
+// Transpose scales S[N, G] BF16 -> S_ab[G, N] F32 (oneDNN format_tag::ab {K/64, N}).
+// Passing F32 weight scales to oneDNN s8 x s4 avoids bf16->f32 conversion inside
+// the inner GEMM loop (~1.24x faster on DG2 A770!).
+struct TransposeScalesBf16ToF32Kernel {
+    const bf16* src;
+    float* dst;
+    int N;
+    int G;
+    void operator()(sycl::nd_item<2> it) const {
+        const int g = static_cast<int>(it.get_global_id(0));
+        const int n = static_cast<int>(it.get_global_id(1));
+        if (g >= G || n >= N) return;
+        dst[static_cast<size_t>(g) * N + n] = static_cast<float>(src[static_cast<size_t>(n) * G + g]);
+    }
+};
+
+// Dynamic per-token BF16 -> symmetric INT8 quantization (no FWHT).
+// Computes row_scale[m] = max_abs(row_m) / 127.0f for fused oneDNN binary_mul {M, 1} post-op.
+// Expects K % 8 == 0 and 16-byte aligned src.
+struct QuantBf16ToS8PerRowKernel {
+    const bf16* src;
+    int8_t* dst;
+    float* row_scales;
+    int M;
+    int K;
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lsize = static_cast<int>(it.get_local_range(0));
+        const int k8 = K >> 3;
+        const auto* row_in = reinterpret_cast<const sycl::vec<bf16, 8>*>(
+            src + static_cast<size_t>(m) * K);
+        auto* row_out = reinterpret_cast<sycl::vec<int8_t, 8>*>(
+            dst + static_cast<size_t>(m) * K);
+
+        float local_max = 0.0f;
+        for (int i = tid; i < k8; i += lsize) {
+            const sycl::vec<bf16, 8> v = row_in[i];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float a = sycl::fabs(static_cast<float>(v[j]));
+                if (a > local_max) local_max = a;
+            }
+        }
+        const float row_max = sycl::reduce_over_group(it.get_group(), local_max, sycl::maximum<float>{});
+        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (tid == 0) row_scales[m] = scale;
+
+        for (int i = tid; i < k8; i += lsize) {
+            const sycl::vec<bf16, 8> v = row_in[i];
+            sycl::vec<int8_t, 8> qv;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int q = static_cast<int>(sycl::rint(static_cast<float>(v[j]) * inv_scale));
+                if (q > 127) q = 127;
+                else if (q < -127) q = -127;
+                qv[j] = static_cast<int8_t>(q);
+            }
+            row_out[i] = qv;
+        }
+    }
+};
+
+// Dynamic per-group (G=64) BF16 -> symmetric INT8 quantization.
+// 4 lanes per group (16 elems/lane = 2 x vec<bf16,8>), zero SLM, zero barriers.
+struct QuantBf16ToS8PerGroup64Kernel {
+    const bf16* src;
+    int8_t* dst;
+    float* grp_scales;
+    int M;
+    int NG; // K / 64
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t gid = it.get_global_id(0);
+        const size_t group_idx = gid >> 2;
+        const size_t total_groups = static_cast<size_t>(M) * static_cast<size_t>(NG);
+        if (group_idx >= total_groups) return;
+        const int lane = static_cast<int>(gid & 3u);
+
+        const size_t base8 = (group_idx << 3) + static_cast<size_t>(lane) * 2u;
+        const auto* in8 = reinterpret_cast<const sycl::vec<bf16, 8>*>(src);
+        auto* out8 = reinterpret_cast<sycl::vec<int8_t, 8>*>(dst);
+        const sycl::vec<bf16, 8> v0 = in8[base8];
+        const sycl::vec<bf16, 8> v1 = in8[base8 + 1];
+
+        float lmax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            lmax = sycl::fmax(lmax, sycl::fabs(static_cast<float>(v0[j])));
+            lmax = sycl::fmax(lmax, sycl::fabs(static_cast<float>(v1[j])));
+        }
+        auto sg = it.get_sub_group();
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sg, lmax, 1u));
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sg, lmax, 2u));
+
+        const float scale = (lmax > 0.0f) ? (lmax / 127.0f) : 1.0f;
+        const float inv_scale = (lmax > 0.0f) ? (127.0f / lmax) : 0.0f;
+        if (lane == 0) grp_scales[group_idx] = scale;
+
+        sycl::vec<int8_t, 8> q0, q1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int a = static_cast<int>(sycl::rint(static_cast<float>(v0[j]) * inv_scale));
+            int b = static_cast<int>(sycl::rint(static_cast<float>(v1[j]) * inv_scale));
+            q0[j] = static_cast<int8_t>(a > 127 ? 127 : (a < -127 ? -127 : a));
+            q1[j] = static_cast<int8_t>(b > 127 ? 127 : (b < -127 ? -127 : b));
+        }
+        out8[base8] = q0;
+        out8[base8 + 1] = q1;
+    }
+};
+
 struct MatmulKey {
-    int M, N, K, G;
+    int M, N, K, G, mode;
     bool operator==(const MatmulKey& o) const noexcept {
-        return M == o.M && N == o.N && K == o.K && G == o.G;
+        return M == o.M && N == o.N && K == o.K && G == o.G && mode == o.mode;
     }
 };
 
@@ -73,6 +186,7 @@ struct MatmulKeyHash {
         h ^= std::hash<int>{}(k.N) + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= std::hash<int>{}(k.K) + 0x9e3779b9u + (h << 6) + (h >> 2);
         h ^= std::hash<int>{}(k.G) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.mode) + 0x9e3779b9u + (h << 6) + (h >> 2);
         return h;
     }
 };
@@ -93,9 +207,14 @@ struct DeviceState {
     size_t s_ab_cap = 0;
     uint8_t* dnnl_scratch = nullptr;
     size_t dnnl_scratch_cap = 0;
+    int8_t* src_s8_scratch = nullptr;
+    size_t src_s8_cap = 0;
+    float* src_scale_scratch = nullptr;
+    size_t src_scale_cap = 0;
     // Cached pre-transposed BF16 scale tables [G, N] keyed by immutable weight
-    // scale pointer (~148 MiB total for 30 layers of 30B INT4Sym).
+    // scale pointer (BF16 mode) or F32 scale tables [G, N] (W4A8 mode).
     std::unordered_map<const void*, bf16*> scale_cache;
+    std::unordered_map<const void*, float*> scale_cache_f32;
     std::unordered_map<MatmulKey, CachedMatmul, MatmulKeyHash> cache;
 
     explicit DeviceState(sycl::queue queue)
@@ -105,12 +224,18 @@ struct DeviceState {
 
     ~DeviceState() {
         try {
-            if (w_s4_scratch || s_ab_scratch || dnnl_scratch || !scale_cache.empty()) q.wait();
+            if (w_s4_scratch || s_ab_scratch || dnnl_scratch || src_s8_scratch ||
+                src_scale_scratch || !scale_cache.empty() || !scale_cache_f32.empty()) {
+                q.wait();
+            }
         } catch (...) {}
         if (w_s4_scratch) sycl::free(w_s4_scratch, q);
         if (s_ab_scratch) sycl::free(s_ab_scratch, q);
         if (dnnl_scratch) sycl::free(dnnl_scratch, q);
+        if (src_s8_scratch) sycl::free(src_s8_scratch, q);
+        if (src_scale_scratch) sycl::free(src_scale_scratch, q);
         for (auto& kv : scale_cache) sycl::free(kv.second, q);
+        for (auto& kv : scale_cache_f32) sycl::free(kv.second, q);
     }
 
     bf16* get_or_transpose_scales(const void* src_ptr, int N, int G) {
@@ -127,8 +252,24 @@ struct DeviceState {
         return dst;
     }
 
-    void ensure_scratch(size_t w_bytes, size_t s_elems, size_t sp_bytes = 0) {
-        if (w_bytes <= w_s4_cap && s_elems <= s_ab_cap && sp_bytes <= dnnl_scratch_cap) return;
+    float* get_or_transpose_scales_f32(const void* src_ptr, int N, int G) {
+        auto it = scale_cache_f32.find(src_ptr);
+        if (it != scale_cache_f32.end()) return it->second;
+        const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
+        float* dst = sycl::aligned_alloc_device<float>(64, s_elems, q);
+        const size_t gg = static_cast<size_t>((G + 15) / 16) * 16;
+        const size_t nn = static_cast<size_t>((N + 15) / 16) * 16;
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(gg, nn), sycl::range<2>(16, 16)),
+                       TransposeScalesBf16ToF32Kernel{
+                           reinterpret_cast<const bf16*>(src_ptr), dst, N, G});
+        scale_cache_f32.emplace(src_ptr, dst);
+        return dst;
+    }
+
+    void ensure_scratch(size_t w_bytes, size_t s_elems, size_t sp_bytes = 0,
+                        size_t s8_bytes = 0, size_t ss_elems = 0) {
+        if (w_bytes <= w_s4_cap && s_elems <= s_ab_cap && sp_bytes <= dnnl_scratch_cap &&
+            s8_bytes <= src_s8_cap && ss_elems <= src_scale_cap) return;
         // Never free USM scratch while async Repack/Transpose/matmul kernels
         // submitted earlier on this queue may still reference it (causes WDDM
         // GPU page fault / TDR / display reset).
@@ -154,19 +295,47 @@ struct DeviceState {
             dnnl_scratch = sycl::aligned_alloc_device<uint8_t>(64, sp_bytes, q);
             dnnl_scratch_cap = sp_bytes;
         }
+        if (s8_bytes > src_s8_cap) {
+            if (src_s8_scratch) sycl::free(src_s8_scratch, q);
+            src_s8_scratch = nullptr;
+            src_s8_cap = 0;
+            src_s8_scratch = sycl::aligned_alloc_device<int8_t>(64, s8_bytes, q);
+            src_s8_cap = s8_bytes;
+        }
+        if (ss_elems > src_scale_cap) {
+            if (src_scale_scratch) sycl::free(src_scale_scratch, q);
+            src_scale_scratch = nullptr;
+            src_scale_cap = 0;
+            src_scale_scratch = sycl::aligned_alloc_device<float>(64, ss_elems, q);
+            src_scale_cap = ss_elems;
+        }
     }
 
-    CachedMatmul& get_matmul(int M, int N, int K, int G) {
-        const MatmulKey key{M, N, K, G};
+    CachedMatmul& get_matmul(int M, int N, int K, int G, int mode) {
+        const MatmulKey key{M, N, K, G, mode};
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
-        auto src_md = dnnl::memory::desc({M, K}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
+        const auto src_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::s8;
+        auto src_md = dnnl::memory::desc({M, K}, src_dt, dnnl::memory::format_tag::ab);
         auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
         auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
         dnnl::primitive_attr attr;
         attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::bf16);
-        attr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
+        if (mode == 0) {
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::bf16);
+            attr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
+        } else if (mode == 1) {
+            // Fast W4A8: f32 weight scales + no src scales inside inner loop + fused {M,1} binary_mul!
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::f32);
+            auto rs_md = dnnl::memory::desc({M, 1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+            dnnl::post_ops po;
+            po.append_binary(dnnl::algorithm::binary_mul, rs_md);
+            attr.set_post_ops(po);
+        } else {
+            // Per-group (G=64) W4A8: f32 weight + f32 src scales.
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::f32);
+            attr.set_scales(DNNL_ARG_SRC, (1 << 0) | (1 << 1), {1, G}, dnnl::memory::data_type::f32);
+        }
         auto pd = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
         CachedMatmul entry{dnnl::matmul(pd), pd.scratchpad_desc()};
         return cache.emplace(key, std::move(entry)).first->second;
@@ -206,6 +375,14 @@ bool onednn_int4sym_prefill_enabled() noexcept {
 bool onednn_s4_inplace_enabled() noexcept {
     static const bool s_en = aila::env::read_flag("AILA_MUSE_ONEDNN_S4_INPLACE", true);
     return onednn_int4sym_prefill_enabled() && s_en;
+}
+
+int onednn_w4a8_mode() noexcept {
+    static const int s_mode = []() {
+        const int v = aila::env::read_int_raw("AILA_MUSE_ONEDNN_W4A8", 0);
+        return (v >= 0 && v <= 3) ? v : 0;
+    }();
+    return onednn_int4sym_prefill_enabled() ? s_mode : 0;
 }
 
 bool repack_aurex_to_onednn_s4_inplace(
@@ -268,18 +445,32 @@ bool try_onednn_int4sym_prefill(
     const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
     if ((w_bytes & 3u) != 0) return false;
 
+    int mode = onednn_w4a8_mode();
+    if (mode == 3) {
+        // Hybrid: per-token on normalized hidden-dim inputs (qkv/gate/mlp_gu),
+        // per-group64 on post-attn / SwiGLU outputs (o_proj/mlp_down).
+        mode = (K == 6656) ? 1 : 2;
+    }
+    if (mode != 0 && (reinterpret_cast<std::uintptr_t>(in_bf16.data()) & 15u) != 0) {
+        mode = 0; // vec<bf16,8> quant requires 16B alignment
+    }
+    const size_t s8_bytes = (mode != 0) ? (static_cast<size_t>(M) * static_cast<size_t>(K)) : 0u;
+    const size_t ss_elems = (mode == 1) ? static_cast<size_t>(M)
+                          : (mode == 2) ? (static_cast<size_t>(M) * static_cast<size_t>(G))
+                                        : 0u;
+
     auto& st = get_state(ctx);
     std::lock_guard<std::mutex> slk(st.mu);
-    auto& entry = st.get_matmul(M, N, K, group_size);
+    auto& entry = st.get_matmul(M, N, K, group_size, mode);
     const size_t sp_bytes = entry.sp_desc.get_size();
-    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, s_elems, sp_bytes);
+    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, s_elems, sp_bytes, s8_bytes, ss_elems);
     auto& q = ctx.queue();
 
     static const bool s_prof = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
     using ProfClock = std::chrono::steady_clock;
-    static double s_repack_ms = 0.0, s_trans_ms = 0.0, s_mm_ms = 0.0;
+    static double s_repack_ms = 0.0, s_trans_ms = 0.0, s_quant_ms = 0.0, s_mm_ms = 0.0;
     static int s_calls = 0;
-    ProfClock::time_point t0, t1, t2, t3;
+    ProfClock::time_point t0, t1, t2, t2q, t3;
     if (s_prof) { q.wait(); t0 = ProfClock::now(); }
 
     // 1. Repack Aurex INT4Sym -> oneDNN s4 (skipped completely when already s4_ba!).
@@ -309,46 +500,82 @@ bool try_onednn_int4sym_prefill(
     }
     if (s_prof) { q.wait(); t1 = ProfClock::now(); }
 
-    // 2. Cached pre-transposed scales [N, G] -> [G, N] BF16 (oneDNN ab).
-    bf16* scales_ab_ptr = st.get_or_transpose_scales(scales_bf16.data(), N, G);
+    // 2. Cached pre-transposed scales [N, G] -> [G, N] (BF16 for mode 0, F32 for W4A8).
+    bf16* scales_ab_bf16 = nullptr;
+    float* scales_ab_f32 = nullptr;
+    if (mode == 0) {
+        scales_ab_bf16 = st.get_or_transpose_scales(scales_bf16.data(), N, G);
+    } else {
+        scales_ab_f32 = st.get_or_transpose_scales_f32(scales_bf16.data(), N, G);
+    }
     if (s_prof) { q.wait(); t2 = ProfClock::now(); }
 
-    // 3. Execute native oneDNN bf16 x s4 g64 matmul on the same in-order SYCL stream.
-    auto src_md = dnnl::memory::desc({M, K}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
+    // 2b. Optional dynamic BF16 -> INT8 activation quantization (W4A8 modes).
+    if (mode == 1) {
+        const size_t wg = 256;
+        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                       QuantBf16ToS8PerRowKernel{
+                           reinterpret_cast<const bf16*>(in_bf16.data()),
+                           st.src_s8_scratch,
+                           st.src_scale_scratch,
+                           M, K});
+    } else if (mode == 2) {
+        const size_t total_lanes = static_cast<size_t>(M) * static_cast<size_t>(G) * 4u;
+        const size_t wg = 256;
+        const size_t g1 = ((total_lanes + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(g1, wg),
+                       QuantBf16ToS8PerGroup64Kernel{
+                           reinterpret_cast<const bf16*>(in_bf16.data()),
+                           st.src_s8_scratch,
+                           st.src_scale_scratch,
+                           M, G});
+    }
+    if (s_prof) { q.wait(); t2q = ProfClock::now(); }
+
+    // 3. Execute native oneDNN matmul on the same in-order SYCL stream.
+    const auto src_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::s8;
+    const auto wsc_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::f32;
+    auto src_md = dnnl::memory::desc({M, K}, src_dt, dnnl::memory::format_tag::ab);
     auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
     auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-    auto ws_md  = dnnl::memory::desc({G, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-    dnnl::memory sm(src_md, st.eng, const_cast<void*>(in_bf16.data()));
+    auto ws_md  = dnnl::memory::desc({G, N}, wsc_dt, dnnl::memory::format_tag::ab);
+    dnnl::memory sm(src_md, st.eng, (mode == 0) ? const_cast<void*>(in_bf16.data()) : static_cast<void*>(st.src_s8_scratch));
     dnnl::memory wm(wei_md, st.eng, wei_ptr);
     dnnl::memory dm(dst_md, st.eng, out_bf16.data());
-    dnnl::memory wsm(ws_md, st.eng, scales_ab_ptr);
-    if (sp_bytes > 0) {
-        dnnl::memory spm(entry.sp_desc, st.eng, st.dnnl_scratch);
-        entry.mm.execute(st.strm, {
-            {DNNL_ARG_SRC, sm},
-            {DNNL_ARG_WEIGHTS, wm},
-            {DNNL_ARG_DST, dm},
-            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm},
-            {DNNL_ARG_SCRATCHPAD, spm}
-        });
-    } else {
-        entry.mm.execute(st.strm, {
-            {DNNL_ARG_SRC, sm},
-            {DNNL_ARG_WEIGHTS, wm},
-            {DNNL_ARG_DST, dm},
-            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
-        });
+    dnnl::memory wsm(ws_md, st.eng, (mode == 0) ? static_cast<void*>(scales_ab_bf16) : static_cast<void*>(scales_ab_f32));
+
+    std::unordered_map<int, dnnl::memory> args = {
+        {DNNL_ARG_SRC, sm},
+        {DNNL_ARG_WEIGHTS, wm},
+        {DNNL_ARG_DST, dm},
+        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
+    };
+    if (mode == 1) {
+        auto rs_md = dnnl::memory::desc({M, 1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+        args.emplace(DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1,
+                     dnnl::memory(rs_md, st.eng, st.src_scale_scratch));
+    } else if (mode == 2) {
+        auto ss_md = dnnl::memory::desc({M, G}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+        args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC,
+                     dnnl::memory(ss_md, st.eng, st.src_scale_scratch));
     }
+    if (sp_bytes > 0) {
+        args.emplace(DNNL_ARG_SCRATCHPAD, dnnl::memory(entry.sp_desc, st.eng, st.dnnl_scratch));
+    }
+    entry.mm.execute(st.strm, args);
+
     if (s_prof) {
         q.wait(); t3 = ProfClock::now();
         s_repack_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         s_trans_ms  += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        s_mm_ms     += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        s_quant_ms  += std::chrono::duration<double, std::milli>(t2q - t2).count();
+        s_mm_ms     += std::chrono::duration<double, std::milli>(t3 - t2q).count();
         if (++s_calls % 260 == 0) {
-            std::fprintf(stderr, "[OneDnnProf] calls=%d repack=%.2fms transpose=%.2fms matmul=%.2fms sum=%.2fms\n",
-                         s_calls, s_repack_ms, s_trans_ms, s_mm_ms, s_repack_ms + s_trans_ms + s_mm_ms);
+            std::fprintf(stderr, "[OneDnnProf] mode=%d calls=%d repack=%.2fms trans=%.2fms quant=%.2fms matmul=%.2fms sum=%.2fms\n",
+                         mode, s_calls, s_repack_ms, s_trans_ms, s_quant_ms, s_mm_ms,
+                         s_repack_ms + s_trans_ms + s_quant_ms + s_mm_ms);
             std::fflush(stderr);
-            s_repack_ms = s_trans_ms = s_mm_ms = 0.0;
+            s_repack_ms = s_trans_ms = s_quant_ms = s_mm_ms = 0.0;
         }
     }
     return true;
@@ -362,6 +589,7 @@ namespace aila::muse {
 
 bool onednn_int4sym_prefill_enabled() noexcept { return false; }
 bool onednn_s4_inplace_enabled() noexcept { return false; }
+int onednn_w4a8_mode() noexcept { return 0; }
 bool repack_aurex_to_onednn_s4_inplace(Context&, Tensor&, int, int) { return false; }
 
 bool try_onednn_int4sym_prefill(

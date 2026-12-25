@@ -33,4 +33,8 @@ bool try_onednn_int4sym_prefill(
 
 bool onednn_int4sym_prefill_enabled() noexcept;
 
+// 0 = bf16 x s4 g64 (default), 1 = s8 x s4 g64 per-token + binary_mul post-op,
+// 2 = s8 x s4 g64 per-group64, 3 = hybrid (ptok for K==6656, pgrp64 otherwise).
+int onednn_w4a8_mode() noexcept;
+
 } // namespace aila::muse

@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — C6-1..C6-2b закрыты: **prefill `p=3400` `4.63→2.21 s (2.10×)`, `p=5100` `4.94→2.30 s (2.15×)`, чистый prefill `3.95→1.53 s (2.58×, ~1297 tok/s)`, `EAL=4.206`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — `C6-3..C6-2e` и **`C7-1` (`oneDNN W4A8` prefill)** закрыты: **`7K+16t` `4.866 → 4.336 → 3.923/3.97 s` (`2,139 tok/s` чистый prefill!), `EAL=4.103 / 4.019`, `0 Event 4101`!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b682c80` (+ docs sync) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `1727a64` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C7-1` (поверх `51f3771`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@b682c80 ↔ Aurex@1727a64`** — всегда указывать оба sha.
+Пара **`Aila@C7-1 ↔ Aurex@f8f07aa`** — всегда указывать оба sha. Сборка на `2× Intel Xeon E5-2699 v3` (36C/72T, 128 GB): использовать **`-j 32`**.
 
 ### КРИТИЧЕСКАЯ ПОПРАВКА по маппингу GPU (25.12, `sycl-ls` + `Win32_VideoController` + скриншот Task Manager)
 
@@ -36,6 +36,19 @@
 | **C6-2c** | `9b264fe` | `MuseAttnPrefillGqa16Xmx4RowKernel`: `4` строки × `2` `d_half` (`kWg=8`, `12 KB SLM`, K/V fetch параллельно; `AILA_MUSE_XMX_PREFILL_4ROW=1`) | `2.42 s` | `2.20 s` (`2.10×`) | `2.25 s` (`2.20×`) |
 | **C6-2d** | `27b2c0c` | `MuseAttnPrefillGqa16Xmx32KeyKernel`: `32` ключа/шаг, pre-packed VNNI `B_v` в `24 KB SLM` (`192` vs `384` барьеров на 2K; `AILA_MUSE_XMX_PREFILL_32KEY=1`) | **`2.32 s`** | **`2.11 s` (`2.19×`)** | **`2.16 s` (`2.29×`)** |
 | **C6-1d** | `c61d` | фикс `auto micro_chunk` (`<=3072→512`, `<=12288→1024`, `>12288→1536`): старый `3072/4096` нарушал `window+rows<=4096` и выкидывал sliding-слои из XMX! | — | `7K: 5.70→5.11 s` (`1877 tok/s`) | `14K: 6.60→6.03 s` (`1567 tok/s`) |
+| **C6-3** | `a317ed6` | opt-in INT8 global KV для 13 NoPE-слоёв (`AILA_MUSE_GLOBAL_KV_INT8=0` default): KV `572.0→370.5 MiB` (`−35.2%`), `EAL=3.881` | — | `7K+64t`: `20.44` vs `23.15` (`int8→bf16` ALU) | `14K+64t`: `17.62` vs `21.88` |
+| **C6-4a** | `c682539` | fused prefill norms (`AILA_MUSE_FUSED_PREFILL_NORM=1`, 6→2 ядра/слой) | — | `norm 29.74→17.11 ms` | `7K+16t`: `4.866→4.788 s` |
+| **C6-4b** | `8dffd44` | fused prefill `attn_prep` (`AILA_MUSE_FUSED_PREFILL_PREP=1`, 6→1 ядро/слой) | — | `attn_prep 12.52→5.80 ms` | `7K+16t`: `4.788→4.727 s` |
+| **C6-5** | `f081282` + `Aurex f8f07aa` | one-shot in-place `oneDNN s4 format_tag::ba` repack при загрузке (`AILA_MUSE_ONEDNN_S4_INPLACE=1`, −133 MiB/GPU, `29 GB/chunk` repack убран) | **`2.08 s`** (`1.45×`) | **`1.88 s`** (`2.46×`) / `7K: 4.378 s` | **`1.92 s`** (`2.57×`) / `14K: 5.61 s` |
+| **C6-2e** | `51f3771` | `SingleP=true` в `32-key` XMX prefill attn (`AILA_MUSE_XMX_SINGLE_P=1`, 32→16 `P·V dpas` + `exp2`) | — | `attn_sdpa 142.67→135.52 ms` | `7K+16t`: `4.336 s`, **`EAL=4.103`** |
+| **C7-1** | *(current)* | opt-in **`oneDNN 3.11.4 s8×s4 g64`** prefill (`AILA_MUSE_ONEDNN_W4A8`, `default=0`): `f32` weight scales + fused `binary_mul {M,1}` post-op (`mode=1 ptok`, `2 pgrp64`, `3 hybrid`) | — | `mode=1`: **`3.923 s`** (`428.86 ms/chunk`, `2,139 t/s`), `EAL=3.873` | `mode=3 hybrid`: **`3.97 s`** (`436.10 ms/chunk`), **`EAL=4.019`** |
+
+- **Прорыв `C7-1` (`oneDNN 3.11.4`, `probe2/3/4` на `level_zero:0`, `M=1024, N=39936, K=6656`):**
+  - `bf16×s4 g64` (`bf16` scales): `4.630 ms` (`117.6 TOP/s`);
+  - `s8×s4 g64 pgrp64` (`bf16` vs `f32` scales): `4.121 → 3.751 ms` (`145.1 TOP/s`);
+  - **`s8×s4 g64` `no src_scales + binary_mul {M,1}` (`f32` scales)**: **`2.958 ms` (`184.0 TOP/s`, `1.57×`!)** (`mlp_down 1.868 ms / 145.7 TOP/s`, `qkv 0.403 ms`, `gate 0.356 ms`, `o_proj 0.366 ms`); `per-channel` — `2.585 ms` (`210.6 TOP/s`).
+  - На реальной 30B `mlp_gu` упал **`171.83 → 126.81 ms` (`−45.0 ms`, `1.36×`)**, `mlp_down` **`84.32 → 71.53 ms` (`−12.8 ms`)**; `qkv_gate`/`o_proj` теряют `~12–13` / `~5–7 ms` на двойном `Quant` общего `buf_.normed` и `unordered_map` per-call (цель **`C7-2`**).
+- **Анализ `urakozz` 20K prefill (`B70`):** `18,911 tok/s` — это `2× B70 TP` на **MoE** `Qwen4-35B-A3B` (~3B active); на плотной **Glimmer 30B** (`1× B70`): `~1,954 t/s` (BF16) / `~3,858 t/s` (W4A8). Наш `PP=2 A770` уже на `~2,139 tok/s` (`7K`) — следующий рычаг **`C7-2`** (убрать двойной `Quant` + `unordered_map` + native `s8×s8` `dpas` в `C6-3` для 32K–256K).
 
 - **Профиль Stage 0 (`rows=512, pos=3131`, 30 слоёв, `C6-2d`):** `sum=339.79 ms/chunk` (`attn_sdpa 109.55→89.65→78.54→` **`67.03 ms`**, `stage=[30,52)` `67.86→59.13→` **`50.66 ms`**, `mlp_gu 114.42`, `mlp_down 64.05`, `qkv_gate 41.51`, `o_proj 22.15`, `norm 20.82`, `attn_prep 9.79`).
 - **Live chat (`C6-2d` + `oneDNN=1` + `DFlash-2 Q5` + `INT4Sym lm_head`, `(0,1)`):** `math 82.44` (`len=1037`), `code 44.52`, `ru_free 34.61`, `tmpl_r1 63.14` (`len=1462`), `tmpl_r2 79.91` (`len=1462`), **`EAL=4.019`**, `PpTests EXIT=0`, **`0 Event 4101`**.
