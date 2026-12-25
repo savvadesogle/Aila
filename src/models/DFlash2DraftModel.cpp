@@ -2245,6 +2245,18 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(raw_w.data()), out_dim, in_dim, aurex::DType::BF16);
+                static const bool s_l0_bf16_gemm =
+                    aila::env::read_flag("AILA_DFLASH2_L0_BF16_GEMM", true);
+                if (s_l0_bf16_gemm && rows >= 5 && rows <= 64 &&
+                    (out_dim % 64 == 0) && (in_dim % 64 == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(in_ptr) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(raw_w.data()) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(out_ptr) & 15u) == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemm_bf16_nt_l0(actx, cl, x_v, w_v, y_v);
+                    return;
+                }
                 for (int off = 0; off < rows; off += 4) {
                     const int chunk = std::min(4, rows - off);
                     const auto x_v = (chunk == 1)
