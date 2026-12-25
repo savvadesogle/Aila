@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ops {
 namespace {
@@ -655,6 +656,7 @@ struct GlobalInt8PrefillXmx32KeyKernel {
     int num_heads;
     int num_kv_heads;
     int cache_rows;
+    int window;
     float scale_log2e;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -682,8 +684,13 @@ struct GlobalInt8PrefillXmx32KeyKernel {
         const int h0 = g_idx * kGTile;
         const int kv_h = h0 / 16;
 
+        const int win_lo = (window > 0 && (start_pos + row0) - window + 1 > 0)
+                               ? ((start_pos + row0) - window + 1) : 0;
         const int win_hi = start_pos + row_last;
-        const int my_hi = row_valid ? (start_pos + my_row) : (start_pos + row0);
+        const int my_abs_q = row_valid ? (start_pos + my_row) : (start_pos + row0);
+        const int my_lo = (window > 0 && my_abs_q - window + 1 > 0)
+                              ? (my_abs_q - window + 1) : 0;
+        const int my_hi = my_abs_q;
 
         esimd::simd<bf16, kAElems> Q_reg[4];
         if (row_valid) {
@@ -713,7 +720,7 @@ struct GlobalInt8PrefillXmx32KeyKernel {
         const float* vs_head = V_sc + kv_sc_base;
         const esimd::simd<int, 16> iota16(0, 1);
 
-        for (int t0 = 0; t0 <= win_hi; t0 += 32) {
+        for (int t0 = win_lo; t0 <= win_hi; t0 += 32) {
             const int tile_valid = (win_hi + 1 - t0) < 32 ? (win_hi + 1 - t0) : 32;
 
             // Phase 0: threads 0..3 load INT8 K + dequant to BF16 + transpose;
@@ -832,9 +839,11 @@ struct GlobalInt8PrefillXmx32KeyKernel {
                     esimd::slm_block_load<float, kAccElems>(s0_base + 768u) +
                     esimd::slm_block_load<float, kAccElems>(s1_base + 768u);
 
-                const esimd::simd_mask<16> inv0 = (iota16 + t0) > my_hi;
-                const esimd::simd_mask<16> inv1 = (iota16 + (t0 + 16)) > my_hi;
-                const bool full_valid = (t0 + 31 <= my_hi);
+                const esimd::simd<int, 16> k0 = iota16 + t0;
+                const esimd::simd<int, 16> k1 = iota16 + (t0 + 16);
+                const esimd::simd_mask<16> inv0 = (k0 < my_lo) | (k0 > my_hi);
+                const esimd::simd_mask<16> inv1 = (k1 < my_lo) | (k1 > my_hi);
+                const bool full_valid = (t0 >= my_lo) && (t0 + 31 <= my_hi);
 
                 esimd::simd<bf16, kAElems> P_hi0, P_lo0, P_hi1, P_lo1;
 #pragma unroll
@@ -947,6 +956,7 @@ struct GlobalInt8PrefillXmxI8DpasKernel {
     int num_heads;
     int num_kv_heads;
     int cache_rows;
+    int window;
     float scale_log2e;
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
@@ -974,8 +984,13 @@ struct GlobalInt8PrefillXmxI8DpasKernel {
         const int h0 = g_idx * kGTile;
         const int kv_h = h0 / 16;
 
+        const int win_lo = (window > 0 && (start_pos + row0) - window + 1 > 0)
+                               ? ((start_pos + row0) - window + 1) : 0;
         const int win_hi = start_pos + row_last;
-        const int my_hi = row_valid ? (start_pos + my_row) : (start_pos + row0);
+        const int my_abs_q = row_valid ? (start_pos + my_row) : (start_pos + row0);
+        const int my_lo = (window > 0 && my_abs_q - window + 1 > 0)
+                              ? (my_abs_q - window + 1) : 0;
+        const int my_hi = my_abs_q;
 
         // Quantize Q[my_row, h0..h0+7, d_base..d_base+63] once into 2 x K=32 s8 tiles.
         esimd::simd<int8_t, 256> Q_i8[2];
@@ -1012,7 +1027,7 @@ struct GlobalInt8PrefillXmxI8DpasKernel {
         const float* vs_head = V_sc + kv_sc_base;
         const esimd::simd<int, 16> iota16(0, 1);
 
-        for (int t0 = 0; t0 <= win_hi; t0 += 32) {
+        for (int t0 = win_lo; t0 <= win_hi; t0 += 32) {
             const int tile_valid = (win_hi + 1 - t0) < 32 ? (win_hi + 1 - t0) : 32;
 
             // Cooperative load of 32 K/V float scales into SLM (128 B each).
@@ -1119,7 +1134,7 @@ struct GlobalInt8PrefillXmxI8DpasKernel {
             esimd::barrier();
 
             // Phase 1: Q * K^T via native s8 x s8 dpas (K=32, only 2 dpas per 8-key tile!).
-            const bool tile_active = row_valid && (t0 <= my_hi);
+            const bool tile_active = row_valid && (t0 + 31 >= my_lo) && (t0 <= my_hi);
             if (tile_active) {
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
@@ -1166,9 +1181,11 @@ struct GlobalInt8PrefillXmxI8DpasKernel {
                     esimd::slm_block_load<float, kAccElems>(s0_base + 768u) +
                     esimd::slm_block_load<float, kAccElems>(s1_base + 768u);
 
-                const esimd::simd_mask<16> inv0 = (iota16 + t0) > my_hi;
-                const esimd::simd_mask<16> inv1 = (iota16 + (t0 + 16)) > my_hi;
-                const bool full_valid = (t0 + 31 <= my_hi);
+                const esimd::simd<int, 16> k0 = iota16 + t0;
+                const esimd::simd<int, 16> k1 = iota16 + (t0 + 16);
+                const esimd::simd_mask<16> inv0 = (k0 < my_lo) | (k0 > my_hi);
+                const esimd::simd_mask<16> inv1 = (k1 < my_lo) | (k1 > my_hi);
+                const bool full_valid = (t0 >= my_lo) && (t0 + 31 <= my_hi);
 
                 esimd::simd<uint8_t, 256> P_u8;
                 esimd::simd<float, kGTile> p_deq(0.0f);
@@ -1360,13 +1377,13 @@ bool attention_prefill_global_int8_xmx_d128(
                 sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
                 GlobalInt8PrefillXmxI8DpasKernel<true>{q_ptr, k_i8, v_i8, k_scale, v_scale,
                                                       gate_ptr, out_ptr, rows, start_pos,
-                                                      num_heads, num_kv_heads, cache_rows, scale_log2e});
+                                                      num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
         } else {
             q.parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
                 GlobalInt8PrefillXmxI8DpasKernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
                                                        gate_ptr, out_ptr, rows, start_pos,
-                                                       num_heads, num_kv_heads, cache_rows, scale_log2e});
+                                                       num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
         }
         return true;
     }
@@ -1375,13 +1392,187 @@ bool attention_prefill_global_int8_xmx_d128(
             sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
             GlobalInt8PrefillXmx32KeyKernel<true>{q_ptr, k_i8, v_i8, k_scale, v_scale,
                                                   gate_ptr, out_ptr, rows, start_pos,
-                                                  num_heads, num_kv_heads, cache_rows, scale_log2e});
+                                                  num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
     } else {
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
             GlobalInt8PrefillXmx32KeyKernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
                                                    gate_ptr, out_ptr, rows, start_pos,
-                                                   num_heads, num_kv_heads, cache_rows, scale_log2e});
+                                                   num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
+    }
+    return true;
+}
+
+namespace {
+template <bool Pow2Ring>
+struct PackRingBf16ToInt8SliceKernel {
+    const bf16* k_ring;
+    const bf16* v_ring;
+    int8_t* k_i8;
+    int8_t* v_i8;
+    float* k_sc;
+    float* v_sc;
+    int win_lo;
+    int vis_len;
+    int ring_rows;
+    int num_kv_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gid = static_cast<int>(item.get_group(0));
+        const int i = gid / num_kv_heads;
+        const int kv_h = gid - i * num_kv_heads;
+        const int abs_k = win_lo + i;
+        const int slot = Pow2Ring ? (abs_k & (ring_rows - 1)) : (abs_k % ring_rows);
+        const int d_base = lane * 8;
+
+        const size_t src_off = (static_cast<size_t>(kv_h) * static_cast<size_t>(ring_rows) +
+                                static_cast<size_t>(slot)) * kD + d_base;
+        const size_t sc_off = static_cast<size_t>(kv_h) * static_cast<size_t>(vis_len) +
+                              static_cast<size_t>(i);
+        const size_t dst_off = sc_off * kD + d_base;
+
+        const auto kv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(k_ring + src_off);
+        const auto vv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(v_ring + src_off);
+        float kf[8], vf[8];
+        float kamax = 0.0f, vamax = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            kf[e] = static_cast<float>(kv[e]);
+            vf[e] = static_cast<float>(vv[e]);
+            kamax = sycl::fmax(kamax, sycl::fabs(kf[e]));
+            vamax = sycl::fmax(vamax, sycl::fabs(vf[e]));
+        }
+        kamax = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>{});
+        vamax = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>{});
+        const float ks = (kamax > 0.0f) ? (kamax * (1.0f / 127.0f)) : 1.0f;
+        const float vs = (vamax > 0.0f) ? (vamax * (1.0f / 127.0f)) : 1.0f;
+        const float kinv = 1.0f / ks;
+        const float vinv = 1.0f / vs;
+
+        sycl::vec<int8_t, 8> kq, vq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            kq[e] = quant_sym_i8(kf[e], kinv);
+            vq[e] = quant_sym_i8(vf[e], vinv);
+        }
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(k_i8 + dst_off) = kq;
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(v_i8 + dst_off) = vq;
+        if (lane == 0) {
+            k_sc[sc_off] = ks;
+            v_sc[sc_off] = vs;
+        }
+    }
+};
+
+struct RingInt8Scratch {
+    sycl::queue q;
+    int8_t* k_i8 = nullptr;
+    int8_t* v_i8 = nullptr;
+    float* k_sc = nullptr;
+    float* v_sc = nullptr;
+    size_t cap_rows_h = 0;
+
+    explicit RingInt8Scratch(sycl::queue queue) : q(std::move(queue)) {}
+    ~RingInt8Scratch() {
+        try { if (k_i8) q.wait(); } catch (...) {}
+        if (k_i8) sycl::free(k_i8, q);
+        if (v_i8) sycl::free(v_i8, q);
+        if (k_sc) sycl::free(k_sc, q);
+        if (v_sc) sycl::free(v_sc, q);
+    }
+    void ensure(size_t rows_h) {
+        if (rows_h <= cap_rows_h) return;
+        if (k_i8) {
+            q.wait();
+            sycl::free(k_i8, q);
+            sycl::free(v_i8, q);
+            sycl::free(k_sc, q);
+            sycl::free(v_sc, q);
+        }
+        k_i8 = sycl::aligned_alloc_device<int8_t>(64, rows_h * kD, q);
+        v_i8 = sycl::aligned_alloc_device<int8_t>(64, rows_h * kD, q);
+        k_sc = sycl::aligned_alloc_device<float>(64, rows_h, q);
+        v_sc = sycl::aligned_alloc_device<float>(64, rows_h, q);
+        cap_rows_h = rows_h;
+    }
+};
+
+RingInt8Scratch& get_ring_int8_scratch(sycl::queue& q) {
+    static std::mutex mu;
+    static std::vector<std::unique_ptr<RingInt8Scratch>> list;
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& p : list) {
+        if (p->q == q) return *p;
+    }
+    list.push_back(std::make_unique<RingInt8Scratch>(q));
+    return *list.back();
+}
+} // namespace
+
+bool attention_prefill_ring_int8_xmx_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_ring_bf16,
+    const bf16* v_ring_bf16,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int ring_rows,
+    int window) {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_RING_PREFILL_INT8", false);
+    if (!s_en || !q_ptr || !k_ring_bf16 || !v_ring_bf16 || !out_ptr) return false;
+    if (rows < 64 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
+    if (ring_rows <= 0 || window <= 0 || start_pos < 0 || window + rows > ring_rows) return false;
+    if (((reinterpret_cast<std::uintptr_t>(q_ptr) |
+          reinterpret_cast<std::uintptr_t>(k_ring_bf16) |
+          reinterpret_cast<std::uintptr_t>(v_ring_bf16) |
+          reinterpret_cast<std::uintptr_t>(out_ptr) |
+          reinterpret_cast<std::uintptr_t>(gate_ptr)) & 15u) != 0) {
+        return false;
+    }
+    const int win_lo = (start_pos - window + 1 > 0) ? (start_pos - window + 1) : 0;
+    const int win_hi = start_pos + rows - 1;
+    const int vis_len = win_hi - win_lo + 1;
+    const size_t need = static_cast<size_t>(vis_len) * static_cast<size_t>(num_kv_heads);
+
+    auto& sc = get_ring_int8_scratch(q);
+    sc.ensure(need);
+
+    const bool pow2 = ((ring_rows & (ring_rows - 1)) == 0);
+    if (pow2) {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(need * 16u), sycl::range<1>(16u)),
+            PackRingBf16ToInt8SliceKernel<true>{k_ring_bf16, v_ring_bf16, sc.k_i8, sc.v_i8,
+                                                sc.k_sc, sc.v_sc, win_lo, vis_len, ring_rows, num_kv_heads});
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(need * 16u), sycl::range<1>(16u)),
+            PackRingBf16ToInt8SliceKernel<false>{k_ring_bf16, v_ring_bf16, sc.k_i8, sc.v_i8,
+                                                 sc.k_sc, sc.v_sc, win_lo, vis_len, ring_rows, num_kv_heads});
+    }
+
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+    const int groups_per_row = num_heads / 8;
+    const int row_groups = (rows + 3) / 4;
+    const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
+    const int rel_start = start_pos - win_lo;
+    if (gate_ptr) {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
+            GlobalInt8PrefillXmxI8DpasKernel<true>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                  gate_ptr, out_ptr, rows, rel_start,
+                                                  num_heads, num_kv_heads, vis_len, window, scale_log2e});
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
+            GlobalInt8PrefillXmxI8DpasKernel<false>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                   gate_ptr, out_ptr, rows, rel_start,
+                                                   num_heads, num_kv_heads, vis_len, window, scale_log2e});
     }
     return true;
 }

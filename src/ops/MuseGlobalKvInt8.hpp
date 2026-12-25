@@ -74,6 +74,24 @@ bool attention_prefill_global_int8_xmx_d128(
     int num_kv_heads,
     int cache_rows);
 
+// C6-3 v3: Pre-quantizes the visible sliding ring window [win_lo, start_pos+rows)
+// ONCE per layer into a tiny reusable linear INT8 buffer (~2 MiB), then runs
+// native s8xs8/u8xs8 dpas K=32 with zero per-tile quant overhead and zero
+// changes to BF16 ring decode/verify or SessionMemory.
+bool attention_prefill_ring_int8_xmx_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_ring_bf16,
+    const bf16* v_ring_bf16,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int ring_rows,
+    int window);
+
 void append_muse_decode_prepare_qkv_global_int8_d128_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,

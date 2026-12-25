@@ -1607,15 +1607,24 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                     ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
                                     ringRows);
                 }
-                ops::attention_prefill_gqa16_bf16(
-                    ctx.queue(),
-                    buf_.q.data_as<bf16>(),
-                    k_cache.data_as<bf16>(),
-                    v_cache.data_as<bf16>(),
-                    buf_.attn_gate.data_as<bf16>(),
-                    buf_.attn_out.data_as<bf16>(),
-                    rows, start_pos, nHeads, nKv, headDim, ringRows,
-                    window, /*is_ring=*/true);
+                if (!ops::attention_prefill_ring_int8_xmx_d128(
+                        ctx.queue(),
+                        buf_.q.data_as<bf16>(),
+                        k_cache.data_as<bf16>(),
+                        v_cache.data_as<bf16>(),
+                        buf_.attn_gate.data_as<bf16>(),
+                        buf_.attn_out.data_as<bf16>(),
+                        rows, start_pos, nHeads, nKv, ringRows, window)) {
+                    ops::attention_prefill_gqa16_bf16(
+                        ctx.queue(),
+                        buf_.q.data_as<bf16>(),
+                        k_cache.data_as<bf16>(),
+                        v_cache.data_as<bf16>(),
+                        buf_.attn_gate.data_as<bf16>(),
+                        buf_.attn_out.data_as<bf16>(),
+                        rows, start_pos, nHeads, nKv, headDim, ringRows,
+                        window, /*is_ring=*/true);
+                }
             } else if (kv_len <= window) {
                 // No ring wrap yet (positions < window < ringRows): the first
                 // rows of the ring are the linear prefix.
