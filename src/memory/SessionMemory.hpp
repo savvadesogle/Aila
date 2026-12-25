@@ -104,7 +104,7 @@ inline SessionMemoryReservation muse_glimmer_session_memory(
     const size_t kvHeads = positive_memory_dimension(config.num_key_value_heads);
     const size_t headDim = positive_memory_dimension(config.head_dim);
     const bool enable_global_i8 =
-        aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", false) &&
+        aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", true) &&
         config.head_dim == 128 &&
         config.num_key_value_heads > 0 &&
         config.num_attention_heads == 16 * config.num_key_value_heads;

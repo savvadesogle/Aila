@@ -2670,7 +2670,7 @@ struct GlobalInt8Stage1EsimdDp4a2RCtrlKernel {
 } // namespace
 
 bool muse_global_kv_int8_enabled() noexcept {
-    static const bool s_en = aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", false);
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", true);
     return s_en;
 }
 
@@ -2709,7 +2709,7 @@ bool attention_verify_global_int8_d128(
 
     const int q_chunks = (rows + 1) / 2;
     const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kSplitK;
-    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", false);
+    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", true);
     const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(q_ptr) |
                              reinterpret_cast<std::uintptr_t>(k_i8) |
                              reinterpret_cast<std::uintptr_t>(v_i8) |
@@ -2782,7 +2782,7 @@ bool attention_prefill_global_int8_xmx_d128(
     const int row_groups = (rows + 3) / 4;
     const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
     static const bool s_i8_dpas = aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8_DPAS", true);
-    static const int s_1bar = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_1BAR", 0);
+    static const int s_1bar = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_1BAR", 2);
     static const bool s_g16 = aila::env::read_flag("AILA_MUSE_I8_DPAS_G16", true);
     static const bool s_8row = aila::env::read_flag("AILA_MUSE_I8_DPAS_8ROW", true);
     if (s_i8_dpas) {
@@ -3010,7 +3010,7 @@ bool attention_prefill_ring_int8_xmx_d128(
     int num_kv_heads,
     int ring_rows,
     int window) {
-    static const bool s_en = aila::env::read_flag("AILA_MUSE_RING_PREFILL_INT8", false);
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_RING_PREFILL_INT8", true);
     if (!s_en || !q_ptr || !k_ring_bf16 || !v_ring_bf16 || !out_ptr) return false;
     if (rows < 64 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
     if (ring_rows <= 0 || window <= 0 || start_pos < 0 || window + rows > ring_rows) return false;
@@ -3047,7 +3047,7 @@ bool attention_prefill_ring_int8_xmx_d128(
     const int row_groups = (rows + 3) / 4;
     const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
     const int rel_start = start_pos - win_lo;
-    static const int s_1bar = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_1BAR", 0);
+    static const int s_1bar = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_1BAR", 2);
     static const bool s_g16 = aila::env::read_flag("AILA_MUSE_I8_DPAS_G16", true);
     static const bool s_8row = aila::env::read_flag("AILA_MUSE_I8_DPAS_8ROW", true);
     if (s_1bar == 2 && rows >= 8) {
@@ -3212,7 +3212,7 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     int rows, int num_heads, int num_kv_heads, int cache_rows) {
     if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr || !partials || !d_ctrl) return false;
     if (rows < 1 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
-    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", false);
+    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", true);
     const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(q_ptr) |
                              reinterpret_cast<std::uintptr_t>(k_i8) |
                              reinterpret_cast<std::uintptr_t>(v_i8) |

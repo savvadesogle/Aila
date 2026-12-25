@@ -667,7 +667,7 @@ DeviceState& get_state(Context& ctx) {
 } // namespace
 
 bool onednn_int4sym_prefill_enabled() noexcept {
-    static const bool s_en = aila::env::read_flag("AILA_MUSE_ONEDNN_PREFILL", false);
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_ONEDNN_PREFILL", true);
     return s_en;
 }
 
@@ -678,7 +678,7 @@ bool onednn_s4_inplace_enabled() noexcept {
 
 int onednn_w4a8_mode() noexcept {
     static const int s_mode = []() {
-        const int v = aila::env::read_int_raw("AILA_MUSE_ONEDNN_W4A8", 0);
+        const int v = aila::env::read_int_raw("AILA_MUSE_ONEDNN_W4A8", 1);
         return (v >= 0 && v <= 3) ? v : 0;
     }();
     return onednn_int4sym_prefill_enabled() ? s_mode : 0;

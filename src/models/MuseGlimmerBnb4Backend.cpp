@@ -2434,8 +2434,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         // and stay on the fast direct-ring XMX prefill attention path.
         if (count < 1024) micro_chunk = 0;
         else if (count <= 3072) micro_chunk = 512;
-        else if (count <= 12288) micro_chunk = 1024;
-        else micro_chunk = 1536;
+        else micro_chunk = 768;
     }
     // Head only: there is no follower to overlap with.
     if (pp_peers_.empty()) micro_chunk = 0;
