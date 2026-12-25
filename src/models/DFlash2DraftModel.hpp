@@ -70,7 +70,7 @@ struct DFlash2DraftDist {
 };
 
 struct DFlash2LmHeadL0Desc {
-    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3 };
+    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3, INT4Sym = 4 };
     Kind kind = Kind::None;
     const void* weight_ptr = nullptr;
     const void* scale_ptr = nullptr;

@@ -507,7 +507,11 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
                 lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
             const auto x_v = aurex::TensorView::make_1d(normed_ptr, H, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_1d(logits_ptr, V, aurex::DType::BF16);
-            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+            if (lm_head_int4sym_enabled_) {
+                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+            } else {
+                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+            }
         } else if (lm_head_q8_enabled_) {
             const auto w_v = aurex::TensorView::make_2d(
                 lm_head_q8_weight_.data(), V, H, aurex::DType::I8);
@@ -565,7 +569,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
                    "host_embed=%d head=%s relay_in=%d relay_out=%d argmax=%d",
                    l_begin, l_end, input_is_hidden ? 1 : 0, emit_logits ? 1 : 0,
                    (!input_is_hidden && embed_host_.valid()) ? 1 : 0,
-                   lm_head_nf4_enabled_ ? "nf4" : (lm_head_q8_enabled_ ? "q8" : "bf16"),
+                   lm_head_int4sym_enabled_ ? "int4sym" : (lm_head_nf4_enabled_ ? "nf4" : (lm_head_q8_enabled_ ? "q8" : "bf16")),
                    session.l0_plan_->relay_in_host ? 1 : 0,
                    session.l0_plan_->relay_out_host ? 1 : 0,
                    session.l0_plan_->head_argmax_enabled ? 1 : 0);
@@ -1065,14 +1069,19 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                     const auto x_v = aurex::TensorView::make_2d(normed_ptr, rows, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_ptr, rows, V, aurex::DType::BF16);
-                    const bool used_16 = (rows >= 5) &&
-                        aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    const bool used_16 = lm_head_int4sym_enabled_
+                        ? ((rows >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64))
+                        : ((rows >= 5) && aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64));
                     if (!used_16) {
                         for (int off = 0; off < rows; off += 4) {
                             const int chunk = std::min(4, rows - off);
                             const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                             const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                            if (lm_head_int4sym_enabled_) {
+                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                            } else {
+                                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                            }
                         }
                     }
                 } else {
@@ -1528,14 +1537,19 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                         lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                     const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
-                    const bool used_16 = (B >= 5) &&
-                        aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                    const bool used_16 = lm_head_int4sym_enabled_
+                        ? ((B >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64))
+                        : ((B >= 5) && aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64));
                     if (!used_16) {
                         for (int off = 0; off < B; off += 4) {
                             const int chunk = std::min(4, B - off);
                             const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                             const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                            if (lm_head_int4sym_enabled_) {
+                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                            } else {
+                                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
+                            }
                         }
                     }
                 } else {

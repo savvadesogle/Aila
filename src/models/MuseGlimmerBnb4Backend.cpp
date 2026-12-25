@@ -559,6 +559,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     lm_head_nf4_weight_ = Tensor();
     lm_head_nf4_absmax_ = Tensor();
     lm_head_nf4_enabled_ = false;
+    lm_head_int4sym_enabled_ = false;
     logitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
@@ -977,12 +978,34 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
             if (!lm_w) return false;
             const bool bf16_scales = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true);
-            const bool want_nf4_head = aila::env::read_flag("AILA_MUSE_LM_HEAD_NF4", false);
-            const bool want_q8_head = !want_nf4_head &&
+            const bool want_int4sym_head = aila::env::read_flag("AILA_MUSE_LM_HEAD_INT4SYM", false);
+            const bool want_nf4_head = !want_int4sym_head && aila::env::read_flag("AILA_MUSE_LM_HEAD_NF4", false);
+            const bool want_q8_head = !want_int4sym_head && !want_nf4_head &&
                 aila::env::read_flag("AILA_MUSE_LM_HEAD_Q8", large_model_embed);
             const size_t bf16_bytes =
                 static_cast<size_t>(cfg.vocab_size) * static_cast<size_t>(hidden_size_) * sizeof(bf16);
-            if (want_nf4_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
+            if (want_int4sym_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
+                lm_head_nf4_weight_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_ / 2}, aila::DType::u8);
+                lm_head_nf4_absmax_ = Tensor::allocate(
+                    ctx, {cfg.vocab_size, hidden_size_ / 64},
+                    bf16_scales ? aila::DType::bf16 : aila::DType::f32);
+                aurex::quantize_bf16_to_int4_sym_64(
+                    ctx.aurex(), lm_w->data_as<bf16>(),
+                    lm_head_nf4_weight_.data_as<uint8_t>(), lm_head_nf4_absmax_.data(),
+                    bf16_scales ? aurex::DType::BF16 : aurex::DType::F32,
+                    cfg.vocab_size, hidden_size_);
+                ctx.synchronize();
+                weights.erase(lm_head_name);
+                lm_head_nf4_enabled_ = true;
+                lm_head_int4sym_enabled_ = true;
+                const size_t i4_bytes =
+                    lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes();
+                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to INT4Sym group-64 (%s scales, %.1f MiB, saved %.1f MiB VRAM)",
+                              bf16_scales ? "bf16" : "f32",
+                              i4_bytes / (1024.0 * 1024.0),
+                              (bf16_bytes > i4_bytes ? bf16_bytes - i4_bytes : 0) / (1024.0 * 1024.0));
+            } else if (want_nf4_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
                 lm_head_nf4_weight_ = Tensor::allocate(
                     ctx, {cfg.vocab_size, hidden_size_ / 2}, aila::DType::u8);
                 lm_head_nf4_absmax_ = Tensor::allocate(
@@ -1717,6 +1740,20 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
         const auto s_v = aurex::TensorView::make_2d(
             lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
             lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+        if (lm_head_int4sym_enabled_) {
+            const auto x_v = (rows == 1)
+                ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(input.data(), rows, hidden_size_, aurex::DType::BF16);
+            const auto y_v = (rows == 1)
+                ? aurex::TensorView::make_1d(output.data(), cfg_.vocab_size, aurex::DType::BF16)
+                : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
+            if (rows == 1) {
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+            } else {
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+            }
+            return;
+        }
         if (rows <= 4) {
             const auto x_v = (rows == 1)
                 ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)

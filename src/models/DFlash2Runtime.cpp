@@ -1477,7 +1477,9 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     if (!used_prompt_lookup) {
         DFlash2LmHeadL0Desc lm_desc{};
         if (lm_target.lm_head_nf4_enabled_) {
-            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::NF4;
+            lm_desc.kind = lm_target.lm_head_int4sym_enabled_
+                ? DFlash2LmHeadL0Desc::Kind::INT4Sym
+                : DFlash2LmHeadL0Desc::Kind::NF4;
             lm_desc.weight_ptr = lm_target.lm_head_nf4_weight_.data();
             lm_desc.scale_ptr = lm_target.lm_head_nf4_absmax_.data();
             lm_desc.scale_is_bf16 = (lm_target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);

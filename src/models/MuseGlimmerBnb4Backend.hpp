@@ -507,6 +507,7 @@ private:
     Tensor lm_head_nf4_weight_;
     Tensor lm_head_nf4_absmax_;
     bool lm_head_nf4_enabled_ = false;
+    bool lm_head_int4sym_enabled_ = false;
 
     Buffers buf_;
     // View over buf_.logits with the current call's [rows, vocab] shape.

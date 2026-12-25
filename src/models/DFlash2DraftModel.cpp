@@ -2531,6 +2531,30 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size);
                     }
                 }
+            } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::INT4Sym) {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.weight_ptr), V, H / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.scale_ptr), V, H / lm_head.group_size,
+                    lm_head.scale_is_bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const bool used_lm_16 = (proposals >= 2 && proposals <= 16) &&
+                    aurex::detail::append_gemm_int4_16x128_l0(
+                        actx, cl, w_v, s_v,
+                        aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16),
+                        lm_head.group_size);
+                if (!used_lm_16) {
+                    for (int off = 0; off < proposals; off += 4) {
+                        const int chunk = std::min(4, proposals - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size);
+                    }
+                }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::NF4) {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(lm_head.weight_ptr), V, H / 2, aurex::DType::U8);
