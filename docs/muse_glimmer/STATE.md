@@ -3,18 +3,31 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C8-1` (`a719ef5`) + `C8-2` (`26,26 mc=768`) + `C6-3 v6` (`dp4a`)** закрыты: **`all-52 INT8` теперь быстрее `BF16` KV и на prefill (`3,184 t/s` 7K, `3,073 t/s` 14K, `2,548–2,595 t/s` 30K), и на decode (`24.23 t/s` 7K, `23.81 t/s` 14K, `~22.3–24.1 t/s` 30K vs BF16 `19.32 t/s`!), `−35.2%` VRAM, `0 UTF-8`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C9-1` (`566104f`) + `C9-2` (`INT8 L0Batch dp4a`) закрыты: `B=16` вернулся `63.91 → 223.66 tok/s` (`int4sym`) / `192.41` (`q8`), `2K B=16: 134.55 vs 130.56 BF16`, `10/10` exact prefix match, `0 UTF-8`, `0 Event 4101`!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `88e9711` (`C6-3 v6`, поверх `a719ef5` `C8-1`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-2` (поверх `566104f` `C9-1`, `62c6d3c`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
 
 - **Бинари и тестовые артефакты (25.12):**
-  - `build-aot/AilaWorker.exe` и `AilaMuseGlimmerPpTests.exe` содержат `C6-3 v6` (`88e9711`); `build-server/AilaServer.exe` синхронизирован на `buildId = aila-0.4.2-abi1-a719ef50a9a8f654d4be67a7c9fa04438c716674` (совместим, т.к. после `a719ef5` правился только `MuseGlobalKvInt8.cpp` — при следующей полной пересборке `build-aot` обязательно пересобрать `build-server` под актуальный `HEAD`).
+  - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` синхронизированы (`build-server` под `566104f`; после коммита `C9-2` пересинхронизировать `buildId`).
   - **Критический факт по `oneAPI 2026.1.1` ESIMD (`test_dp4a.cpp` на `level_zero:0`):** `esimd::dp4a<int32_t>(acc, src1, src2) = acc + dot4(src1, src2)` (а **не** `(src0, src1, acc)` — подтверждено: `dp4a(a,b,100)=67307185`, `dp4a(100,a,b)=170`, `dp4a(0,a,b)=70`).
   - **L0 dead-arg ловушка (`C6-3 v6`):** `GlobalInt8Stage1EsimdDp4aCtrlKernel<false>` отбросил неиспользуемый `rows` (`got=13, expected=14`); решено явным разделением на 13-arg `GlobalInt8Stage1EsimdDp4a1RCtrlKernel` и 14-arg `...2RCtrlKernel`.
-  - **Дефолты пока оставлены opt-in** (кроме `AILA_MUSE_FUSED_SWIGLU_QUANT=1`). Кандидаты на включение по умолчанию после решения пользователя: `W4A8=1` (или `3`), `RING_PREFILL_INT8=1`, `I8_DPAS_1BAR=2`, `GLOBAL_KV_INT8=1`, `GI8_DECODE_DP4A=1`, `auto micro_chunk=768`.
+  - **Дефолты (`C9-1`, `566104f`):** включены по умолчанию `AILA_MUSE_ONEDNN_PREFILL=1`, `AILA_MUSE_ONEDNN_W4A8=1`, `AILA_MUSE_FUSED_SWIGLU_QUANT=1`, `AILA_MUSE_RING_PREFILL_INT8=1`, `AILA_MUSE_I8_DPAS_1BAR=2`, `AILA_MUSE_GLOBAL_KV_INT8=1` (включая `SessionMemory.hpp:107`), `AILA_MUSE_GI8_DECODE_DP4A=1`, `auto micro_chunk`: `<=3072 → 512`, `>3072 → 768`. `Q8 lm_head` оставлен по умолчанию.
+- **`C9-1` zero-override smoke (`--backend auto 26,26`, `c91_defaults2_err.log`, `0 Event 4101`):**
+  - `7K`: **`2.219s (3,204.6 t/s)`** / dec **`23.27 t/s`**; `14K`: **`4.578s (3,072.1 t/s)`** / dec **`22.88 t/s`**; `KV 397.3 MiB`, `mc=768`.
+- **`C9-2` базлайн `DFlash-2 Q5 (int4sym-all)` + `INT4Sym lm_head` (`C9-1` defaults):**
+  - `30,22` (`live_c92_df2q5_3022.json`): `math 76.58`, `code 44.48`, `ru_free 38.43`, `tmpl_r1 61.75`, `tmpl_r2 62.88 t/s`.
+  - `26,26` (`live_c92_df2q5_2626.json`): `math 82.16`, `code 44.19`, **`ru_free 38.94 t/s`**, `tmpl_r1 60.55`, `tmpl_r2 62.72 t/s`.
+- **`C9-2` фикс `L0Batch` для `int8_kv` + ESIMD `dp4a` (`MuseGlobalKvInt8.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
+  - Причина 3.9× отката (`249.20 → 63.91 t/s` на `c92_batch_base.json`): `MuseGlimmerL0Decode.cpp:1319` делал `if (int8_kv) return false;` и уходил в eager `ForwardDecodeBatch`.
+  - Добавлены 1D-ядра `DecodePrepQkvGlobalInt8BatchCtrlKernel` и `GlobalInt8BatchStage1EsimdDp4aCtrlKernel` (`grf_size<128>`, `8.25 KB` SLM, `dp4a(zero32, q0_i32, ki)`), переиспользуется `GlobalInt8Stage2Kernel` (`total_qh = B * num_heads`) и буфер `plan.attn_partials`. `SessionTests` + `PpTests --real-pp` PASS (`0 Event 4101`).
+  - `26,26`, `q8 lm_head` (`c92_l0batch_i8_2626.json`, `bad_utf8=0`, `0 Event 4101`): `short` `B=1/2/4/8/16` = `24.88 / 33.62 / 64.06 / 113.15 /` **`192.41 tok/s`** (`3.01×` vs `63.91`); `4K` (`ptok=4017/req` с prefill) = `15.07 / 24.26 / 40.43 / 68.44 /` **`95.24 tok/s`** (`2.71×` vs `35.19`).
+  - A/B `26,26`, `int4sym lm_head` (`c92_l0batch_i8_i4head_2626.json` vs `c92_l0batch_bf16_i4head_2626.json`, **`10/10` exact `sample0`/`sample1` match**, `bad_utf8=0`, `0 Event 4101`):
+    - `short`: `INT8 dp4a` `25.75 / 34.65 / 66.19 / 123.84 /` **`223.66 tok/s`** vs `BF16` `25.79 / 34.69 / 66.20 / 125.21 / 224.39` (**−0.3%**, паритет).
+    - `2K` (`2,017 tok/req`, `32,269` prompt tokens с prefill): `INT8 dp4a` `21.38 / 29.03 / 53.12 / 89.83 /` **`134.55 tok/s`** vs `BF16` `20.95 / 28.19 / 51.68 / 88.10 / 130.56` (**+3.1%** быстрее!).
+    - *(Примечание: `4k` в `c92_l0batch_i8_i4head_2626.json` попал в prefix cache от `2k` и не учитывается как свежий `4k`.)*
 
 - **Качество `eval_quality_suite.py --max-tokens 1536` (`0 UTF-8`, `0 Event 4101`):**
   - `bf16_ref`: **6/6 PASS** (`math_exact` 1253t stop, `code_unit` 6/6, `json_strict` ok, `needle_en/ru` PASS, `summary_en` 4/4).

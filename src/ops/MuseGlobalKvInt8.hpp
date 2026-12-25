@@ -132,4 +132,25 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads, int num_kv_heads, int cache_rows);
 
+// Batched D=128 global INT8 KV helpers for L0BatchPlan (mixed sequence lengths per row).
+void append_muse_decode_prepare_qkv_global_int8_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* qkv, int qkv_stride,
+    const bf16* q_norm, const bf16* k_norm,
+    int8_t* const* k_ptrs, int8_t* const* v_ptrs,
+    float* const* ks_ptrs, float* const* vs_ptrs,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads_q, int num_kv_heads,
+    int cache_rows, float eps);
+
+bool append_muse_attention_decode_global_int8_batch_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv, int qkv_stride,
+    int8_t* const* k_ptrs, int8_t* const* v_ptrs,
+    float* const* ks_ptrs, float* const* vs_ptrs,
+    bf16* out_ptr, const bf16* gate_ptr,
+    float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int batch_size, int num_heads, int num_kv_heads, int cache_rows);
+
 } // namespace ops
