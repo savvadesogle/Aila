@@ -7,7 +7,7 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-4b/C9-5/C9-3b` (поверх `07e1475` `C9-4`, `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `c2ab495` (`C9-4b`/`C9-5`/`C9-3b`, поверх `07e1475` `C9-4`, `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **`C9-3` `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1` default) + `--sessions 32` (`InferenceProtocol.hpp`, `ServerConfig.cpp`, `Model.cpp`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
@@ -27,7 +27,7 @@
   - **Разбор утилизации `38% / 58%` (Task Manager, `B=1` + `DFlash-2`):** Stage 0 `[0,26)` = `27.8 / 73.4 = 37.9%`, Stage 1 `[26,52) + lm_head + draft` = `41.3 / 73.4 = 56.3%` (последовательный бабл `PP=2`; при `B=32` Ping-Pong обе карты работают одновременно). Следующие фазы **`C10`** (`SpecPingPong` / `Lookup SpecStage0` / `13L pre-verify`) и **`C11`** (использование свободной VRAM `5–7 GiB/GPU`: `P/D disagg`, `Radix Prefix Cache`, `128K–256K`, rewind `4×w`) записаны в `BACKLOG.md`.
 
 - **Бинари и тестовые артефакты (25.12):**
-  - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` синхронизированы (`build-server` под `566104f`; после коммита `C9-2` пересинхронизировать `buildId`).
+  - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` собраны от `c2ab495` / `c7ab242` (`build-server` `buildId = aila-0.4.2-abi1-07e1475f3d270d8d9530891ddd47dca7b10ebd65`; при следующей пересборке `build-aot` обязательно пересинхронизировать `AILA_WORKER_BUILD_ID`).
   - **Критический факт по `oneAPI 2026.1.1` ESIMD (`test_dp4a.cpp` на `level_zero:0`):** `esimd::dp4a<int32_t>(acc, src1, src2) = acc + dot4(src1, src2)` (а **не** `(src0, src1, acc)` — подтверждено: `dp4a(a,b,100)=67307185`, `dp4a(100,a,b)=170`, `dp4a(0,a,b)=70`).
   - **L0 dead-arg ловушка (`C6-3 v6`):** `GlobalInt8Stage1EsimdDp4aCtrlKernel<false>` отбросил неиспользуемый `rows` (`got=13, expected=14`); решено явным разделением на 13-arg `GlobalInt8Stage1EsimdDp4a1RCtrlKernel` и 14-arg `...2RCtrlKernel`.
   - **Дефолты (`C9-1`, `566104f`):** включены по умолчанию `AILA_MUSE_ONEDNN_PREFILL=1`, `AILA_MUSE_ONEDNN_W4A8=1`, `AILA_MUSE_FUSED_SWIGLU_QUANT=1`, `AILA_MUSE_RING_PREFILL_INT8=1`, `AILA_MUSE_I8_DPAS_1BAR=2`, `AILA_MUSE_GLOBAL_KV_INT8=1` (включая `SessionMemory.hpp:107`), `AILA_MUSE_GI8_DECODE_DP4A=1`, `auto micro_chunk`: `<=3072 → 512`, `>3072 → 768`. `Q8 lm_head` оставлен по умолчанию.

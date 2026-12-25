@@ -2,17 +2,19 @@
 
 Aila includes a **text-only** `MuseGlimmerBnb4Backend` for the BNB NF4 and Aurex INT4Sym (`aila_int4sym`) **Muse Glimmer 1.5-30B** checkpoints (`--backend muse_glimmer_nf4` or `auto`). This note documents the integration state, memory budget, and verification workflow on Intel Arc A770 16 GB (DG2).
 
-> **2026-12-25 Status Update (`Aila@88e9711 ↔ Aurex@f8f07aa`, see `docs/muse_glimmer/STATE.md` and `README_BUILD_AND_RUN.md`):**
-> The W2 sections below contain historical notes that have been superseded by phases C1–C8:
+> **2026-12-25 Status Update (`Aila@c2ab495 ↔ Aurex@c7ab242`, see `docs/muse_glimmer/STATE.md`, `BACKLOG.md` and `README_BUILD_AND_RUN.md`):**
+> The W2 sections below contain historical notes that have been superseded by phases C1–C9:
 > - **GPU mapping (Windows L0 vs Task Manager):** `level_zero:0` (PCI bus `5`) and `level_zero:1` (PCI bus `9`) are **headless**; `level_zero:3` (PCI bus `137`) drives the `3440×1440` display. Run benchmarks on `--pp-devices 0,1`.
-> - **L0 Decode / Verify / Batch:** `L0Decode` (`B=1` with baked relay & tail argmax), `L0Verify` (`M=2..16`), and `L0Batch` (`B=1..16` on `PP=2`, up to **`450.15 tok/s`** at `B=32` across `2× PP=2`) are all active.
-> - **DFlash 2 on `PP=2`:** Enabled (cross-stage tap relay + `Q5/int4sym-all` drafter, **`155.47 median / 156.15 peak tok/s`** at `p=80`, `p=1700 r3: 133.21 tok/s`; compatible with both `30,22` and `26,26`).
-> - **Opt-in `INT8` Global KV & `oneDNN 3.11.4` W4A8 Prefill:**
->   - `AILA_MUSE_GLOBAL_KV_INT8=1` cuts 32K KV VRAM `572.0 → 370.5 MiB (−35.2%)` for the 13 NoPE layers; `AILA_MUSE_RING_PREFILL_INT8=1` pre-quantizes sliding-window chunks into scratch for `s8×s8 / u8×s8 dpas`.
->   - **C8-1 (`a719ef5`)**: fused `split_gate_up + silu(g)*u + quant_s8` (`AILA_MUSE_FUSED_SWIGLU_QUANT=1`, default on) + 1-barrier full-`D=128` `dpas<8,4>` (`AILA_MUSE_I8_DPAS_1BAR=2`).
->   - **C8-2**: balanced `26,26` split with `micro_chunk=768` maximizes prefill overlap (`7K: 2.234s / 3,184 tok/s`, `14K: 4.578s / 3,073 tok/s`, `30K: 11.67–11.89s / 2,548–2,595 tok/s`).
->   - **C6-3 v6 (`88e9711`)**: ESIMD `dp4a` 1-thread-per-Q-head decode/verify (`AILA_MUSE_GI8_DECODE_DP4A=1`) makes `INT8` global KV **faster than BF16 KV on decode too** (`7K: 24.23 vs 23.27 t/s`, `14K: 23.81 vs 22.02 t/s`, `30K: ~22.3–24.1 vs 19.32 t/s`, vs old INT8 `13.43 t/s`). Note: on `oneAPI 2026.1.1` ESIMD, `esimd::dp4a(acc, src1, src2) = acc + dot4(src1, src2)`.
->   - **Quality (`eval_quality_suite.py --max-tokens 1536`, `0 UTF-8`, `0 Event 4101`):** `bf16_ref`, `w4a8_ptok`, `w4a8_hyb`, `all_i8_g16` pass 6/6; `C6-3 v6` achieves `needle_en 8921/8921 (1.000)`, `needle_ru 0.952`, `json_strict ok (0.958)`, `code_unit 6/6`, `summary_en 4/4`, and computes both `10:24` / `154.8` in `math_exact`.
+> - **C9-1 Proven Defaults (`566104f`):** `ONEDNN_PREFILL=1`, `ONEDNN_W4A8=1`, `FUSED_SWIGLU_QUANT=1`, `RING_PREFILL_INT8=1`, `I8_DPAS_1BAR=2`, `GLOBAL_KV_INT8=1` (incl. `SessionMemory.hpp:107`), `GI8_DECODE_DP4A=1`, and `auto micro_chunk` (`<=3072→512`, `>3072→768`) are all enabled by default (`Q8 lm_head` stays default). Zero-override `26,26`: **`7K 2.219s (3,204.6 tok/s)`**, **`14K 4.578s (3,072.1 tok/s)`**, **`30K 2,582 tok/s`**.
+> - **L0 Decode / Verify / Batch & `PP=2 PipelinePingPong` (`C9-2/C9-3/C9-3b`):**
+>   - `L0Batch` now supports `INT8` global KV via 1D ESIMD `dp4a` kernels (`e3b8199`): `short B=16 223.66` vs `BF16 224.39` (−0.3%), **`2K B=16 134.55` vs `BF16 130.56` (+3.1%)**, 10/10 exact prefix match.
+>   - `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1`, `--sessions 32`, `5a414ca`) achieves **`B=2 46.72 (+34.8%)`**, **`B=16 234.57 (+4.9%)`**, and **`B=32 411.75 tok/s` (`16.00×` vs `B=1`) on just `2× A770`** (`2K B=32: 175.94 tok/s`).
+>   - `C9-3b` (`Model.cpp:990`) catches deep sliding-ring `Truncate` (>2048) and falls back to `Truncate(*cache, 0)` when `reuse_sessions=1`.
+> - **DFlash 2 on `PP=2` & `verify(16)` `SplitK` (`C9-4/C9-4b`):**
+>   - Live chat `DFlash-2 Q5 + INT4Sym lm_head` (`26,26`): `INT8 dp4a` beats `BF16` KV (`math 82.24 vs 61.10`, `code 44.30 vs 43.86`, `ru_free 38.96 vs 34.66`, `verify(16) 62.78 vs 63.41 ms`, `EAL 3.977 vs 3.714`). Peak `p=80`: `155.47 median / 156.15 peak tok/s`; `p=1700 r3: 133.21 tok/s`.
+>   - `AILA_MUSE_VERIFY_L0_PROF=1` (`zeCommandListAppendWriteGlobalTimestamp`) measures `verify(16) GPU = 58.992 ms` (`Stage 0 bb 28.404 + Stage 1 bb 28.352 + head 2.235`) out of `62.49 ms` wall.
+>   - Opt-in **`AILA_I4_16X256_SK=4`** + `AILA_I4_16X256_SK_MIN_K=16384` (`Aurex c7ab242`) with dedicated `splitk_down_scratch` cuts `mlp_down 0.325→0.312 ms (−4.0%)` (or `0.297 ms, −8.6%` across all layers) and lifts `L0Batch` `B=16 +1.7% (236.47)` / `B=32 +0.8% (409.14)`.
+> - **C9-5 Validation & Next Phases:** `1BAR=3` (`64-key, 33 KB` SLM) is neutral/slightly slower at `30K` (`2,582→2,558 t/s`), and `W4A8=1` vs `3` both score `5/6` formal (`max_tokens=1536`, `needle_en 0.987`, `needle_ru 0.995`, `0 UTF-8`, `0 Event 4101`), so **`1BAR=2` and `W4A8=1` remain defaults**. Next phases in `BACKLOG.md`: **C10** (`SupportsPipelineSpecPingPong`, lookup `SpecStage0`, 13L pre-verify) and **C11** (`P/D disagg`, `Radix Prefix Cache`, `128K–256K` INT8 global KV, `4×w` rewind).
 
 ## Architecture
 

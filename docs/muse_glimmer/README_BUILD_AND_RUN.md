@@ -1,6 +1,6 @@
 # Aila — Сборка и запуск (Muse Glimmer 1.5-30B, Intel Arc A770, Windows)
 
-Актуально для связки **`Aila@88e9711` (`feat/muse-glimmer-15`) ↔ `Aurex@f8f07aa` (`feat/int4sym-kernels`)**.
+Актуально для связки **`Aila@c2ab495` (`feat/muse-glimmer-15`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)**.
 
 ---
 
@@ -110,7 +110,7 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 |---|---|---|
 | `--pp-devices IDS` | — | Список GPU для pipeline parallelism, например `0,1` *(НЕ задавайте `ONEAPI_DEVICE_SELECTOR` вместе с ним!)* |
 | `--pp-split LAYERS` | авто | Распределение 52 слоёв по стадиям, например `30,22` (под `DFlash-2` и `lm_head` на Stage 1) или `26,26` |
-| `--pp-prefill-micro-chunk N` | `auto` | Размер micro-chunk для PP prefill (`0`=выкл; `auto`: `<=3072→512`, `<=12288→1024`, `>12288→1536`) |
+| `--pp-prefill-micro-chunk N` | `auto` | Размер micro-chunk для PP prefill (`0`=выкл; `auto` после `C9-1`: `<=3072→512`, `>3072→768`) |
 | `--dp-devices SPEC` | — | Data-parallel (по одному воркеру на запись) |
 | `--pd-prefill-devices` / `--pd-decode-devices` | — | PD disaggregation |
 | `--llm-device-selector VAL` | inherit | `ONEAPI_DEVICE_SELECTOR` только для LLM-воркера (single-GPU) |
@@ -120,9 +120,9 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 |---|---|---|
 | `--context N` | `4096` | Макс. контекст сессии (`32..1048576`) |
 | `--prefill-chunk-size N` | `512` | Токенов prefill за шаг планировщика (`1..8192`) |
-| `--sessions N` | `4` | Конкурентные слоты (`1..8` для multi-GPU PP) |
-| `--decode-batch-size N` | `4` | Размер decode-батча (`1..4` в CLI; через env/конфиг до `16` на PP=2) |
-| `--reuse-sessions 0|1` | `1` | Переиспользование префиксов (prefix cache) |
+| `--sessions N` | `4` | Конкурентные слоты (`1..32` на multi-GPU PP=2 после `C9-3`) |
+| `--decode-batch-size N` | `4` | Размер decode-батча (`1..16` на PP=2; с `PipelinePingPong` `2×16=32` в полёте) |
+| `--reuse-sessions 0|1` | `1` | Переиспользование префиксов (prefix cache; `C9-3b` перехватывает `Truncate >2048` → `Truncate(0)`) |
 | `--dflash2-model PATH` | — | Директория драфтера `DFlash-2` (`Muse-Glimmer-1.5-30B-assistant`) |
 | `--dflash2-quant MODE` | `nf4` | Точность драфтера (`nf4`/`q2`, `bf16`, `q1`, `q3`; для `int4sym` / `int4sym-all` задавайте через env `AILA_DFLASH2_QUANT`) |
 | `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` | off | Хранить codebook'и DFlash-2 в VRAM вместо host RAM |
@@ -164,7 +164,7 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_RING_PREFILL_INT8` | `1` | Пре-квантизация sliding-окна 1 раз/слой (`~2 MiB` scratch, `~0 ms`) → `s8×s8/u8×s8 dpas K=32` на всех 39 sliding-слоях |
 | `AILA_MUSE_I8_DPAS_8ROW` | `1` | 8-row / 16-thread вариант `INT8 dpas` (`24.8 KB` SLM) |
 | `AILA_MUSE_I8_DPAS_G16` | `1` | **Полная GQA 16:1 в 1 WG** (`4×2×2=16t`) + double-buffered SLM (`32.5 KB`, `3→2` барьера/тайл) |
-| `AILA_MUSE_I8_DPAS_1BAR` | `2` | **C8-1:** `1`=4-row (`16t`), **`2`=8-row (`32t`)** full-`D=128`, `Q=4`, `dpas<8,4>`, **1 барьер/32 ключа**, `16.5 KB` SLM (`attn_sdpa 110.5→90.5 ms`) |
+| `AILA_MUSE_I8_DPAS_1BAR` | `2` | **C8-1/C9-5:** `1`=4-row (`16t`), **`2`=8-row (`32t`)** full-`D=128`, `Q=4`, `dpas<8,4>`, **1 барьер/32 ключа**, `16.5 KB` SLM (`attn_sdpa 110.5→90.5 ms`); `3`=64-key (`33 KB`, −0.9% на 30K, оставлен opt-in) |
 | `AILA_MUSE_FUSED_SWIGLU_QUANT` | `1` | **C8-1:** слитый `split_gate_up + silu(g)*u + quant_s8` (`ptok`/`pgrp64`) прямо в `oneDNN down_proj` (`−7.36 GB/chunk`, `mlp 183.4→160.3 ms`) |
 | `AILA_MUSE_GI8_DECODE_DP4A` | `1` | **C6-3 v6:** ESIMD `dp4a` 1-thread-per-Q-head decode/verify для INT8 global KV (`30K` decode `13.4→~22.3–24.1 t/s`, быстрее BF16!) |
 | `AILA_MUSE_PREFILL_CHUNK` | auto | Принудительный размер prefill micro-chunk (`64..4096`) |
@@ -182,6 +182,10 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_PROMPT_LOOKUP` | `1` | Гибрид Prompt Lookup + DFlash-2 (0 ms draft на повторах, greedy) |
 | `AILA_DFLASH2_LOG_STATS` | `0` | Печатать `EAL`, `pos_acc`, тайминги `draft`/`verify` |
 | `AILA_DFLASH2_PROFILE_L0` | `0` | Профиль L0-стадий драфтера |
+| `AILA_MUSE_PP_PINGPONG` | `1` | **C9-3:** `PP=2 PipelinePingPong` на `B >= 2` (`B=2 +34.8%`, `B=16 +4.9%`, **`B=32 411.75 tok/s`** на `2× A770`) |
+| `AILA_I4_16X256_SK` | `1` | **C9-4/C9-4b (Aurex):** `2`/`4` включает `BK=256 SplitK` (`mlp_down 0.325→0.297..0.312 ms`, `L0Batch B=16 +1.7%`, `B=32 +0.8%`) |
+| `AILA_I4_16X256_SK_MIN_K` | `16384` | **C9-4b (Aurex):** порог `K` для `SplitK` (`16384` ограничивает `mlp_down`, исключая L2-конкуренцию с `mlp_gu`) |
+| `AILA_MUSE_VERIFY_L0_PROF` | `0` | **C9-4:** zero-barrier `zeCommandListAppendWriteGlobalTimestamp` профиль `verify(16)` по операциям |
 | `AILA_MUSE_PROFILE_VERIFY` | `0` | Вывод `[VerifyProf]` по секциям *(ставит `ctx.synchronize()` → **выключать** для итоговых замеров!)* |
 
 ### Запрещённые / уже выставленные переменные
@@ -194,7 +198,9 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 
 ## 5. Готовые пресеты запуска
 
-### 5.1 Максимальный Prefill + Decode (`3,184 tok/s` на `7K`, `3,073` на `14K`, `2,548–2,595` на `30K`, `−35.2%` KV VRAM, headless `0,1`)
+### 5.1 Zero-Override Prefill + Decode (`C9-1`: `7K 3,205–3,209 t/s`, `14K 3,064–3,072 t/s`, `30K 2,582 t/s`, `−35.2%` KV VRAM, headless `0,1`)
+
+Все проверенные оптимизации `C8-1/C6-3 v6` включены **по умолчанию** в `C9-1` (`566104f`) — достаточно `--backend auto` (для `INT4Sym lm_head` добавьте `AILA_MUSE_LM_HEAD_INT4SYM=1`):
 
 ```powershell
 $env:AILA_MUSE_ONEDNN_PREFILL='1'
@@ -257,9 +263,11 @@ C:\aila\Aila\build-server\AilaServer.exe `
 
 *(Для длинных контекстов `16K–32K` с `DFlash-2` можно использовать `--pp-split 26,26` — проверено, работает чисто без ошибок.)*
 
-### 5.3 Максимальная многопоточная пропускная способность (`2× PP=2` → `B=32` до `450 tok/s`)
+### 5.3 Максимальная многопоточная пропускная способность (`PP=2 PingPong B=32` → `411.75 tok/s` на `2× A770`, `2× PP=2` → `450 tok/s`)
 
-Запускайте **2 независимых процесса** `AilaServer.exe` на разных портах и парах (`0,1` и `2,3` — по 16 слотов на пару, без `DFlash-2`). *(Помните: `GPU 3` выводит монитор `3440×1440`!)*
+На **одной** паре `PP=2 (0,1)` после `C9-3` достаточно `--sessions 32 --decode-batch-size 16` (`PipelinePingPong` включён по умолчанию, `short B=32`: **`411.75 tok/s`**, `2K B=32`: **`175.94 tok/s`**; с `AILA_I4_16X256_SK=4` — до `236.47` на `B=16` и `409.14` на `B=32`). Бенчмарк: `C:\aila\_research\mg15_pp\bench_batch_c9.py`.
+
+Для максимального масштаба на `4× A770` запускайте **2 независимых процесса** `AilaServer.exe` на разных портах и парах (`0,1` и `2,3`). *(Помните: `GPU 3` выводит монитор `3440×1440`!)*
 
 ```powershell
 # Пара 1 (headless): --pp-devices 0,1 --pp-split 30,22 --port 8084
