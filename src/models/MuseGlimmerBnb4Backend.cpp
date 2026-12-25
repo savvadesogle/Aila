@@ -1,4 +1,5 @@
 #include "MuseGlimmerBnb4Backend.hpp"
+#include "MuseGlimmerOneDnnPrefill.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../ops/AttentionOps.hpp"
 #include "../ops/DFlash2Ops.hpp"
@@ -1376,7 +1377,9 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                 : aurex::TensorView::make_2d(out.data(), rows, i4_proj.out_features, aurex::DType::BF16);
             if (rows <= 4) {
                 aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, i4_proj.group_size);
-            } else {
+            } else if (!aila::muse::try_onednn_int4sym_prefill(
+                           ctx, in, i4_proj.packed, i4_proj.scales, out,
+                           rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size)) {
                 aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size);
             }
             return;
@@ -1612,6 +1615,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size);
         swiglu_done = true;
     } else if (layer.int4_gate_up_proj.valid() && rows <= kMaxPrefillRowsPerChunk &&
+               !(rows >= 64 && aila::muse::onednn_int4sym_prefill_enabled()) &&
                layer.int4_gate_up_proj.group_size == 64 &&
                (layer.int4_gate_up_proj.out_features % 256) == 0 &&
                (layer.int4_gate_up_proj.in_features % 64) == 0 &&
