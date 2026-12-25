@@ -234,6 +234,196 @@ struct QuantBf16ToS8PerGroup64Kernel {
     }
 };
 
+// Fused split_gate_up + silu(g)*u + per-token BF16 -> symmetric INT8 quantization.
+// Reads [M, 2*FF] once, keeps float activations in GRFs (5 GRFs at MaxVec=5),
+// finds row max, and writes [M, FF] int8 + [M] float scales directly.
+template <int MaxVec>
+struct QuantSwigluGateUpToS8PerRowGrfKernel {
+    static constexpr float kLog2e = 1.4426950408889634f;
+    const bf16* gate_up;
+    int8_t* dst;
+    float* row_scales;
+    int M;
+    int FF;
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lsize = static_cast<int>(it.get_local_range(0));
+        const int ff8 = FF >> 3;
+        const auto* g_in = reinterpret_cast<const sycl::vec<bf16, 8>*>(
+            gate_up + static_cast<size_t>(m) * (2 * static_cast<size_t>(FF)));
+        const auto* u_in = g_in + ff8;
+        auto* row_out = reinterpret_cast<sycl::vec<int8_t, 8>*>(
+            dst + static_cast<size_t>(m) * static_cast<size_t>(FF));
+
+        sycl::vec<float, 8> regs[MaxVec];
+        float local_max = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < MaxVec; ++s) {
+            const int i = tid + s * lsize;
+            if (i < ff8) {
+                const sycl::vec<bf16, 8> gv = g_in[i];
+                const sycl::vec<bf16, 8> uv = u_in[i];
+                sycl::vec<float, 8> fv;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float g = static_cast<float>(gv[j]);
+                    const float u = static_cast<float>(uv[j]);
+                    const float ex = sycl::native::exp2(sycl::fmin(-g * kLog2e, 88.0f));
+                    const float val = (g / (1.0f + ex)) * u;
+                    fv[j] = val;
+                    local_max = sycl::fmax(local_max, sycl::fabs(val));
+                }
+                regs[s] = fv;
+            }
+        }
+        const float row_max = sycl::reduce_over_group(it.get_group(), local_max, sycl::maximum<float>{});
+        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (tid == 0) row_scales[m] = scale;
+
+        #pragma unroll
+        for (int s = 0; s < MaxVec; ++s) {
+            const int i = tid + s * lsize;
+            if (i < ff8) {
+                sycl::vec<int8_t, 8> qv;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int q = static_cast<int>(sycl::rint(regs[s][j] * inv_scale));
+                    if (q > 127) q = 127;
+                    else if (q < -127) q = -127;
+                    qv[j] = static_cast<int8_t>(q);
+                }
+                row_out[i] = qv;
+            }
+        }
+    }
+};
+
+// Fallback 2-pass fused split_gate_up + silu(g)*u + per-token INT8 quant (FF > 20480).
+struct QuantSwigluGateUpToS8PerRowKernel {
+    static constexpr float kLog2e = 1.4426950408889634f;
+    const bf16* gate_up;
+    int8_t* dst;
+    float* row_scales;
+    int M;
+    int FF;
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lsize = static_cast<int>(it.get_local_range(0));
+        const int ff8 = FF >> 3;
+        const auto* g_in = reinterpret_cast<const sycl::vec<bf16, 8>*>(
+            gate_up + static_cast<size_t>(m) * (2 * static_cast<size_t>(FF)));
+        const auto* u_in = g_in + ff8;
+        auto* row_out = reinterpret_cast<sycl::vec<int8_t, 8>*>(
+            dst + static_cast<size_t>(m) * static_cast<size_t>(FF));
+
+        float local_max = 0.0f;
+        for (int i = tid; i < ff8; i += lsize) {
+            const sycl::vec<bf16, 8> gv = g_in[i];
+            const sycl::vec<bf16, 8> uv = u_in[i];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float g = static_cast<float>(gv[j]);
+                const float u = static_cast<float>(uv[j]);
+                const float ex = sycl::native::exp2(sycl::fmin(-g * kLog2e, 88.0f));
+                const float val = (g / (1.0f + ex)) * u;
+                local_max = sycl::fmax(local_max, sycl::fabs(val));
+            }
+        }
+        const float row_max = sycl::reduce_over_group(it.get_group(), local_max, sycl::maximum<float>{});
+        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (tid == 0) row_scales[m] = scale;
+
+        for (int i = tid; i < ff8; i += lsize) {
+            const sycl::vec<bf16, 8> gv = g_in[i];
+            const sycl::vec<bf16, 8> uv = u_in[i];
+            sycl::vec<int8_t, 8> qv;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float g = static_cast<float>(gv[j]);
+                const float u = static_cast<float>(uv[j]);
+                const float ex = sycl::native::exp2(sycl::fmin(-g * kLog2e, 88.0f));
+                const float val = (g / (1.0f + ex)) * u;
+                int q = static_cast<int>(sycl::rint(val * inv_scale));
+                if (q > 127) q = 127;
+                else if (q < -127) q = -127;
+                qv[j] = static_cast<int8_t>(q);
+            }
+            row_out[i] = qv;
+        }
+    }
+};
+
+// Fused split_gate_up + silu(g)*u + per-group (G=64) BF16 -> symmetric INT8 quant.
+// 4 lanes per group of 64 (16 elems/lane), zero SLM, zero barriers.
+struct QuantSwigluGateUpToS8PerGroup64Kernel {
+    static constexpr float kLog2e = 1.4426950408889634f;
+    const bf16* gate_up;
+    int8_t* dst;
+    float* grp_scales;
+    int M;
+    int NG; // FF / 64
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const size_t gid = it.get_global_id(0);
+        const size_t group_idx = gid >> 2;
+        const size_t total_groups = static_cast<size_t>(M) * static_cast<size_t>(NG);
+        if (group_idx >= total_groups) return;
+        const int lane = static_cast<int>(gid & 3u);
+        const size_t m = group_idx / static_cast<size_t>(NG);
+        const size_t g_idx = group_idx - m * static_cast<size_t>(NG);
+        const size_t ff8 = static_cast<size_t>(NG) << 3;
+        const size_t src_base8 = (m * (ff8 << 1)) + (g_idx << 3) + static_cast<size_t>(lane) * 2u;
+        const size_t dst_base8 = (group_idx << 3) + static_cast<size_t>(lane) * 2u;
+
+        const auto* in8 = reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_up);
+        auto* out8 = reinterpret_cast<sycl::vec<int8_t, 8>*>(dst);
+        const sycl::vec<bf16, 8> g0 = in8[src_base8];
+        const sycl::vec<bf16, 8> g1 = in8[src_base8 + 1];
+        const sycl::vec<bf16, 8> u0 = in8[src_base8 + ff8];
+        const sycl::vec<bf16, 8> u1 = in8[src_base8 + ff8 + 1];
+
+        sycl::vec<float, 8> f0, f1;
+        float lmax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float ga = static_cast<float>(g0[j]);
+            const float ua = static_cast<float>(u0[j]);
+            const float va = (ga / (1.0f + sycl::native::exp2(sycl::fmin(-ga * kLog2e, 88.0f)))) * ua;
+            f0[j] = va;
+            lmax = sycl::fmax(lmax, sycl::fabs(va));
+
+            const float gb = static_cast<float>(g1[j]);
+            const float ub = static_cast<float>(u1[j]);
+            const float vb = (gb / (1.0f + sycl::native::exp2(sycl::fmin(-gb * kLog2e, 88.0f)))) * ub;
+            f1[j] = vb;
+            lmax = sycl::fmax(lmax, sycl::fabs(vb));
+        }
+        auto sg = it.get_sub_group();
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sg, lmax, 1u));
+        lmax = sycl::fmax(lmax, sycl::permute_group_by_xor(sg, lmax, 2u));
+
+        const float scale = (lmax > 0.0f) ? (lmax / 127.0f) : 1.0f;
+        const float inv_scale = (lmax > 0.0f) ? (127.0f / lmax) : 0.0f;
+        if (lane == 0) grp_scales[group_idx] = scale;
+
+        sycl::vec<int8_t, 8> q0, q1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int a = static_cast<int>(sycl::rint(f0[j] * inv_scale));
+            int b = static_cast<int>(sycl::rint(f1[j] * inv_scale));
+            q0[j] = static_cast<int8_t>(a > 127 ? 127 : (a < -127 ? -127 : a));
+            q1[j] = static_cast<int8_t>(b > 127 ? 127 : (b < -127 ? -127 : b));
+        }
+        out8[dst_base8] = q0;
+        out8[dst_base8 + 1] = q1;
+    }
+};
+
 struct MatmulKey {
     int M, N, K, G, mode;
     bool operator==(const MatmulKey& o) const noexcept {
@@ -667,6 +857,119 @@ bool try_onednn_int4sym_prefill(
     return true;
 }
 
+bool try_onednn_int4sym_swiglu_down_prefill(
+    Context& ctx,
+    const Tensor& gate_up_bf16,
+    const Tensor& w_packed_aurex,
+    const Tensor& scales_bf16,
+    Tensor& out_bf16,
+    int rows,
+    int out_features,
+    int ff_dim,
+    int group_size,
+    bool w_is_s4_ba) {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_FUSED_SWIGLU_QUANT", true);
+    if (!s_en || !onednn_int4sym_prefill_enabled()) return false;
+    if (rows < 64 || group_size != 64) return false;
+    if ((ff_dim % 64) != 0 || (out_features % 16) != 0) return false;
+    if (gate_up_bf16.dtype() != aila::DType::bf16 || out_bf16.dtype() != aila::DType::bf16) return false;
+    if (scales_bf16.dtype() != aila::DType::bf16) return false;
+    if ((reinterpret_cast<std::uintptr_t>(gate_up_bf16.data()) & 15u) != 0) return false;
+
+    int mode = onednn_w4a8_mode();
+    if (mode == 3) mode = (ff_dim == 6656) ? 1 : 2;
+    if (mode != 1 && mode != 2) return false;
+
+    const int M = rows;
+    const int N = out_features;
+    const int K = ff_dim;
+    const int G = K / group_size;
+    const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K / 2);
+    if ((w_bytes & 3u) != 0) return false;
+    const size_t s8_bytes = static_cast<size_t>(M) * static_cast<size_t>(K);
+    const size_t ss_elems = (mode == 1) ? static_cast<size_t>(M)
+                                        : (static_cast<size_t>(M) * static_cast<size_t>(G));
+
+    auto& st = get_state(ctx);
+    std::lock_guard<std::mutex> slk(st.mu);
+    auto& entry = st.get_matmul(M, N, K, group_size, mode);
+    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, 0u, entry.sp_bytes, s8_bytes, ss_elems);
+    auto& q = ctx.queue();
+
+    void* wei_ptr = const_cast<void*>(w_packed_aurex.data());
+    if (!w_is_s4_ba) {
+        wei_ptr = st.w_s4_scratch;
+        const auto w_addr = reinterpret_cast<std::uintptr_t>(w_packed_aurex.data());
+        if ((w_bytes & 15u) == 0 && (w_addr & 15u) == 0) {
+            const size_t n_u4 = w_bytes >> 4;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Vec4Kernel{
+                               reinterpret_cast<const sycl::uint4*>(w_packed_aurex.data()),
+                               reinterpret_cast<sycl::uint4*>(st.w_s4_scratch),
+                               n_u4});
+        } else {
+            const size_t n_u32 = w_bytes >> 2;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Kernel{
+                               reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
+                               reinterpret_cast<uint32_t*>(st.w_s4_scratch),
+                               n_u32});
+        }
+    }
+
+    void* scales_ptr = static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
+
+    // Fused split_gate_up + silu(g)*u + dynamic INT8 quant directly into src_s8_scratch.
+    if (mode == 1) {
+        const size_t wg = 256;
+        const int ff8 = K >> 3;
+        if (ff8 <= 2 * 256) {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantSwigluGateUpToS8PerRowGrfKernel<2>{
+                               reinterpret_cast<const bf16*>(gate_up_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else if (ff8 <= 4 * 256) {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantSwigluGateUpToS8PerRowGrfKernel<4>{
+                               reinterpret_cast<const bf16*>(gate_up_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else if (ff8 <= 5 * 512) {
+            const size_t wg512 = 512;
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg512, wg512),
+                           QuantSwigluGateUpToS8PerRowGrfKernel<5>{
+                               reinterpret_cast<const bf16*>(gate_up_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantSwigluGateUpToS8PerRowKernel{
+                               reinterpret_cast<const bf16*>(gate_up_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        }
+    } else {
+        const size_t total_lanes = static_cast<size_t>(M) * static_cast<size_t>(G) * 4u;
+        const size_t wg = 256;
+        const size_t g1 = ((total_lanes + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(g1, wg),
+                       QuantSwigluGateUpToS8PerGroup64Kernel{
+                           reinterpret_cast<const bf16*>(gate_up_bf16.data()),
+                           st.src_s8_scratch, st.src_scale_scratch, M, G});
+    }
+    st.last_q_valid = false;
+
+    entry.sm.set_data_handle(static_cast<void*>(st.src_s8_scratch));
+    entry.wm.set_data_handle(wei_ptr);
+    entry.dm.set_data_handle(out_bf16.data());
+    entry.wsm.set_data_handle(scales_ptr);
+    if (entry.has_ssm) entry.ssm.set_data_handle(st.src_scale_scratch);
+    if (entry.has_spm) entry.spm.set_data_handle(st.dnnl_scratch);
+    entry.mm.execute(st.strm, entry.args);
+    return true;
+}
+
 } // namespace aila::muse
 
 #else
@@ -680,6 +983,11 @@ bool repack_aurex_to_onednn_s4_inplace(Context&, Tensor&, int, int) { return fal
 
 bool try_onednn_int4sym_prefill(
     Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int, bool, bool) {
+    return false;
+}
+
+bool try_onednn_int4sym_swiglu_down_prefill(
+    Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int, bool) {
     return false;
 }
 

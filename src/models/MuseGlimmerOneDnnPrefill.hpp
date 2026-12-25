@@ -32,6 +32,21 @@ bool try_onednn_int4sym_prefill(
     bool w_is_s4_ba = false,
     bool reuse_quantized_src = false);
 
+// Fuses split_gate_up + silu(g)*u + dynamic INT8 quantization (ptok or pgrp64)
+// directly into oneDNN s8 x s4 g64 down_proj, eliminating the intermediate BF16
+// [rows, FF] round-trip (~7.36 GB/chunk saved at rows=1024, FF=19968, 30L).
+bool try_onednn_int4sym_swiglu_down_prefill(
+    Context& ctx,
+    const Tensor& gate_up_bf16,
+    const Tensor& w_packed,
+    const Tensor& scales_bf16,
+    Tensor& out_bf16,
+    int rows,
+    int out_features,
+    int ff_dim,
+    int group_size,
+    bool w_is_s4_ba = false);
+
 bool onednn_int4sym_prefill_enabled() noexcept;
 
 // 0 = bf16 x s4 g64 (default), 1 = s8 x s4 g64 per-token + binary_mul post-op,

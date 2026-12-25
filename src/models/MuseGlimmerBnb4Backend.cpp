@@ -1830,9 +1830,17 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     } else if (!layer.int4_gate_up_proj.valid()) {
         swiglu_done = layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows);
     }
+    bool down_done = false;
     if (!swiglu_done) {
         forward_proj(layer.gate_up_proj, layer.int4_gate_up_proj, buf_.normed, buf_.gate_up);
-        if (rows == 1) {
+        if (rows >= 64 && layer.int4_down_proj.valid() &&
+            aila::muse::try_onednn_int4sym_swiglu_down_prefill(
+                ctx, buf_.gate_up,
+                layer.int4_down_proj.packed, layer.int4_down_proj.scales,
+                buf_.proj_out, rows, H, FF,
+                layer.int4_down_proj.group_size, layer.int4_down_proj.s4_ba)) {
+            down_done = true;
+        } else if (rows == 1) {
             ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
         } else {
             ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, rows, FF);
@@ -1840,7 +1848,9 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         }
     }
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_gu += prof_ms(pt0, pt1); pt0 = pt1; }
-    forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
+    if (!down_done) {
+        forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
+    }
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_down += prof_ms(pt0, pt1); pt0 = pt1; }
 
     // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add,
