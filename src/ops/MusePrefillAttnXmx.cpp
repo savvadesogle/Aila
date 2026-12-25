@@ -76,6 +76,11 @@ struct MuseAttnPrefillGqa16XmxKernel {
     int window;
     float scale_log2e;
 
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
 
@@ -278,20 +283,305 @@ struct MuseAttnPrefillGqa16XmxKernel {
 };
 
 template <bool Pow2Ring, bool IsRing, bool HasGate>
+struct MuseAttnPrefillGqa16Xmx4RowKernel {
+    static constexpr int kRowsPerWg = 4;
+    static constexpr int kWg = kRowsPerWg * 2;        // 8 threads: 4 query rows x 2 d_halves (64 dims each)
+    static constexpr int kD = 128;
+    static constexpr int kDSlice = 64;
+    static constexpr int kGTile = 8;                  // 8 Q heads per WG
+    static constexpr int kAccElems = kGTile * 8;      // 64 floats
+    static constexpr int kAElems = kGTile * 16;       // 128 bf16
+    static constexpr int kThreadFloats = 2 * kAccElems; // 128 floats (two 8-key halves)
+    // SLM layout (12 KB total, 1 WG uses only 96 persistent GRFs/thread):
+    //   [0,    4096): K transposed B_bf [th=2][dh=2][ks=4][64 uint32_t]
+    //   [4096, 8192): V raw bf16        [16 keys][128 bf16]
+    //   [8192,12288): S partial sums    [r_loc=4][dh=2][128 floats]
+    static constexpr uint32_t kKBase = 0u;
+    static constexpr uint32_t kVBase = 4096u;
+    static constexpr uint32_t kSBase = 8192u;
+    static constexpr uint32_t kSlmBytes = 12288u;
+
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    const bf16* gate;
+    bf16* O;
+    int rows;
+    int start_pos;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    int window;
+    float scale_log2e;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+
+        const int group_id = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id()); // 0..7
+        const int r_loc = tid >> 1;                                 // 0..3
+        const int dh = tid & 1;                                     // 0 or 1
+        const int d_base = dh * kDSlice;
+
+        const int groups_per_row = num_heads / kGTile;
+        const int row_groups = (rows + kRowsPerWg - 1) / kRowsPerWg;
+        // Heavy-first dispatch across 4-row blocks.
+        const int rg = (row_groups - 1) - (group_id / groups_per_row);
+        const int g_idx = group_id % groups_per_row;
+        const int row0 = rg * kRowsPerWg;
+        const int row_last = (row0 + kRowsPerWg - 1 < rows) ? (row0 + kRowsPerWg - 1) : (rows - 1);
+        const int my_row = row0 + r_loc;
+        const bool row_valid = (my_row < rows);
+        const int h0 = g_idx * kGTile;
+        const int kv_h = h0 / 16;
+        const int mask = cache_rows - 1;
+
+        const int abs_q0 = start_pos + row0;
+        const int abs_ql = start_pos + row_last;
+        const int win_lo = (window > 0 && abs_q0 - window + 1 > 0) ? (abs_q0 - window + 1) : 0;
+        const int win_hi = abs_ql;
+
+        const int my_abs_q = row_valid ? (start_pos + my_row) : abs_q0;
+        const int my_lo = (window > 0 && my_abs_q - window + 1 > 0) ? (my_abs_q - window + 1) : 0;
+        const int my_hi = my_abs_q;
+
+        // Load Q[8, 64] -> 4 x dpas A-operand tiles [8, 16] BF16 (32 GRFs).
+        esimd::simd<bf16, kAElems> Q_reg[4];
+        if (row_valid) {
+#pragma unroll
+            for (int q = 0; q < kGTile; ++q) {
+                const size_t q_off = (static_cast<size_t>(my_row) * static_cast<size_t>(num_heads) +
+                                      static_cast<size_t>(h0 + q)) * kD + d_base;
+                esimd::simd<bf16, 64> qv = esimd::block_load<bf16, 64>(Q + q_off, kA16);
+                Q_reg[0].template select<16, 1>(q * 16) = qv.template select<16, 1>(0);
+                Q_reg[1].template select<16, 1>(q * 16) = qv.template select<16, 1>(16);
+                Q_reg[2].template select<16, 1>(q * 16) = qv.template select<16, 1>(32);
+                Q_reg[3].template select<16, 1>(q * 16) = qv.template select<16, 1>(48);
+            }
+        }
+
+        esimd::simd<float, kAccElems> O_acc[8];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) O_acc[nt] = 0.0f;
+        esimd::simd<float, kGTile> running_max(-1.0e30f);
+        esimd::simd<float, kGTile> running_sum(0.0f);
+        bool has_any_tile = false;
+
+        const size_t kv_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows) * kD;
+        const bf16* k_head = K + kv_base;
+        const bf16* v_head = V + kv_base;
+
+        const esimd::simd<int, 16> iota16(0, 1);
+
+        for (int t0 = win_lo; t0 <= win_hi; t0 += 16) {
+            const int tile_valid = (win_hi + 1 - t0) < 16 ? (win_hi + 1 - t0) : 16;
+            int slots[16];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (i < tile_valid) {
+                    const int abs_k = t0 + i;
+                    if constexpr (IsRing) {
+                        if constexpr (Pow2Ring) slots[i] = abs_k & mask;
+                        else slots[i] = abs_k % cache_rows;
+                    } else {
+                        slots[i] = abs_k;
+                    }
+                } else {
+                    slots[i] = 0;
+                }
+            }
+
+            // Phase 0: threads 0..3 load & transpose K (shared 4x); threads 4..7 load raw V (in parallel!).
+            if (tid < 4) {
+                const int kth = tid >> 1; // 0 or 1
+                const int kdh = tid & 1;  // 0 or 1
+                const int kd_off = kdh * kDSlice;
+                esimd::simd<uint32_t, 32> kr[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t* kp = reinterpret_cast<const uint32_t*>(
+                        k_head + static_cast<size_t>(slots[kth * 8 + j]) * kD + kd_off);
+                    kr[j] = esimd::block_load<uint32_t, 32>(kp, kA16);
+                }
+#pragma unroll
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int u0 = ks * 8;
+                    esimd::simd<uint32_t, 64> B_u32;
+                    B_u32.template select<32, 1>(0) = muse_transpose_8x4_u32_reg(
+                        kr[0].template select<4, 1>(u0).read(),
+                        kr[1].template select<4, 1>(u0).read(),
+                        kr[2].template select<4, 1>(u0).read(),
+                        kr[3].template select<4, 1>(u0).read(),
+                        kr[4].template select<4, 1>(u0).read(),
+                        kr[5].template select<4, 1>(u0).read(),
+                        kr[6].template select<4, 1>(u0).read(),
+                        kr[7].template select<4, 1>(u0).read());
+                    B_u32.template select<32, 1>(32) = muse_transpose_8x4_u32_reg(
+                        kr[0].template select<4, 1>(u0 + 4).read(),
+                        kr[1].template select<4, 1>(u0 + 4).read(),
+                        kr[2].template select<4, 1>(u0 + 4).read(),
+                        kr[3].template select<4, 1>(u0 + 4).read(),
+                        kr[4].template select<4, 1>(u0 + 4).read(),
+                        kr[5].template select<4, 1>(u0 + 4).read(),
+                        kr[6].template select<4, 1>(u0 + 4).read(),
+                        kr[7].template select<4, 1>(u0 + 4).read());
+                    const uint32_t dst_off = kKBase + static_cast<uint32_t>(((kth * 2 + kdh) * 4 + ks) * 256);
+                    esimd::slm_block_store<uint32_t, 64>(dst_off, B_u32);
+                }
+            } else {
+                const int v_t = tid - 4; // 0..3 -> 4 keys each = 16 keys
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int ki = v_t * 4 + r;
+                    const bf16* vp = v_head + static_cast<size_t>(slots[ki]) * kD;
+                    esimd::simd<bf16, 64> v0 = esimd::block_load<bf16, 64>(vp, kA16);
+                    esimd::simd<bf16, 64> v1 = esimd::block_load<bf16, 64>(vp + 64, kA16);
+                    const uint32_t dst_off = kVBase + static_cast<uint32_t>(ki * 256);
+                    esimd::slm_block_store<bf16, 64>(dst_off, v0);
+                    esimd::slm_block_store<bf16, 64>(dst_off + 128u, v1);
+                }
+            }
+            esimd::barrier();
+
+            const bool tile_active = row_valid && (t0 + 15 >= my_lo) && (t0 <= my_hi);
+
+            // Phase 1: Q * K^T from SLM B_bf (all 4 rows reuse the transposed K tile!).
+            if (tile_active) {
+#pragma unroll
+                for (int th = 0; th < 2; ++th) {
+                    esimd::simd<float, kAccElems> s_part(0.0f);
+#pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const uint32_t k_off = kKBase + static_cast<uint32_t>(((th * 2 + dh) * 4 + ks) * 256);
+                        esimd::simd<uint32_t, 64> B_u32 = esimd::slm_block_load<uint32_t, 64>(k_off);
+                        esimd::simd<bf16, 128> B_bf = B_u32.template bit_cast_view<bf16>().read();
+                        s_part = esimd::xmx::dpas<8, kGTile, float>(s_part, B_bf, Q_reg[ks]);
+                    }
+                    const uint32_t s_off = kSBase + static_cast<uint32_t>((tid * kThreadFloats + th * kAccElems) * 4);
+                    esimd::slm_block_store<float, kAccElems>(s_off, s_part);
+                }
+            }
+            esimd::barrier();
+
+            if (tile_active) {
+                const uint32_t row_s_base = kSBase + static_cast<uint32_t>((r_loc * 2) * kThreadFloats * 4);
+                const uint32_t s_stride_bytes = static_cast<uint32_t>(kThreadFloats * 4);
+                const uint32_t h1_off_bytes = static_cast<uint32_t>(kAccElems * 4);
+                esimd::simd<float, kAccElems> s0 =
+                    esimd::slm_block_load<float, kAccElems>(row_s_base) +
+                    esimd::slm_block_load<float, kAccElems>(row_s_base + s_stride_bytes);
+                esimd::simd<float, kAccElems> s1 =
+                    esimd::slm_block_load<float, kAccElems>(row_s_base + h1_off_bytes) +
+                    esimd::slm_block_load<float, kAccElems>(row_s_base + s_stride_bytes + h1_off_bytes);
+
+                const esimd::simd<int, 16> abs_k_vec = iota16 + t0;
+                const esimd::simd_mask<16> invalid_mask = (abs_k_vec < my_lo) | (abs_k_vec > my_hi);
+                const bool full_valid = (t0 >= my_lo) && (t0 + 15 <= my_hi);
+
+                // Phase 2: Online softmax (base-2) with exact hi+lo BF16 P split.
+                esimd::simd<bf16, kAElems> P_hi;
+                esimd::simd<bf16, kAElems> P_lo;
+#pragma unroll
+                for (int q = 0; q < kGTile; ++q) {
+                    esimd::simd<float, 16> sc;
+                    sc.template select<8, 1>(0) = s0.template select<8, 1>(q * 8) * scale_log2e;
+                    sc.template select<8, 1>(8) = s1.template select<8, 1>(q * 8) * scale_log2e;
+                    if (!full_valid) sc.merge(-1.0e30f, invalid_mask);
+                    const float tile_max = esimd::hmax<float>(sc);
+                    const float prev_max = float(running_max[q]);
+                    const float new_max = !has_any_tile ? tile_max : ((tile_max > prev_max) ? tile_max : prev_max);
+                    const float rescale = !has_any_tile ? 0.0f : esimd::exp2(prev_max - new_max);
+                    esimd::simd<float, 16> diff = sc - new_max;
+                    diff = esimd::max<float>(diff, -126.0f);
+                    esimd::simd<float, 16> pf = esimd::exp2(diff);
+                    if (!full_valid) pf.merge(0.0f, invalid_mask);
+                    running_sum[q] = float(running_sum[q]) * rescale + esimd::reduce<float>(pf, std::plus<>{});
+                    running_max[q] = new_max;
+                    esimd::simd<bf16, 16> phi = esimd::convert<bf16>(pf);
+                    esimd::simd<bf16, 16> plo = esimd::convert<bf16>(pf - esimd::convert<float>(phi));
+                    P_hi.template select<16, 1>(q * 16) = phi;
+                    P_lo.template select<16, 1>(q * 16) = plo;
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        O_acc[nt].template select<8, 1>(q * 8) *= rescale;
+                    }
+                }
+                has_any_tile = true;
+
+                // Phase 3: P * V reading V from shared SLM (no global V loads!).
+                esimd::simd<bf16, 128> B_v[8];
+#pragma unroll
+                for (int kp = 0; kp < 8; ++kp) {
+                    const uint32_t ve_off = kVBase + static_cast<uint32_t>((kp * 2 + 0) * 256 + d_base * 2);
+                    const uint32_t vo_off = kVBase + static_cast<uint32_t>((kp * 2 + 1) * 256 + d_base * 2);
+                    esimd::simd<bf16, 64> ve = esimd::slm_block_load<bf16, 64>(ve_off);
+                    esimd::simd<bf16, 64> vo = esimd::slm_block_load<bf16, 64>(vo_off);
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        B_v[nt].template select<8, 2>(kp * 16 + 0) = ve.template select<8, 1>(nt * 8);
+                        B_v[nt].template select<8, 2>(kp * 16 + 1) = vo.template select<8, 1>(nt * 8);
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], B_v[nt], P_hi);
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], B_v[nt], P_lo);
+                }
+            }
+            esimd::barrier();
+        }
+
+        if (!row_valid) return;
+#pragma unroll
+        for (int q = 0; q < kGTile; ++q) {
+            const float rsum = float(running_sum[q]);
+            const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+            esimd::simd<float, 64> out_f;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                out_f.template select<8, 1>(nt * 8) = O_acc[nt].template select<8, 1>(q * 8) * inv_sum;
+            }
+            const size_t out_off = (static_cast<size_t>(my_row) * static_cast<size_t>(num_heads) +
+                                    static_cast<size_t>(h0 + q)) * kD + d_base;
+            if constexpr (HasGate) {
+                esimd::simd<float, 64> gv = esimd::convert<float>(esimd::block_load<bf16, 64>(gate + out_off, kA16));
+                esimd::simd<float, 64> sig = 1.0f / (1.0f + esimd::exp(-gv));
+                out_f *= sig;
+            }
+            esimd::block_store<bf16, 64>(O + out_off, esimd::convert<bf16>(out_f), kA16);
+        }
+    }
+};
+
+template <bool Pow2Ring, bool IsRing, bool HasGate>
 void launch_xmx(
     sycl::queue& q,
     const bf16* q_ptr, const bf16* k_cache, const bf16* v_cache,
     const bf16* gate_ptr, bf16* out_ptr,
     int rows, int start_pos, int num_heads, int num_kv_heads,
     int cache_rows, int window, float scale_log2e) {
+    static const bool s_4row = aila::env::read_flag("AILA_MUSE_XMX_PREFILL_4ROW", true);
+    if (s_4row && rows >= 4) {
+        using KT4 = MuseAttnPrefillGqa16Xmx4RowKernel<Pow2Ring, IsRing, HasGate>;
+        const int groups_per_row = num_heads / KT4::kGTile;
+        const int row_groups = (rows + KT4::kRowsPerWg - 1) / KT4::kRowsPerWg;
+        const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * KT4::kWg), sycl::range<1>(KT4::kWg)),
+            KT4{q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+                rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+        return;
+    }
     using KT = MuseAttnPrefillGqa16XmxKernel<Pow2Ring, IsRing, HasGate>;
     const int groups_per_row = num_heads / KT::kGTile;
     const size_t total_wgs = static_cast<size_t>(rows) * static_cast<size_t>(groups_per_row);
-    const sycl::ext::oneapi::experimental::properties props{
-        sycl::ext::intel::experimental::grf_size<256>};
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(total_wgs * KT::kWg), sycl::range<1>(KT::kWg)),
-        props,
         KT{q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
            rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
 }
