@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C7-2`** закрыт: **`7K` (`6783` свежих токенов, `BF16` KV, `30,22`, `(0,1)`) чистый prefill `2.575 s` (`2,634 tok/s` `ptok`) / `2.640 s` (`2,569 tok/s` `hybrid`), `Stage 0` `487.92 → 389.48 ms` (`−20.2%`), `0` спиллов, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C6-3 v2`** (`s8×s8/u8×s8 dpas K=32`) закрыт: **`INT8` global KV (`370.5` vs `572.0 MiB`, `−35.2%`) теперь БЫСТРЕЕ `BF16` KV на prefill `attn_sdpa` (`130.75` vs `135.37 ms` @ `pos=4418`, `141.18` vs `147.42 ms` @ `pos=5442`, `2,656 tok/s` `PROF=0`), `0` спиллов, `0 UTF-8`, `0 Event 4101`!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C7-2` (поверх `7fb8504`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C6-3 v2` (поверх `bb2b9ca`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@C7-2 ↔ Aurex@f8f07aa`** — всегда указывать оба sha. Сборка на `2× Intel Xeon E5-2699 v3` (36C/72T, 128 GB): использовать **`-j 32`**.
+Пара **`Aila@C6-3v2 ↔ Aurex@f8f07aa`** — всегда указывать оба sha. Сборка на `2× Intel Xeon E5-2699 v3` (36C/72T, 128 GB): использовать **`-j 32`**.
 
 ### КРИТИЧЕСКАЯ ПОПРАВКА по маппингу GPU (25.12, `sycl-ls` + `Win32_VideoController` + скриншот Task Manager)
 
@@ -42,7 +42,14 @@
 | **C6-5** | `f081282` + `Aurex f8f07aa` | one-shot in-place `oneDNN s4 format_tag::ba` repack при загрузке (`AILA_MUSE_ONEDNN_S4_INPLACE=1`, −133 MiB/GPU, `29 GB/chunk` repack убран) | **`2.08 s`** (`1.45×`) | **`1.88 s`** (`2.46×`) / `7K: 4.378 s` | **`1.92 s`** (`2.57×`) / `14K: 5.61 s` |
 | **C6-2e** | `51f3771` | `SingleP=true` в `32-key` XMX prefill attn (`AILA_MUSE_XMX_SINGLE_P=1`, 32→16 `P·V dpas` + `exp2`) | — | `attn_sdpa 142.67→135.52 ms` | `7K+16t`: `4.336 s`, **`EAL=4.103`** |
 | **C7-1** | `7fb8504` | opt-in **`oneDNN 3.11.4 s8×s4 g64`** prefill (`AILA_MUSE_ONEDNN_W4A8`, `default=0`): `f32` weight scales + fused `binary_mul {M,1}` post-op (`mode=1 ptok`, `2 pgrp64`, `3 hybrid`) | — | `mode=1`: **`3.923 s`** (`428.86 ms/chunk`, `2,139 t/s`), `EAL=3.873` | `mode=3 hybrid`: **`3.97 s`** (`436.10 ms/chunk`), **`EAL=4.019`** |
-| **C7-2** | *(current)* | GRF-кэш 1-проходной `QuantBf16ToS8PerRowGrfKernel<2/4/5>` (0 спиллов, `uint16_t` max) + `reuse_quantized_src` (`qkv→attn_gate`) + кэш `dnnl::memory`/`args` (`set_data_handle`, 0 heap-alloc) | `PROF=1`: `3.63 s` (`ptok`) / `3.68 s` (`hyb`) | **`PROF=0`: `2.575 s` (`2,634 t/s`!)**, `3.349 s` w/ 16t | **`hyb`: `2.640 s` (`2,569 t/s`!)**, `3.437 s` w/ 16t |
+| **C7-2** | `bb2b9ca` | GRF-кэш 1-проходной `QuantBf16ToS8PerRowGrfKernel<2/4/5>` (0 спиллов, `uint16_t` max) + `reuse_quantized_src` (`qkv→attn_gate`) + кэш `dnnl::memory`/`args` (`set_data_handle`, 0 heap-alloc) | `PROF=1`: `3.63 s` (`ptok`) / `3.68 s` (`hyb`) | **`PROF=0`: `2.575 s` (`2,634 t/s`!)**, `3.349 s` w/ 16t | **`hyb`: `2.640 s` (`2,569 t/s`!)**, `3.437 s` w/ 16t |
+| **C6-3 v2** | *(current)* | нативный **`s8×s8` (`Q·K^T`, `K=32`) + `u8×s8` (`P·V` со свёрткой `v_scale` в `P_u8`, `262 TOPS`)** в `GlobalInt8PrefillXmxI8DpasKernel` (`16.6 KB` SLM, `AILA_MUSE_GLOBAL_KV_INT8_DPAS=1`) | `dpas=0→1`: `3.94→` **`3.75 s`** (`PROF=1`) | **`attn_sdpa`: `159.20→130.75 ms`** (`−17.9%`, **`−3.4%` быстрее `BF16` KV!**) | **`PROF=0`: `2.554 s` (`2,656 t/s`!)**, `3.441 s` w/ 16t |
+
+- **Профиль качества `eval_quality_suite.py` (`bf16_ref` / `w4a8_ptok` / `w4a8_hyb` / `gi8_kv`, `max_tokens=512`, `0 UTF-8`, `0 Event 4101`):**
+  - `json_strict` (`stop`) и `summary_en` (`4/4` факта, `Jaccard=0.995–1.000`): **4/4 PASS** во всех конфигах.
+  - `math_exact`: `bf16_ref` и `w4a8_ptok` PASS (`10:24, 154.8`); `w4a8_hyb` и `gi8_kv` оба дошли до верного `264 / 160` и упёрлись в `max_tokens=512` (из-за эха промпта в `<think>`).
+  - `needle_en` (`1585t`) / `needle_ru` (`1480t`): все 3 новых конфига **`100%` побайтово совпали с `bf16_ref`** (`3038/3038`, `2292/2292`, `Jaccard=1.000`); для завершения ответов после `<think>` нужен прогон с `max_tokens=1536`.
+  - Следующий самый крупный рычаг (**`C6-2f`**): портировать этот же `s8×s8 / u8×s8 dpas K=32` на **39 `BF16` sliding-слоёв** (`MusePrefillAttnXmx.cpp`) с on-the-fly квантизацией плиток — сейчас `attn_sdpa` занимает `33–35%` чанка!
 
 - **Профиль `C7-2` (`Stage 0 [0,30)`, `rows=1024, pos=4418`, `0 Event 4101`):**
   - `mode=1 (ptok)`: `qkv_gate 48.07→` **`29.29 ms`** (`1.69×` к `C6-2e`), `o_proj 23.53→` **`17.90 ms`**, `mlp_gu 126.81→` **`117.82 ms`** (`1.46×`), `mlp_down 71.53→` **`65.60 ms`**, `attn_sdpa 135.38 ms` (**теперь `34.8%` чанка!**), **`sum 487.92→389.48 ms` (`−20.2%`)**;
