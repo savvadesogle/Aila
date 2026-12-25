@@ -7,8 +7,14 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C6-3 v6` (поверх `a719ef5`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `88e9711` (`C6-3 v6`, поверх `a719ef5` `C8-1`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
+
+- **Бинари и тестовые артефакты (25.12):**
+  - `build-aot/AilaWorker.exe` и `AilaMuseGlimmerPpTests.exe` содержат `C6-3 v6` (`88e9711`); `build-server/AilaServer.exe` синхронизирован на `buildId = aila-0.4.2-abi1-a719ef50a9a8f654d4be67a7c9fa04438c716674` (совместим, т.к. после `a719ef5` правился только `MuseGlobalKvInt8.cpp` — при следующей полной пересборке `build-aot` обязательно пересобрать `build-server` под актуальный `HEAD`).
+  - **Критический факт по `oneAPI 2026.1.1` ESIMD (`test_dp4a.cpp` на `level_zero:0`):** `esimd::dp4a<int32_t>(acc, src1, src2) = acc + dot4(src1, src2)` (а **не** `(src0, src1, acc)` — подтверждено: `dp4a(a,b,100)=67307185`, `dp4a(100,a,b)=170`, `dp4a(0,a,b)=70`).
+  - **L0 dead-arg ловушка (`C6-3 v6`):** `GlobalInt8Stage1EsimdDp4aCtrlKernel<false>` отбросил неиспользуемый `rows` (`got=13, expected=14`); решено явным разделением на 13-arg `GlobalInt8Stage1EsimdDp4a1RCtrlKernel` и 14-arg `...2RCtrlKernel`.
+  - **Дефолты пока оставлены opt-in** (кроме `AILA_MUSE_FUSED_SWIGLU_QUANT=1`). Кандидаты на включение по умолчанию после решения пользователя: `W4A8=1` (или `3`), `RING_PREFILL_INT8=1`, `I8_DPAS_1BAR=2`, `GLOBAL_KV_INT8=1`, `GI8_DECODE_DP4A=1`, `auto micro_chunk=768`.
 
 - **Качество `eval_quality_suite.py --max-tokens 1536` (`0 UTF-8`, `0 Event 4101`):**
   - `bf16_ref`: **6/6 PASS** (`math_exact` 1253t stop, `code_unit` 6/6, `json_strict` ok, `needle_en/ru` PASS, `summary_en` 4/4).

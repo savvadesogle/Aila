@@ -1,6 +1,6 @@
 # Aila — Сборка и запуск (Muse Glimmer 1.5-30B, Intel Arc A770, Windows)
 
-Актуально для связки **`Aila@0c78846` (`feat/muse-glimmer-15`) ↔ `Aurex@f8f07aa` (`feat/int4sym-kernels`)**.
+Актуально для связки **`Aila@88e9711` (`feat/muse-glimmer-15`) ↔ `Aurex@f8f07aa` (`feat/int4sym-kernels`)**.
 
 ---
 
@@ -194,12 +194,13 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 
 ## 5. Готовые пресеты запуска
 
-### 5.1 Максимальный Prefill (`2,795 tok/s` на `7K`, `370.5 MiB` KV, headless `0,1`)
+### 5.1 Максимальный Prefill + Decode (`3,184 tok/s` на `7K`, `3,073` на `14K`, `2,548–2,595` на `30K`, `−35.2%` KV VRAM, headless `0,1`)
 
 ```powershell
 $env:AILA_MUSE_ONEDNN_PREFILL='1'
 $env:AILA_MUSE_ONEDNN_S4_INPLACE='1'
 $env:AILA_MUSE_ONEDNN_W4A8='1'          # или '3' (hybrid)
+$env:AILA_MUSE_FUSED_SWIGLU_QUANT='1'   # C8-1: слитый split_gate_up + silu + quant_s8
 $env:AILA_MUSE_LM_HEAD_INT4SYM='1'
 $env:AILA_MUSE_FAST_PREFILL_ATTN='1'
 $env:AILA_MUSE_XMX_PREFILL_ATTN='1'
@@ -208,10 +209,12 @@ $env:AILA_MUSE_XMX_PREFILL_32KEY='1'
 $env:AILA_MUSE_XMX_SINGLE_P='1'
 $env:AILA_MUSE_FUSED_PREFILL_NORM='1'
 $env:AILA_MUSE_FUSED_PREFILL_PREP='1'
-$env:AILA_MUSE_GLOBAL_KV_INT8='1'       # '0' для более быстрого BF16 decode (2,722 t/s prefill)
+$env:AILA_MUSE_GLOBAL_KV_INT8='1'       # с DP4A=1 быстрее BF16 KV и на prefill, и на decode!
 $env:AILA_MUSE_GLOBAL_KV_INT8_DPAS='1'
 $env:AILA_MUSE_RING_PREFILL_INT8='1'
 $env:AILA_MUSE_I8_DPAS_G16='1'
+$env:AILA_MUSE_I8_DPAS_1BAR='2'         # C8-1: 8-row full-D128, 1 барьер/32 ключа
+$env:AILA_MUSE_GI8_DECODE_DP4A='1'      # C6-3 v6: ESIMD dp4a decode (30K: ~22.3–24.1 t/s)
 $env:AILA_MUSE_PROFILE_VERIFY='0'
 
 C:\aila\Aila\build-server\AilaServer.exe `
@@ -221,7 +224,7 @@ C:\aila\Aila\build-server\AilaServer.exe `
   --model-id muse-glimmer `
   --host 127.0.0.1 --port 8080 `
   --context 32768 --sessions 1 --decode-batch-size 1 `
-  --pp-devices 0,1 --pp-split 30,22
+  --pp-devices 0,1 --pp-split 26,26 --pp-prefill-micro-chunk 768
 ```
 
 ### 5.2 Максимальный Single-Stream Decode (`DFlash-2 Q5`, до `156 tok/s`)
@@ -235,9 +238,12 @@ $env:AILA_MUSE_LM_HEAD_INT4SYM='1'
 $env:AILA_MUSE_ONEDNN_PREFILL='1'
 $env:AILA_MUSE_ONEDNN_S4_INPLACE='1'
 $env:AILA_MUSE_ONEDNN_W4A8='3'          # hybrid (ближе к BF16×s4 по качеству)
-$env:AILA_MUSE_GLOBAL_KV_INT8='0'       # BF16 KV для макс. скорости decode
+$env:AILA_MUSE_FUSED_SWIGLU_QUANT='1'
+$env:AILA_MUSE_GLOBAL_KV_INT8='1'       # быстрее BF16 KV и −35.2% VRAM при DP4A=1
 $env:AILA_MUSE_RING_PREFILL_INT8='1'
 $env:AILA_MUSE_I8_DPAS_G16='1'
+$env:AILA_MUSE_I8_DPAS_1BAR='2'
+$env:AILA_MUSE_GI8_DECODE_DP4A='1'
 
 C:\aila\Aila\build-server\AilaServer.exe `
   --model T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym `
@@ -246,8 +252,10 @@ C:\aila\Aila\build-server\AilaServer.exe `
   --model-id muse-glimmer `
   --host 127.0.0.1 --port 8080 `
   --context 8192 --sessions 1 --decode-batch-size 1 `
-  --pp-devices 0,1 --pp-split 30,22
+  --pp-devices 0,1 --pp-split 30,22 --pp-prefill-micro-chunk 768
 ```
+
+*(Для длинных контекстов `16K–32K` с `DFlash-2` можно использовать `--pp-split 26,26` — проверено, работает чисто без ошибок.)*
 
 ### 5.3 Максимальная многопоточная пропускная способность (`2× PP=2` → `B=32` до `450 tok/s`)
 
@@ -273,9 +281,16 @@ C:\aila\Aila\build-server\AilaServer.exe `
     -ExtraEnv 'AILA_MUSE_ONEDNN_PREFILL=1;AILA_MUSE_ONEDNN_W4A8=1;AILA_MUSE_RING_PREFILL_INT8=1;AILA_MUSE_I8_DPAS_G16=1'
   ```
 - **Живой чат + `EAL`:** `python C:\aila\_research\mg15_pp\run_live_chat.py --tag my_live --pp-devices 0,1 --split 30,22`
-- **Автопроверка качества (6 неповторяющихся задач):**
+- **Автопроверка качества (6 неповторяющихся задач, с `env.ps1`!):**
   ```powershell
-  python C:\aila\_research\mg15_pp\eval_quality_suite.py --configs bf16_ref,w4a8_ptok,w4a8_hyb,gi8_kv
+  . C:\aila\_research\mg15_pp\env.ps1
+  python C:\aila\_research\mg15_pp\eval_quality_suite.py `
+    --configs bf16_ref,w4a8_ptok,w4a8_hyb,gi8_kv,all_i8_g16 --max-tokens 1536
+  ```
+- **Свип prefill/decode по длинам (`7K/14K/30K`), сплиту PP=2 и `micro_chunk` (`--reuse-sessions 0`):**
+  ```powershell
+  . C:\aila\_research\mg15_pp\env.ps1
+  python C:\aila\_research\mg15_pp\sweep_c82.py --mode all --gen-tokens 1 --context 36864
   ```
 - **Пуш в GitHub (если протух `GH_TOKEN`):**
   ```powershell
