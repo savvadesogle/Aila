@@ -7,8 +7,8 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-3` (поверх `e3b8199` `C9-2`, `566104f` `C9-1`, `62c6d3c`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
-| `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-4` (поверх `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `e9a40f4` (`C9-4` BK=256 SplitK=2/4, поверх `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **`C9-3` `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1` default) + `--sessions 32` (`InferenceProtocol.hpp`, `ServerConfig.cpp`, `Model.cpp`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
   - Включены `SupportsPipelinePingPong()` / `ForwardDecodeStage0()` / `ForwardDecodeStageTail()` (микробатчи `B/2 + B/2`, `hostTokenIds` без лишнего D2H, `ops::argmax` на GPU 1 без `6.4 MB` D2D logits copy).
@@ -16,7 +16,12 @@
   - **`2× A770 (0,1)`, `26,26`, `int4sym lm_head` (`c93_pp_b32_i4head_2626.json`, `6/6` exact `sample0`/`sample1` match, `bad_utf8=0`, `0 Event 4101`):**
     - `short`: `B=1` `25.74` | `B=2` **`46.72 (+34.8%)`** | `B=4` `66.74` | `B=8` `126.48` | `B=16` **`234.57 (+4.9%)`** | **`B=32` `411.75 tok/s` (`9.95s` wall, `16.00×` к `B=1`, `+19.5%` быстрее `1× B70 344.65`!)**.
     - `2K` (`2,362` tok/req, w/ prefill): `B=1` `21.11` | `B=2` **`39.43 (+35.8%)`** | `B=4` `50.87` | `B=8` `84.99` | `B=16` `131.92` | **`B=32` `175.94 tok/s`** (`75,578` prompt + `4,096` gen tok за `23.28s`).
-  - *(Найден пре-существующий баг `reuse_sessions=1`: при реюзе сессии на более короткий/другой промпт `MuseGlimmerBnb4Backend::Truncate` бросает `rewind of 2337 tokens exceeds the retained sliding ring rewind of 2048 tokens; call Reset() to re-prefill instead` — записано в BACKLOG.)*
+- **`C9-4` Профиль `verify(16)` + `BK=256 SplitK` (`MuseGlimmerL0Decode.cpp`, `Aurex/src/kernels/quant_nf4_gemm.cpp`):**
+  - A/B `DFlash-2 Q5 + INT4Sym lm_head` (`26,26`, `0,1`, `0 Event 4101`): `INT8 dp4a` **быстрее `BF16` KV** и на живом чате (`c94_df2_i8_2626` vs `c94_df2_bf16_2626`): `math 82.24 vs 61.10`, `code 44.30 vs 43.86`, `ru_free 38.96 vs 34.66`, `verify(16) 62.78 vs 63.41 ms`, `EAL 3.977 vs 3.714`.
+  - Точный профиль `AILA_MUSE_VERIFY_L0_PROF=1` (`c94_b256_sk1_samebin_err.log`, `26,26`, `rows=16`): `Stage 0 bb=28.404 ms`, `Stage 1 bb=28.352 + head=2.235 = 30.587 ms` → **GPU `58.992 ms`** (из `62.49 ms` wall; `~3.50 ms` = PP `Send/Recv` + `argmax`). По слою (L0): `mlp_gu 0.482`, `mlp_down 0.325`, `qkv_gate 0.185`, `o_proj 0.100`, `attn 0.041`, `norms 0.035`, `prep 0.013 ms`.
+  - Отбраковано: `EsimdInt4SymGemm16x256TripleKernel` (`Q+K+V` в `DFlash-2 draft`): нейтрально (`10.285→10.300 ms`), откачено.
+  - Opt-in **`EsimdInt4SymGemm16x256SplitKKernel<2/4>`** (`Aurex e9a40f4`, `AILA_I4_16X256_SK=4`, `default=1`): **`mlp_down 0.325→0.297 ms (−8.6%)`**, **`o_proj 0.100→0.092 ms (−8.0%)`**, **GPU `verify(16) 58.992→57.747 ms (−1.25 ms)`**, wall `62.49→62.03 ms` (`SK=2`: `59.899 ms`). Оставлено opt-in (из-за `+0.013 ms` на `mlp_gu` от L2-конкуренции за `splitk_part_scratch` и дрейфа `EAL 3.99→3.78` на `<think>`); кандидат на `K>=16384` + отдельный буфер.
+  - *(Найден пре-существующий баг `reuse_sessions=1`: при реюзе сессии >`2048` ток. `MuseGlimmerBnb4Backend::Truncate` бросает `rewind of 2337 tokens exceeds the retained sliding ring rewind of 2048 tokens; call Reset() to re-prefill instead` — записано в BACKLOG `C9-3b`.)*
 
 - **Бинари и тестовые артефакты (25.12):**
   - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` синхронизированы (`build-server` под `566104f`; после коммита `C9-2` пересинхронизировать `buildId`).

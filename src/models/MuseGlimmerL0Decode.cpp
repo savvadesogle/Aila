@@ -746,6 +746,10 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
     float* attn_partials = nullptr;
     float* splitk_part_scratch = nullptr;
     size_t splitk_part_bytes = 0;
+    uint64_t* h_prof_ts = nullptr;
+    double prof_tick_ns = 0.0;
+    int prof_steps = 0;
+    double prof_sum[10]{};
     uint64_t clock = 0;
     std::array<Entry, kMaxSlots> entries{};
 
@@ -765,6 +769,7 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
             if (h_embed_rows) { zeMemFree(zctx, h_embed_rows); h_embed_rows = nullptr; }
             if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
             if (splitk_part_scratch) { zeMemFree(zctx, splitk_part_scratch); splitk_part_scratch = nullptr; }
+            if (h_prof_ts) { zeMemFree(zctx, h_prof_ts); h_prof_ts = nullptr; }
         }
     }
 };
@@ -855,6 +860,17 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
         l0_check(zeEventPoolCreate(zctx, &epd, 1, &zdev, &plan->ev_pool), "L0Verify zeEventPoolCreate");
         ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
         l0_check(zeEventCreate(plan->ev_pool, &ed, &plan->ev_done), "L0Verify zeEventCreate");
+        static const bool s_vprof = aila::env::read_flag("AILA_MUSE_VERIFY_L0_PROF", false);
+        if (s_vprof) {
+            plan->h_prof_ts = static_cast<uint64_t*>(alloc_host(12 * sizeof(uint64_t)));
+            std::memset(plan->h_prof_ts, 0, 12 * sizeof(uint64_t));
+            ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, nullptr};
+            if (zeDeviceGetProperties(zdev, &dp) == ZE_RESULT_SUCCESS && dp.timerResolution > 0) {
+                plan->prof_tick_ns = (dp.timerResolution > 1000000ULL)
+                    ? (1e9 / static_cast<double>(dp.timerResolution))
+                    : static_cast<double>(dp.timerResolution);
+            }
+        }
         session.l0_verify_plan_ = std::move(plan);
     }
 
@@ -975,8 +991,10 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 actx, cl, hidden_ptr, first_layer.input_ln_weight->data_as<bf16>(),
                 normed_ptr, rows, H, cfg_.rms_norm_eps);
             l0_barrier(cl);
+            if (plan.h_prof_ts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 0, nullptr, 0, nullptr);
 
             for (int i = l_begin; i < l_end; ++i) {
+                const bool ts_l = (plan.h_prof_ts != nullptr) && (i == l_begin);
                 const auto& layer = layers_[static_cast<size_t>(i)];
                 const int local_idx = i - l_begin;
                 auto& kvLayer = session.kv(static_cast<std::size_t>(local_idx));
@@ -1008,6 +1026,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     }
                 }
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 1, nullptr, 0, nullptr);
 
                 if (kvLayer.int8_kv && !layer.sliding && layer.ropeTheta == 0.0f) {
                     ops::append_muse_verify_prepare_qkv_global_int8_d128_ctrl_l0(
@@ -1018,6 +1037,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
                         plan.d_ctrl, rows, nHeads, nKv, kvLayer.rows, cfg_.rms_norm_eps);
                     l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
 
                     if (!ops::append_muse_attention_verify_global_int8_d128_ctrl_l0(
                             actx, cl, q_ptr,
@@ -1028,6 +1048,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         throw std::runtime_error("append_muse_attention_verify_global_int8_d128_ctrl_l0 returned false");
                     }
                     l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 3, nullptr, 0, nullptr);
                 } else {
                     ops::append_muse_verify_prepare_qkv_d128_ctrl_l0(
                         actx, cl, qkv_ptr, q_ptr,
@@ -1037,6 +1058,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         rows, nHeads, nKv, kvLayer.rows, kvLayer.ring,
                         cfg_.rms_norm_eps, layer.ropeTheta);
                     l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
 
                     if (!ops::append_muse_attention_verify_gqa16_ctrl_l0(
                             actx, cl, q_ptr, k_cache, v_cache, attn_gate_ptr, attn_out_ptr,
@@ -1045,12 +1067,14 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         throw std::runtime_error("append_muse_attention_verify_gqa16_ctrl_l0 returned false");
                     }
                     l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 3, nullptr, 0, nullptr);
                 }
 
                 if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
                     throw std::runtime_error("append_i4_proj(o_proj) returned false");
                 }
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 4, nullptr, 0, nullptr);
 
                 ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
                     actx, cl, hidden_ptr, proj_out_ptr,
@@ -1058,16 +1082,19 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     layer.pre_ff_ln_weight->data_as<bf16>(),
                     normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 5, nullptr, 0, nullptr);
 
                 if (!append_i4_gu_swiglu(layer.int4_gate_up_proj, normed_ptr, gate_ptr)) {
                     throw std::runtime_error("append_i4_gu_swiglu returned false");
                 }
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 6, nullptr, 0, nullptr);
 
                 if (!append_i4_proj(layer.int4_down_proj, gate_ptr, proj_out_ptr)) {
                     throw std::runtime_error("append_i4_proj(down_proj) returned false");
                 }
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 7, nullptr, 0, nullptr);
 
                 if (i + 1 < l_end) {
                     const auto& next_layer = layers_[static_cast<size_t>(i + 1)];
@@ -1089,6 +1116,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         rows, H, cfg_.post_norm_eps);
                 }
                 l0_barrier(cl);
+                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 8, nullptr, 0, nullptr);
 
                 if (dflash_capture) {
                     const auto& caps = *dflash2_capture_.capture_layer_indices;
@@ -1104,6 +1132,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 }
             }
 
+            if (plan.h_prof_ts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 9, nullptr, 0, nullptr);
             if (want_head) {
                 if (lm_head_nf4_enabled_) {
                     const auto w_v = aurex::TensorView::make_2d(
@@ -1146,6 +1175,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     actx, cl, logits_ptr, static_cast<int64_t>(rows) * static_cast<int64_t>(V),
                     cfg_.output_multiplier, cfg_.final_logit_softcapping);
             }
+            if (plan.h_prof_ts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 10, nullptr, 0, nullptr);
 
             l0_barrier(cl, plan.ev_done);
             l0_check(zeCommandListClose(cl), "L0Verify zeCommandListClose");
@@ -1218,6 +1248,23 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
     l0_check(zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), 1, &active.cl, nullptr),
              "L0Verify zeCommandQueueExecuteCommandLists");
     l0_check(zeEventHostSynchronize(plan.ev_done, UINT64_MAX), "L0Verify zeEventHostSynchronize");
+    if (plan.h_prof_ts && plan.prof_tick_ns > 0.0 && rows == 16) {
+        const double ms = plan.prof_tick_ns * 1e-6;
+        for (int k = 0; k < 8; ++k) {
+            plan.prof_sum[k] += static_cast<double>(plan.h_prof_ts[k + 1] - plan.h_prof_ts[k]) * ms;
+        }
+        plan.prof_sum[8] += static_cast<double>(plan.h_prof_ts[9] - plan.h_prof_ts[0]) * ms;
+        plan.prof_sum[9] += static_cast<double>(plan.h_prof_ts[10] - plan.h_prof_ts[9]) * ms;
+        plan.prof_steps += 1;
+        if (plan.prof_steps == 20 || plan.prof_steps % 60 == 0) {
+            const double inv = 1.0 / static_cast<double>(plan.prof_steps);
+            AILA_LOG_INFO("[MuseVerify L0Prof] layers=[%d,%d) steps=%d avg_ms(L0:qkvg=%.3f prep=%.3f attn=%.3f o=%.3f n1=%.3f gu=%.3f dn=%.3f n2=%.3f | bb=%.3f head=%.3f tot=%.3f)",
+                          l_begin, l_end, plan.prof_steps,
+                          plan.prof_sum[0] * inv, plan.prof_sum[1] * inv, plan.prof_sum[2] * inv, plan.prof_sum[3] * inv,
+                          plan.prof_sum[4] * inv, plan.prof_sum[5] * inv, plan.prof_sum[6] * inv, plan.prof_sum[7] * inv,
+                          plan.prof_sum[8] * inv, plan.prof_sum[9] * inv, (plan.prof_sum[8] + plan.prof_sum[9]) * inv);
+        }
+    }
     return true;
 }
 
