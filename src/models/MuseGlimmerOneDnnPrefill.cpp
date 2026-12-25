@@ -203,6 +203,46 @@ bool onednn_int4sym_prefill_enabled() noexcept {
     return s_en;
 }
 
+bool onednn_s4_inplace_enabled() noexcept {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_ONEDNN_S4_INPLACE", true);
+    return onednn_int4sym_prefill_enabled() && s_en;
+}
+
+bool repack_aurex_to_onednn_s4_inplace(
+    Context& ctx,
+    Tensor& w_packed,
+    int out_features,
+    int in_features) {
+    if (!w_packed.valid() || (in_features & 1) != 0 || out_features <= 0 || in_features <= 0) {
+        return false;
+    }
+    const size_t w_bytes = static_cast<size_t>(out_features) * static_cast<size_t>(in_features / 2);
+    if (w_bytes == 0 || (w_bytes & 3u) != 0) return false;
+    auto& q = ctx.queue();
+    void* ptr = w_packed.data();
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    if ((w_bytes & 15u) == 0 && (addr & 15u) == 0) {
+        const size_t n_u4 = w_bytes >> 4;
+        const size_t wg1 = 256;
+        const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
+        q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                       RepackAurexToOneDnnS4Vec4Kernel{
+                           reinterpret_cast<const sycl::uint4*>(ptr),
+                           reinterpret_cast<sycl::uint4*>(ptr),
+                           n_u4});
+    } else {
+        const size_t n_u32 = w_bytes >> 2;
+        const size_t wg1 = 256;
+        const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
+        q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                       RepackAurexToOneDnnS4Kernel{
+                           reinterpret_cast<const uint32_t*>(ptr),
+                           reinterpret_cast<uint32_t*>(ptr),
+                           n_u32});
+    }
+    return true;
+}
+
 bool try_onednn_int4sym_prefill(
     Context& ctx,
     const Tensor& in_bf16,
@@ -212,7 +252,8 @@ bool try_onednn_int4sym_prefill(
     int rows,
     int out_features,
     int in_features,
-    int group_size) {
+    int group_size,
+    bool w_is_s4_ba) {
     if (!onednn_int4sym_prefill_enabled()) return false;
     if (rows < 64 || group_size != 64) return false;
     if ((in_features % 64) != 0 || (out_features % 16) != 0) return false;
@@ -231,7 +272,7 @@ bool try_onednn_int4sym_prefill(
     std::lock_guard<std::mutex> slk(st.mu);
     auto& entry = st.get_matmul(M, N, K, group_size);
     const size_t sp_bytes = entry.sp_desc.get_size();
-    st.ensure_scratch(w_bytes, s_elems, sp_bytes);
+    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, s_elems, sp_bytes);
     auto& q = ctx.queue();
 
     static const bool s_prof = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
@@ -241,26 +282,30 @@ bool try_onednn_int4sym_prefill(
     ProfClock::time_point t0, t1, t2, t3;
     if (s_prof) { q.wait(); t0 = ProfClock::now(); }
 
-    // 1. Repack Aurex INT4Sym -> oneDNN s4 (lo=even, hi=odd, signed [-8..7]).
-    const auto w_addr = reinterpret_cast<std::uintptr_t>(w_packed_aurex.data());
-    if ((w_bytes & 15u) == 0 && (w_addr & 15u) == 0) {
-        const size_t n_u4 = w_bytes >> 4;
-        const size_t wg1 = 256;
-        const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
-        q.parallel_for(sycl::nd_range<1>(g1, wg1),
-                       RepackAurexToOneDnnS4Vec4Kernel{
-                           reinterpret_cast<const sycl::uint4*>(w_packed_aurex.data()),
-                           reinterpret_cast<sycl::uint4*>(st.w_s4_scratch),
-                           n_u4});
-    } else {
-        const size_t n_u32 = w_bytes >> 2;
-        const size_t wg1 = 256;
-        const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
-        q.parallel_for(sycl::nd_range<1>(g1, wg1),
-                       RepackAurexToOneDnnS4Kernel{
-                           reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
-                           reinterpret_cast<uint32_t*>(st.w_s4_scratch),
-                           n_u32});
+    // 1. Repack Aurex INT4Sym -> oneDNN s4 (skipped completely when already s4_ba!).
+    void* wei_ptr = const_cast<void*>(w_packed_aurex.data());
+    if (!w_is_s4_ba) {
+        wei_ptr = st.w_s4_scratch;
+        const auto w_addr = reinterpret_cast<std::uintptr_t>(w_packed_aurex.data());
+        if ((w_bytes & 15u) == 0 && (w_addr & 15u) == 0) {
+            const size_t n_u4 = w_bytes >> 4;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Vec4Kernel{
+                               reinterpret_cast<const sycl::uint4*>(w_packed_aurex.data()),
+                               reinterpret_cast<sycl::uint4*>(st.w_s4_scratch),
+                               n_u4});
+        } else {
+            const size_t n_u32 = w_bytes >> 2;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Kernel{
+                               reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
+                               reinterpret_cast<uint32_t*>(st.w_s4_scratch),
+                               n_u32});
+        }
     }
     if (s_prof) { q.wait(); t1 = ProfClock::now(); }
 
@@ -274,7 +319,7 @@ bool try_onednn_int4sym_prefill(
     auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
     auto ws_md  = dnnl::memory::desc({G, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
     dnnl::memory sm(src_md, st.eng, const_cast<void*>(in_bf16.data()));
-    dnnl::memory wm(wei_md, st.eng, st.w_s4_scratch);
+    dnnl::memory wm(wei_md, st.eng, wei_ptr);
     dnnl::memory dm(dst_md, st.eng, out_bf16.data());
     dnnl::memory wsm(ws_md, st.eng, scales_ab_ptr);
     if (sp_bytes > 0) {
@@ -316,9 +361,11 @@ bool try_onednn_int4sym_prefill(
 namespace aila::muse {
 
 bool onednn_int4sym_prefill_enabled() noexcept { return false; }
+bool onednn_s4_inplace_enabled() noexcept { return false; }
+bool repack_aurex_to_onednn_s4_inplace(Context&, Tensor&, int, int) { return false; }
 
 bool try_onednn_int4sym_prefill(
-    Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int) {
+    Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int, bool) {
     return false;
 }
 

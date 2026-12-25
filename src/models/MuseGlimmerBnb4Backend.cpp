@@ -929,6 +929,21 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                                    ff_dim_, hidden_size_)) {
                 return false;
             }
+            if (aila::muse::onednn_s4_inplace_enabled()) {
+                auto repack_one = [&](MuseGlimmerLayer::Int4SymProj& p) {
+                    if (p.group_size == 64 && (p.in_features % 64) == 0 && (p.out_features % 16) == 0 &&
+                        p.scales.dtype() == aila::DType::bf16 &&
+                        aila::muse::repack_aurex_to_onednn_s4_inplace(
+                            ctx, p.packed, p.out_features, p.in_features)) {
+                        p.s4_ba = true;
+                    }
+                };
+                repack_one(layer.int4_qkv_proj);
+                repack_one(layer.int4_attn_gate_proj);
+                repack_one(layer.int4_o_proj);
+                repack_one(layer.int4_gate_up_proj);
+                repack_one(layer.int4_down_proj);
+            }
             ctx.synchronize();
             continue;
         }
@@ -1413,11 +1428,12 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                 ? aurex::TensorView::make_1d(out.data(), i4_proj.out_features, aurex::DType::BF16)
                 : aurex::TensorView::make_2d(out.data(), rows, i4_proj.out_features, aurex::DType::BF16);
             if (rows <= 4) {
-                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, i4_proj.group_size);
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
             } else if (!aila::muse::try_onednn_int4sym_prefill(
                            ctx, in, i4_proj.packed, i4_proj.scales, out,
-                           rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size)) {
-                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size);
+                           rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size,
+                           i4_proj.s4_ba)) {
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
             }
             return;
         }
@@ -1779,7 +1795,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         const auto y_v = (rows == 1)
             ? aurex::TensorView::make_1d(buf_.gate.data(), FF, aurex::DType::BF16)
             : aurex::TensorView::make_2d(buf_.gate.data(), rows, FF, aurex::DType::BF16);
-        aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size);
+        aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size, gu.s4_ba);
         swiglu_done = true;
     } else if (layer.int4_gate_up_proj.valid() && rows <= kMaxPrefillRowsPerChunk &&
                !(rows >= 64 && aila::muse::onednn_int4sym_prefill_enabled()) &&
@@ -1799,7 +1815,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             buf_.normed.data(), rows, gu.in_features, aurex::DType::BF16);
         const auto y_v = aurex::TensorView::make_2d(
             buf_.gate.data(), rows, FF, aurex::DType::BF16);
-        aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size);
+        aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size, gu.s4_ba);
         swiglu_done = true;
     } else if (!layer.int4_gate_up_proj.valid()) {
         swiglu_done = layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows);
@@ -2861,7 +2877,7 @@ void MuseGlimmerBnb4Backend::run_decode_batch_stage(
             const auto x_v = aurex::TensorView::make_2d(in.data(), batchSize, i4_proj.in_features, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_2d(out.data(), batchSize, i4_proj.out_features, aurex::DType::BF16);
             // C1m-2: EsimdInt4SymGemm16x256Kernel handles M=2..16 in ~52 ms across 52L!
-            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
             return;
         }
         nf4_proj.ForwardDecodeRows(ctx, linear_scratch_, in, out, batchSize);

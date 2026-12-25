@@ -77,7 +77,7 @@ void append_int4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
     const auto x_v = aurex::TensorView::make_1d(x_ptr, p.in_features, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_1d(y_ptr, p.out_features, aurex::DType::BF16);
-    aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+    aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size, p.s4_ba);
 }
 
 void append_int4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
@@ -90,7 +90,7 @@ void append_int4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_
         p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
     const auto x_v = aurex::TensorView::make_1d(x_ptr, p.in_features, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16);
-    aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+    aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size, p.s4_ba);
 }
 
 void append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
@@ -930,7 +930,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(y_p, rows, p.out_features, aurex::DType::BF16);
                 return aurex::detail::append_gemm_int4_16x128_splitk_l0(
-                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_part_scratch, plan.splitk_part_bytes, p.group_size);
+                    actx, cl, w_v, s_v, x_v, y_v, plan.splitk_part_scratch, plan.splitk_part_bytes, p.group_size, p.s4_ba);
             };
             auto append_i4_gu_swiglu = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
                 const auto w_v = aurex::TensorView::make_2d(
@@ -947,13 +947,13 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     p.out_features == 2 * FF && (p.in_features & 255) == 0 && (FF & 15) == 0) {
                     const auto gu_v = aurex::TensorView::make_2d(
                         reinterpret_cast<bf16*>(plan.splitk_part_scratch), rows, 2 * FF, aurex::DType::BF16);
-                    if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, p.group_size)) {
+                    if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, p.group_size, p.s4_ba)) {
                         l0_barrier(cl);
                         return aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, y_v);
                     }
                 }
                 return aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
-                    actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+                    actx, cl, w_v, s_v, x_v, y_v, p.group_size, p.s4_ba);
             };
 
             l0_check(zeCommandListAppendMemoryCopy(
@@ -1001,7 +1001,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 const auto cg_v = aurex::TensorView::make_2d(attn_gate_ptr, rows, pg.out_features, aurex::DType::BF16);
                 const auto xn_v = aurex::TensorView::make_2d(normed_ptr, rows, pq.in_features, aurex::DType::BF16);
                 if (!aurex::detail::append_gemm_int4_dual_16x256_l0(
-                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size)) {
+                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size, pq.s4_ba && pg.s4_ba)) {
                     if (!append_i4_proj(pq, normed_ptr, qkv_ptr) ||
                         !append_i4_proj(pg, normed_ptr, attn_gate_ptr)) {
                         throw std::runtime_error("append_i4_proj(qkv/gate) returned false");
@@ -1445,7 +1445,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                     p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                 const auto x_v = aurex::TensorView::make_2d(x_p, B, p.in_features, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(y_p, B, p.out_features, aurex::DType::BF16);
-                return aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size);
+                return aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, p.group_size, p.s4_ba);
             };
 
             l0_check(zeCommandListAppendMemoryCopy(
@@ -1497,7 +1497,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                 const auto cg_v = aurex::TensorView::make_2d(attn_gate_ptr, B, pg.out_features, aurex::DType::BF16);
                 const auto xn_v = aurex::TensorView::make_2d(normed_ptr, B, pq.in_features, aurex::DType::BF16);
                 if (!aurex::detail::append_gemm_int4_dual_16x256_l0(
-                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size)) {
+                        actx, cl, wq_v, sq_v, cq_v, wg_v, sg_v, cg_v, xn_v, pq.group_size, pq.s4_ba && pg.s4_ba)) {
                     if (!append_i4_proj(pq, normed_ptr, qkv_ptr) ||
                         !append_i4_proj(pg, normed_ptr, attn_gate_ptr)) {
                         throw std::runtime_error("L0Batch append qkv/gate failed");

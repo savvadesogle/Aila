@@ -56,6 +56,7 @@ struct MuseGlimmerLayer {
         int in_features = 0;
         int out_features = 0;
         int group_size = 64;
+        bool s4_ba = false; // true after in-place repack into oneDNN s4 format_tag::ba
         bool valid() const { return packed.valid() && scales.valid(); }
     };
     Int4SymProj int4_qkv_proj;

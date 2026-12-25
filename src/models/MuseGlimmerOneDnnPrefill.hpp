@@ -5,18 +5,31 @@
 
 namespace aila::muse {
 
+// One-shot in-place repack of Aurex INT4Sym W[N, K/2] into oneDNN s4
+// format_tag::ba (lo = q_even, hi = q_odd, two's complement [-8..7]).
+// Zero extra VRAM. Returns true on success.
+bool repack_aurex_to_onednn_s4_inplace(
+    Context& ctx,
+    Tensor& w_packed,
+    int out_features,
+    int in_features);
+
+bool onednn_s4_inplace_enabled() noexcept;
+
 // Returns true if oneDNN bf16 x s4 g64 prefill is compiled in, enabled by
 // AILA_MUSE_ONEDNN_PREFILL=1, and eligible for this shape/dtype.
+// When w_is_s4_ba is true, skips weight repack and passes w_packed directly.
 bool try_onednn_int4sym_prefill(
     Context& ctx,
     const Tensor& in_bf16,
-    const Tensor& w_packed_aurex,
+    const Tensor& w_packed,
     const Tensor& scales_bf16,
     Tensor& out_bf16,
     int rows,
     int out_features,
     int in_features,
-    int group_size);
+    int group_size,
+    bool w_is_s4_ba = false);
 
 bool onednn_int4sym_prefill_enabled() noexcept;
 
