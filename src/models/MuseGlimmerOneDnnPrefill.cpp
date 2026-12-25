@@ -76,7 +76,68 @@ struct TransposeScalesBf16ToF32Kernel {
     }
 };
 
-// Dynamic per-token BF16 -> symmetric INT8 quantization (no FWHT).
+// Single-pass GRF-cached dynamic per-token BF16 -> symmetric INT8 quantization.
+// Keeps the row's vec<bf16,8> loads in registers (1 DRAM read instead of 2),
+// finds row max using exact uint16 magnitude comparison, then quantizes in-register.
+template <int MaxVec>
+struct QuantBf16ToS8PerRowGrfKernel {
+    const bf16* src;
+    int8_t* dst;
+    float* row_scales;
+    int M;
+    int K;
+    void operator()(sycl::nd_item<1> it) const {
+        const int m = static_cast<int>(it.get_group(0));
+        if (m >= M) return;
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lsize = static_cast<int>(it.get_local_range(0));
+        const int k8 = K >> 3;
+        const auto* row_in = reinterpret_cast<const sycl::vec<uint16_t, 8>*>(
+            src + static_cast<size_t>(m) * K);
+        auto* row_out = reinterpret_cast<sycl::vec<int8_t, 8>*>(
+            dst + static_cast<size_t>(m) * K);
+
+        sycl::vec<uint16_t, 8> regs[MaxVec];
+        uint32_t local_max_u = 0u;
+        #pragma unroll
+        for (int s = 0; s < MaxVec; ++s) {
+            const int i = tid + s * lsize;
+            if (i < k8) {
+                const sycl::vec<uint16_t, 8> v = row_in[i];
+                regs[s] = v;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t mag = static_cast<uint32_t>(v[j] & 0x7FFFu);
+                    if (mag <= 0x7F7Fu && mag > local_max_u) local_max_u = mag;
+                }
+            }
+        }
+        const uint32_t rmax_u = sycl::reduce_over_group(it.get_group(), local_max_u, sycl::maximum<uint32_t>{});
+        const float row_max = sycl::bit_cast<float>(rmax_u << 16);
+        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (tid == 0) row_scales[m] = scale;
+
+        #pragma unroll
+        for (int s = 0; s < MaxVec; ++s) {
+            const int i = tid + s * lsize;
+            if (i < k8) {
+                sycl::vec<int8_t, 8> qv;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float fv = sycl::bit_cast<float>(static_cast<uint32_t>(regs[s][j]) << 16);
+                    int q = static_cast<int>(sycl::rint(fv * inv_scale));
+                    if (q > 127) q = 127;
+                    else if (q < -127) q = -127;
+                    qv[j] = static_cast<int8_t>(q);
+                }
+                row_out[i] = qv;
+            }
+        }
+    }
+};
+
+// Dynamic per-token BF16 -> symmetric INT8 quantization (fallback for K > 20480).
 // Computes row_scale[m] = max_abs(row_m) / 127.0f for fused oneDNN binary_mul {M, 1} post-op.
 // Expects K % 8 == 0 and 16-byte aligned src.
 struct QuantBf16ToS8PerRowKernel {
@@ -194,6 +255,16 @@ struct MatmulKeyHash {
 struct CachedMatmul {
     dnnl::matmul mm;
     dnnl::memory::desc sp_desc;
+    dnnl::memory sm;
+    dnnl::memory wm;
+    dnnl::memory dm;
+    dnnl::memory wsm;
+    dnnl::memory ssm;
+    dnnl::memory spm;
+    bool has_ssm = false;
+    bool has_spm = false;
+    size_t sp_bytes = 0;
+    std::unordered_map<int, dnnl::memory> args;
 };
 
 struct DeviceState {
@@ -211,6 +282,12 @@ struct DeviceState {
     size_t src_s8_cap = 0;
     float* src_scale_scratch = nullptr;
     size_t src_scale_cap = 0;
+    // Last quantized activation metadata for explicit consecutive reuse (qkv -> attn_gate).
+    bool last_q_valid = false;
+    const void* last_q_src_ptr = nullptr;
+    int last_q_M = 0;
+    int last_q_K = 0;
+    int last_q_mode = 0;
     // Cached pre-transposed BF16 scale tables [G, N] keyed by immutable weight
     // scale pointer (BF16 mode) or F32 scale tables [G, N] (W4A8 mode).
     std::unordered_map<const void*, bf16*> scale_cache;
@@ -296,6 +373,7 @@ struct DeviceState {
             dnnl_scratch_cap = sp_bytes;
         }
         if (s8_bytes > src_s8_cap) {
+            last_q_valid = false;
             if (src_s8_scratch) sycl::free(src_s8_scratch, q);
             src_s8_scratch = nullptr;
             src_s8_cap = 0;
@@ -303,6 +381,7 @@ struct DeviceState {
             src_s8_cap = s8_bytes;
         }
         if (ss_elems > src_scale_cap) {
+            last_q_valid = false;
             if (src_scale_scratch) sycl::free(src_scale_scratch, q);
             src_scale_scratch = nullptr;
             src_scale_cap = 0;
@@ -315,10 +394,13 @@ struct DeviceState {
         const MatmulKey key{M, N, K, G, mode};
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
+        const int NG = K / G;
         const auto src_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::s8;
+        const auto wsc_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::f32;
         auto src_md = dnnl::memory::desc({M, K}, src_dt, dnnl::memory::format_tag::ab);
         auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
         auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
+        auto ws_md  = dnnl::memory::desc({NG, N}, wsc_dt, dnnl::memory::format_tag::ab);
         dnnl::primitive_attr attr;
         attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
         if (mode == 0) {
@@ -337,7 +419,34 @@ struct DeviceState {
             attr.set_scales(DNNL_ARG_SRC, (1 << 0) | (1 << 1), {1, G}, dnnl::memory::data_type::f32);
         }
         auto pd = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
-        CachedMatmul entry{dnnl::matmul(pd), pd.scratchpad_desc()};
+        CachedMatmul entry;
+        entry.mm = dnnl::matmul(pd);
+        entry.sp_desc = pd.scratchpad_desc();
+        entry.sp_bytes = entry.sp_desc.get_size();
+        entry.sm = dnnl::memory(src_md, eng, nullptr);
+        entry.wm = dnnl::memory(wei_md, eng, nullptr);
+        entry.dm = dnnl::memory(dst_md, eng, nullptr);
+        entry.wsm = dnnl::memory(ws_md, eng, nullptr);
+        entry.args.emplace(DNNL_ARG_SRC, entry.sm);
+        entry.args.emplace(DNNL_ARG_WEIGHTS, entry.wm);
+        entry.args.emplace(DNNL_ARG_DST, entry.dm);
+        entry.args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, entry.wsm);
+        if (mode == 1) {
+            auto rs_md = dnnl::memory::desc({M, 1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+            entry.ssm = dnnl::memory(rs_md, eng, nullptr);
+            entry.has_ssm = true;
+            entry.args.emplace(DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1, entry.ssm);
+        } else if (mode == 2) {
+            auto ss_md = dnnl::memory::desc({M, NG}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
+            entry.ssm = dnnl::memory(ss_md, eng, nullptr);
+            entry.has_ssm = true;
+            entry.args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC, entry.ssm);
+        }
+        if (entry.sp_bytes > 0) {
+            entry.spm = dnnl::memory(entry.sp_desc, eng, nullptr);
+            entry.has_spm = true;
+            entry.args.emplace(DNNL_ARG_SCRATCHPAD, entry.spm);
+        }
         return cache.emplace(key, std::move(entry)).first->second;
     }
 };
@@ -430,7 +539,8 @@ bool try_onednn_int4sym_prefill(
     int out_features,
     int in_features,
     int group_size,
-    bool w_is_s4_ba) {
+    bool w_is_s4_ba,
+    bool reuse_quantized_src) {
     if (!onednn_int4sym_prefill_enabled()) return false;
     if (rows < 64 || group_size != 64) return false;
     if ((in_features % 64) != 0 || (out_features % 16) != 0) return false;
@@ -462,16 +572,9 @@ bool try_onednn_int4sym_prefill(
     auto& st = get_state(ctx);
     std::lock_guard<std::mutex> slk(st.mu);
     auto& entry = st.get_matmul(M, N, K, group_size, mode);
-    const size_t sp_bytes = entry.sp_desc.get_size();
-    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, s_elems, sp_bytes, s8_bytes, ss_elems);
+    const size_t sp_bytes = entry.sp_bytes;
+    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, mode == 0 ? s_elems : 0u, sp_bytes, s8_bytes, ss_elems);
     auto& q = ctx.queue();
-
-    static const bool s_prof = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
-    using ProfClock = std::chrono::steady_clock;
-    static double s_repack_ms = 0.0, s_trans_ms = 0.0, s_quant_ms = 0.0, s_mm_ms = 0.0;
-    static int s_calls = 0;
-    ProfClock::time_point t0, t1, t2, t2q, t3;
-    if (s_prof) { q.wait(); t0 = ProfClock::now(); }
 
     // 1. Repack Aurex INT4Sym -> oneDNN s4 (skipped completely when already s4_ba!).
     void* wei_ptr = const_cast<void*>(w_packed_aurex.data());
@@ -498,86 +601,69 @@ bool try_onednn_int4sym_prefill(
                                n_u32});
         }
     }
-    if (s_prof) { q.wait(); t1 = ProfClock::now(); }
 
     // 2. Cached pre-transposed scales [N, G] -> [G, N] (BF16 for mode 0, F32 for W4A8).
-    bf16* scales_ab_bf16 = nullptr;
-    float* scales_ab_f32 = nullptr;
-    if (mode == 0) {
-        scales_ab_bf16 = st.get_or_transpose_scales(scales_bf16.data(), N, G);
-    } else {
-        scales_ab_f32 = st.get_or_transpose_scales_f32(scales_bf16.data(), N, G);
-    }
-    if (s_prof) { q.wait(); t2 = ProfClock::now(); }
+    void* scales_ptr = (mode == 0)
+        ? static_cast<void*>(st.get_or_transpose_scales(scales_bf16.data(), N, G))
+        : static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
 
-    // 2b. Optional dynamic BF16 -> INT8 activation quantization (W4A8 modes).
-    if (mode == 1) {
-        const size_t wg = 256;
-        q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
-                       QuantBf16ToS8PerRowKernel{
-                           reinterpret_cast<const bf16*>(in_bf16.data()),
-                           st.src_s8_scratch,
-                           st.src_scale_scratch,
-                           M, K});
-    } else if (mode == 2) {
-        const size_t total_lanes = static_cast<size_t>(M) * static_cast<size_t>(G) * 4u;
-        const size_t wg = 256;
-        const size_t g1 = ((total_lanes + wg - 1) / wg) * wg;
-        q.parallel_for(sycl::nd_range<1>(g1, wg),
-                       QuantBf16ToS8PerGroup64Kernel{
-                           reinterpret_cast<const bf16*>(in_bf16.data()),
-                           st.src_s8_scratch,
-                           st.src_scale_scratch,
-                           M, G});
-    }
-    if (s_prof) { q.wait(); t2q = ProfClock::now(); }
-
-    // 3. Execute native oneDNN matmul on the same in-order SYCL stream.
-    const auto src_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::s8;
-    const auto wsc_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::f32;
-    auto src_md = dnnl::memory::desc({M, K}, src_dt, dnnl::memory::format_tag::ab);
-    auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
-    auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
-    auto ws_md  = dnnl::memory::desc({G, N}, wsc_dt, dnnl::memory::format_tag::ab);
-    dnnl::memory sm(src_md, st.eng, (mode == 0) ? const_cast<void*>(in_bf16.data()) : static_cast<void*>(st.src_s8_scratch));
-    dnnl::memory wm(wei_md, st.eng, wei_ptr);
-    dnnl::memory dm(dst_md, st.eng, out_bf16.data());
-    dnnl::memory wsm(ws_md, st.eng, (mode == 0) ? static_cast<void*>(scales_ab_bf16) : static_cast<void*>(scales_ab_f32));
-
-    std::unordered_map<int, dnnl::memory> args = {
-        {DNNL_ARG_SRC, sm},
-        {DNNL_ARG_WEIGHTS, wm},
-        {DNNL_ARG_DST, dm},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
-    };
-    if (mode == 1) {
-        auto rs_md = dnnl::memory::desc({M, 1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
-        args.emplace(DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1,
-                     dnnl::memory(rs_md, st.eng, st.src_scale_scratch));
-    } else if (mode == 2) {
-        auto ss_md = dnnl::memory::desc({M, G}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
-        args.emplace(DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC,
-                     dnnl::memory(ss_md, st.eng, st.src_scale_scratch));
-    }
-    if (sp_bytes > 0) {
-        args.emplace(DNNL_ARG_SCRATCHPAD, dnnl::memory(entry.sp_desc, st.eng, st.dnnl_scratch));
-    }
-    entry.mm.execute(st.strm, args);
-
-    if (s_prof) {
-        q.wait(); t3 = ProfClock::now();
-        s_repack_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        s_trans_ms  += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        s_quant_ms  += std::chrono::duration<double, std::milli>(t2q - t2).count();
-        s_mm_ms     += std::chrono::duration<double, std::milli>(t3 - t2q).count();
-        if (++s_calls % 260 == 0) {
-            std::fprintf(stderr, "[OneDnnProf] mode=%d calls=%d repack=%.2fms trans=%.2fms quant=%.2fms matmul=%.2fms sum=%.2fms\n",
-                         mode, s_calls, s_repack_ms, s_trans_ms, s_quant_ms, s_mm_ms,
-                         s_repack_ms + s_trans_ms + s_quant_ms + s_mm_ms);
-            std::fflush(stderr);
-            s_repack_ms = s_trans_ms = s_quant_ms = s_mm_ms = 0.0;
+    // 2b. Optional dynamic BF16 -> INT8 activation quantization (reuses consecutive qkv -> attn_gate).
+    const bool can_reuse = (mode != 0) && reuse_quantized_src && st.last_q_valid &&
+                           st.last_q_src_ptr == in_bf16.data() &&
+                           st.last_q_M == M && st.last_q_K == K && st.last_q_mode == mode;
+    if (mode != 0 && !can_reuse) {
+        if (mode == 1) {
+            const size_t wg = 256;
+            const int k8 = K >> 3;
+            if (k8 <= 2 * 256) {
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                               QuantBf16ToS8PerRowGrfKernel<2>{
+                                   reinterpret_cast<const bf16*>(in_bf16.data()),
+                                   st.src_s8_scratch, st.src_scale_scratch, M, K});
+            } else if (k8 <= 4 * 256) {
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                               QuantBf16ToS8PerRowGrfKernel<4>{
+                                   reinterpret_cast<const bf16*>(in_bf16.data()),
+                                   st.src_s8_scratch, st.src_scale_scratch, M, K});
+            } else if (k8 <= 5 * 512) {
+                const size_t wg512 = 512;
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg512, wg512),
+                               QuantBf16ToS8PerRowGrfKernel<5>{
+                                   reinterpret_cast<const bf16*>(in_bf16.data()),
+                                   st.src_s8_scratch, st.src_scale_scratch, M, K});
+            } else {
+                q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                               QuantBf16ToS8PerRowKernel{
+                                   reinterpret_cast<const bf16*>(in_bf16.data()),
+                                   st.src_s8_scratch, st.src_scale_scratch, M, K});
+            }
+        } else {
+            const size_t total_lanes = static_cast<size_t>(M) * static_cast<size_t>(G) * 4u;
+            const size_t wg = 256;
+            const size_t g1 = ((total_lanes + wg - 1) / wg) * wg;
+            q.parallel_for(sycl::nd_range<1>(g1, wg),
+                           QuantBf16ToS8PerGroup64Kernel{
+                               reinterpret_cast<const bf16*>(in_bf16.data()),
+                               st.src_s8_scratch,
+                               st.src_scale_scratch,
+                               M, G});
         }
+        st.last_q_valid = true;
+        st.last_q_src_ptr = in_bf16.data();
+        st.last_q_M = M;
+        st.last_q_K = K;
+        st.last_q_mode = mode;
     }
+
+    // 3. Execute cached oneDNN matmul with zero per-call heap allocations.
+    entry.sm.set_data_handle((mode == 0) ? const_cast<void*>(in_bf16.data())
+                                         : static_cast<void*>(st.src_s8_scratch));
+    entry.wm.set_data_handle(wei_ptr);
+    entry.dm.set_data_handle(out_bf16.data());
+    entry.wsm.set_data_handle(scales_ptr);
+    if (entry.has_ssm) entry.ssm.set_data_handle(st.src_scale_scratch);
+    if (entry.has_spm) entry.spm.set_data_handle(st.dnnl_scratch);
+    entry.mm.execute(st.strm, entry.args);
     return true;
 }
 
@@ -593,7 +679,7 @@ int onednn_w4a8_mode() noexcept { return 0; }
 bool repack_aurex_to_onednn_s4_inplace(Context&, Tensor&, int, int) { return false; }
 
 bool try_onednn_int4sym_prefill(
-    Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int, bool) {
+    Context&, const Tensor&, const Tensor&, const Tensor&, Tensor&, int, int, int, int, bool, bool) {
     return false;
 }
 

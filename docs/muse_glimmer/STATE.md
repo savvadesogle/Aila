@@ -3,14 +3,14 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — `C6-3..C6-2e` и **`C7-1` (`oneDNN W4A8` prefill)** закрыты: **`7K+16t` `4.866 → 4.336 → 3.923/3.97 s` (`2,139 tok/s` чистый prefill!), `EAL=4.103 / 4.019`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C7-2`** закрыт: **`7K` (`6783` свежих токенов, `BF16` KV, `30,22`, `(0,1)`) чистый prefill `2.575 s` (`2,634 tok/s` `ptok`) / `2.640 s` (`2,569 tok/s` `hybrid`), `Stage 0` `487.92 → 389.48 ms` (`−20.2%`), `0` спиллов, `0 Event 4101`!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C7-1` (поверх `51f3771`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C7-2` (поверх `7fb8504`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
 
-Пара **`Aila@C7-1 ↔ Aurex@f8f07aa`** — всегда указывать оба sha. Сборка на `2× Intel Xeon E5-2699 v3` (36C/72T, 128 GB): использовать **`-j 32`**.
+Пара **`Aila@C7-2 ↔ Aurex@f8f07aa`** — всегда указывать оба sha. Сборка на `2× Intel Xeon E5-2699 v3` (36C/72T, 128 GB): использовать **`-j 32`**.
 
 ### КРИТИЧЕСКАЯ ПОПРАВКА по маппингу GPU (25.12, `sycl-ls` + `Win32_VideoController` + скриншот Task Manager)
 
@@ -41,7 +41,13 @@
 | **C6-4b** | `8dffd44` | fused prefill `attn_prep` (`AILA_MUSE_FUSED_PREFILL_PREP=1`, 6→1 ядро/слой) | — | `attn_prep 12.52→5.80 ms` | `7K+16t`: `4.788→4.727 s` |
 | **C6-5** | `f081282` + `Aurex f8f07aa` | one-shot in-place `oneDNN s4 format_tag::ba` repack при загрузке (`AILA_MUSE_ONEDNN_S4_INPLACE=1`, −133 MiB/GPU, `29 GB/chunk` repack убран) | **`2.08 s`** (`1.45×`) | **`1.88 s`** (`2.46×`) / `7K: 4.378 s` | **`1.92 s`** (`2.57×`) / `14K: 5.61 s` |
 | **C6-2e** | `51f3771` | `SingleP=true` в `32-key` XMX prefill attn (`AILA_MUSE_XMX_SINGLE_P=1`, 32→16 `P·V dpas` + `exp2`) | — | `attn_sdpa 142.67→135.52 ms` | `7K+16t`: `4.336 s`, **`EAL=4.103`** |
-| **C7-1** | *(current)* | opt-in **`oneDNN 3.11.4 s8×s4 g64`** prefill (`AILA_MUSE_ONEDNN_W4A8`, `default=0`): `f32` weight scales + fused `binary_mul {M,1}` post-op (`mode=1 ptok`, `2 pgrp64`, `3 hybrid`) | — | `mode=1`: **`3.923 s`** (`428.86 ms/chunk`, `2,139 t/s`), `EAL=3.873` | `mode=3 hybrid`: **`3.97 s`** (`436.10 ms/chunk`), **`EAL=4.019`** |
+| **C7-1** | `7fb8504` | opt-in **`oneDNN 3.11.4 s8×s4 g64`** prefill (`AILA_MUSE_ONEDNN_W4A8`, `default=0`): `f32` weight scales + fused `binary_mul {M,1}` post-op (`mode=1 ptok`, `2 pgrp64`, `3 hybrid`) | — | `mode=1`: **`3.923 s`** (`428.86 ms/chunk`, `2,139 t/s`), `EAL=3.873` | `mode=3 hybrid`: **`3.97 s`** (`436.10 ms/chunk`), **`EAL=4.019`** |
+| **C7-2** | *(current)* | GRF-кэш 1-проходной `QuantBf16ToS8PerRowGrfKernel<2/4/5>` (0 спиллов, `uint16_t` max) + `reuse_quantized_src` (`qkv→attn_gate`) + кэш `dnnl::memory`/`args` (`set_data_handle`, 0 heap-alloc) | `PROF=1`: `3.63 s` (`ptok`) / `3.68 s` (`hyb`) | **`PROF=0`: `2.575 s` (`2,634 t/s`!)**, `3.349 s` w/ 16t | **`hyb`: `2.640 s` (`2,569 t/s`!)**, `3.437 s` w/ 16t |
+
+- **Профиль `C7-2` (`Stage 0 [0,30)`, `rows=1024, pos=4418`, `0 Event 4101`):**
+  - `mode=1 (ptok)`: `qkv_gate 48.07→` **`29.29 ms`** (`1.69×` к `C6-2e`), `o_proj 23.53→` **`17.90 ms`**, `mlp_gu 126.81→` **`117.82 ms`** (`1.46×`), `mlp_down 71.53→` **`65.60 ms`**, `attn_sdpa 135.38 ms` (**теперь `34.8%` чанка!**), **`sum 487.92→389.48 ms` (`−20.2%`)**;
+  - `mode=3 (hybrid)`: `qkv_gate` **`29.00 ms`**, `o_proj 19.66 ms`, `mlp_gu` **`117.68 ms`**, `mlp_down 73.34 ms`, **`sum 398.42 ms`**.
+  - Длинный жадный паритет (`w4a8_long_parity.json`, `~1850–1892t` — примеч.: промпт содержал повторяющийся филер, поэтому `math`/`code` заэховали блок `1263/1263`; на `long_qa_ru` `mode=3` ближе к `mode=0`: `1152/1212` vs `1085/1212`, `Jaccard 0.927` vs `0.867`). `AILA_MUSE_ONEDNN_W4A8` оставлен **`default=0`** до неповторяющегося `NLL/KL` теста.
 
 - **Прорыв `C7-1` (`oneDNN 3.11.4`, `probe2/3/4` на `level_zero:0`, `M=1024, N=39936, K=6656`):**
   - `bf16×s4 g64` (`bf16` scales): `4.630 ms` (`117.6 TOP/s`);

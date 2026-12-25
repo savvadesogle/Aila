@@ -1414,7 +1414,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.norm += prof_ms(pt0, pt1); pt0 = pt1; }
 
     auto forward_proj = [&](Projection& nf4_proj, MuseGlimmerLayer::Int4SymProj& i4_proj,
-                            Tensor& in, Tensor& out) {
+                            Tensor& in, Tensor& out, bool reuse_q_src = false) {
         if (i4_proj.valid()) {
             const auto w_v = aurex::TensorView::make_2d(
                 i4_proj.packed.data(), i4_proj.out_features, i4_proj.in_features / 2, aurex::DType::U8);
@@ -1432,7 +1432,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             } else if (!aila::muse::try_onednn_int4sym_prefill(
                            ctx, in, i4_proj.packed, i4_proj.scales, out,
                            rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size,
-                           i4_proj.s4_ba)) {
+                           i4_proj.s4_ba, reuse_q_src)) {
                 aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
             }
             return;
@@ -1442,7 +1442,8 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
 
     // 2. QKV and the attention output gate share the same normalized input.
     forward_proj(layer.qkv_proj, layer.int4_qkv_proj, buf_.normed, buf_.qkv);
-    forward_proj(layer.attn_gate_proj, layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate);
+    forward_proj(layer.attn_gate_proj, layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate,
+                 /*reuse_q_src=*/true);
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.qkv_gate += prof_ms(pt0, pt1); pt0 = pt1; }
 
     if (decode) {

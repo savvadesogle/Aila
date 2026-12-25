@@ -29,7 +29,8 @@ bool try_onednn_int4sym_prefill(
     int out_features,
     int in_features,
     int group_size,
-    bool w_is_s4_ba = false);
+    bool w_is_s4_ba = false,
+    bool reuse_quantized_src = false);
 
 bool onednn_int4sym_prefill_enabled() noexcept;
 
