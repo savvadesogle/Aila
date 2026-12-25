@@ -3343,6 +3343,13 @@ bool attention_prefill_gqa16_bf16(
     if (!is_ring && start_pos + rows > cache_rows) return false;
     if (is_ring && window > 0 && window + rows > cache_rows) return false;
 
+    if (attention_prefill_gqa16_xmx_bf16(
+            q, q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+            rows, start_pos, num_heads, num_kv_heads, head_dim,
+            cache_rows, window, is_ring)) {
+        return true;
+    }
+
     constexpr float kLog2e = 1.4426950408889634f;
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
     const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);

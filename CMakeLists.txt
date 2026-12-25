@@ -297,6 +297,7 @@ set(CORE_OPS_SOURCES
     src/ops/DFlash2Ops.cpp
     src/ops/DFlash2L0Ops.cpp
     src/ops/MuseGlimmerL0Ops.cpp
+    src/ops/MusePrefillAttnXmx.cpp
     src/models/DFlash2DraftModel.cpp
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp

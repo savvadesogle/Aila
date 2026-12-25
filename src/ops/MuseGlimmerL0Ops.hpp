@@ -126,6 +126,22 @@ bool attention_verify_gqa16_bf16(
 // Eliminates ring_gather_prefix, copy_rows_into_slice, and the 5.2 MB FP32 sliding mask tensor,
 // shares K/V across all 16 Q heads via 16 KB SLM tiles with heavy-first causal dispatch,
 // and fuses the sigmoid(gate) epilogue.
+bool attention_prefill_gqa16_xmx_bf16(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int cache_rows,
+    int window,
+    bool is_ring);
+
 bool attention_prefill_gqa16_bf16(
     sycl::queue& q,
     const bf16* q_ptr,
