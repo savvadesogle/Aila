@@ -3412,4 +3412,193 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
     return true;
 }
 
+template <bool DoRope, bool IsRing, bool Pow2Ring>
+struct MusePrepareQkvD128EagerKernel {
+    const bf16* qkv_rows;
+    bf16* q_out;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    bf16* k_cache;
+    bf16* v_cache;
+    int start_pos;
+    int ring_rows;
+    int ring_mask;
+    float eps;
+    float log2_theta_over_64;
+    int num_heads_q;
+    int num_kv_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        using vec4 = sycl::vec<bf16, 4>;
+        constexpr int kD = 128;
+        constexpr int kHalf = 64;
+        const int gid = static_cast<int>(item.get_group(0));
+        const int per_row_groups = num_heads_q + num_kv_heads;
+        const int row = gid / per_row_groups;
+        const int local_g = gid - row * per_row_groups;
+        const bool is_kv_group = (local_g >= num_heads_q);
+        const int head = is_kv_group ? (local_g - num_heads_q) : local_g;
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const auto sg = item.get_sub_group();
+
+        const int q_dim = num_heads_q * kD;
+        const int kv_dim = num_kv_heads * kD;
+        const int qkv_stride = q_dim + 2 * kv_dim;
+        const bf16* row_qkv = qkv_rows + static_cast<size_t>(row) * qkv_stride;
+
+        const int pos = start_pos + row;
+        const float pos_val = static_cast<float>(pos);
+
+        if (!is_kv_group) {
+            const bf16* q_src = row_qkv + head * kD;
+            bf16* q_dst = q_out + static_cast<size_t>(row) * q_dim + head * kD;
+            vec4 q0 = reinterpret_cast<const vec4*>(q_src)[lid];
+            vec4 q1 = reinterpret_cast<const vec4*>(q_src + kHalf)[lid];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float x0 = static_cast<float>(q0[kk]);
+                const float x1 = static_cast<float>(q1[kk]);
+                sum_sq = sycl::fma(x0, x0, sum_sq);
+                sum_sq = sycl::fma(x1, x1, sum_sq);
+            }
+            const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float q_inv_rms = sycl::rsqrt(q_sum * (1.0f / static_cast<float>(kD)) + eps);
+            const vec4 qn0 = reinterpret_cast<const vec4*>(q_norm)[lid];
+            const vec4 qn1 = reinterpret_cast<const vec4*>(q_norm + kHalf)[lid];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                q0[kk] = bf16(static_cast<float>(q0[kk]) * q_inv_rms * static_cast<float>(qn0[kk]));
+                q1[kk] = bf16(static_cast<float>(q1[kk]) * q_inv_rms * static_cast<float>(qn1[kk]));
+            }
+            if constexpr (DoRope) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int d = lid * 4 + kk;
+                    const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                    const float angle = pos_val * freq;
+                    const float c = sycl::native::cos(angle);
+                    const float s = sycl::native::sin(angle);
+                    const float v0 = static_cast<float>(q0[kk]);
+                    const float v1 = static_cast<float>(q1[kk]);
+                    q0[kk] = bf16(v0 * c - v1 * s);
+                    q1[kk] = bf16(v1 * c + v0 * s);
+                }
+            }
+            reinterpret_cast<vec4*>(q_dst)[lid] = q0;
+            reinterpret_cast<vec4*>(q_dst + kHalf)[lid] = q1;
+            return;
+        }
+
+        int slot = pos;
+        if constexpr (IsRing) {
+            if constexpr (Pow2Ring) {
+                slot = pos & ring_mask;
+            } else {
+                slot = pos % ring_rows;
+            }
+        }
+        const bf16* k_src = row_qkv + q_dim + head * kD;
+        const bf16* v_src = row_qkv + q_dim + kv_dim + head * kD;
+        vec4 k0 = reinterpret_cast<const vec4*>(k_src)[lid];
+        vec4 k1 = reinterpret_cast<const vec4*>(k_src + kHalf)[lid];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float x0 = static_cast<float>(k0[kk]);
+            const float x1 = static_cast<float>(k1[kk]);
+            sum_sq = sycl::fma(x0, x0, sum_sq);
+            sum_sq = sycl::fma(x1, x1, sum_sq);
+        }
+        const float k_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float k_inv_rms = sycl::rsqrt(k_sum * (1.0f / static_cast<float>(kD)) + eps);
+        const vec4 kn0 = reinterpret_cast<const vec4*>(k_norm)[lid];
+        const vec4 kn1 = reinterpret_cast<const vec4*>(k_norm + kHalf)[lid];
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            k0[kk] = bf16(static_cast<float>(k0[kk]) * k_inv_rms * static_cast<float>(kn0[kk]));
+            k1[kk] = bf16(static_cast<float>(k1[kk]) * k_inv_rms * static_cast<float>(kn1[kk]));
+        }
+        if constexpr (DoRope) {
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lid * 4 + kk;
+                const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                const float angle = pos_val * freq;
+                const float c = sycl::native::cos(angle);
+                const float s = sycl::native::sin(angle);
+                const float v0 = static_cast<float>(k0[kk]);
+                const float v1 = static_cast<float>(k1[kk]);
+                k0[kk] = bf16(v0 * c - v1 * s);
+                k1[kk] = bf16(v1 * c + v0 * s);
+            }
+        }
+        const vec4 v0 = reinterpret_cast<const vec4*>(v_src)[lid];
+        const vec4 v1 = reinterpret_cast<const vec4*>(v_src + kHalf)[lid];
+        const size_t cache_base = (static_cast<size_t>(head) * static_cast<size_t>(ring_rows) +
+                                   static_cast<size_t>(slot)) * kD;
+        reinterpret_cast<vec4*>(k_cache + cache_base)[lid] = k0;
+        reinterpret_cast<vec4*>(k_cache + cache_base + kHalf)[lid] = k1;
+        reinterpret_cast<vec4*>(v_cache + cache_base)[lid] = v0;
+        reinterpret_cast<vec4*>(v_cache + cache_base + kHalf)[lid] = v1;
+    }
+};
+
+template <bool DoRope, bool IsRing, bool Pow2Ring>
+static void launch_prepare_qkv_d128_eager(
+    sycl::queue& q,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* k_cache, bf16* v_cache,
+    int rows, int start_pos, int num_heads_q, int num_kv_heads,
+    int cache_rows, float eps, float log2_theta_over_64) {
+    const size_t wgs = static_cast<size_t>(rows) * static_cast<size_t>(num_heads_q + num_kv_heads);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs * 16u), sycl::range<1>(16u)),
+        MusePrepareQkvD128EagerKernel<DoRope, IsRing, Pow2Ring>{
+            qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache,
+            start_pos, cache_rows, cache_rows - 1, eps, log2_theta_over_64,
+            num_heads_q, num_kv_heads});
+}
+
+bool prepare_qkv_d128_bf16(
+    sycl::queue& q,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* k_cache, bf16* v_cache,
+    int rows, int start_pos, int num_heads_q, int num_kv_heads,
+    int cache_rows, bool is_ring, float eps, float theta) {
+    if (!qkv_rows || !q_out || !q_norm || !k_norm || !k_cache || !v_cache) return false;
+    if (rows < 1 || num_heads_q <= 0 || num_kv_heads <= 0 || cache_rows <= 0 || start_pos < 0) return false;
+    if (!is_ring && start_pos + rows > cache_rows) return false;
+    if (is_ring && rows > cache_rows) return false;
+    if (((reinterpret_cast<std::uintptr_t>(qkv_rows) |
+          reinterpret_cast<std::uintptr_t>(q_out) |
+          reinterpret_cast<std::uintptr_t>(q_norm) |
+          reinterpret_cast<std::uintptr_t>(k_norm) |
+          reinterpret_cast<std::uintptr_t>(k_cache) |
+          reinterpret_cast<std::uintptr_t>(v_cache)) & 7u) != 0) {
+        return false;
+    }
+    const bool do_rope = (theta > 0.0f);
+    const float log2_t = do_rope ? (std::log2(theta) * 0.015625f) : 0.0f;
+    const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);
+    if (do_rope) {
+        if (is_ring) {
+            if (pow2) launch_prepare_qkv_d128_eager<true, true, true>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+            else      launch_prepare_qkv_d128_eager<true, true, false>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+        } else {
+            launch_prepare_qkv_d128_eager<true, false, false>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+        }
+    } else {
+        if (is_ring) {
+            if (pow2) launch_prepare_qkv_d128_eager<false, true, true>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+            else      launch_prepare_qkv_d128_eager<false, true, false>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+        } else {
+            launch_prepare_qkv_d128_eager<false, false, false>(q, qkv_rows, q_out, q_norm, k_norm, k_cache, v_cache, rows, start_pos, num_heads_q, num_kv_heads, cache_rows, eps, log2_t);
+        }
+    }
+    return true;
+}
+
 } // namespace ops

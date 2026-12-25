@@ -1511,15 +1511,6 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                                   nullptr, 0, nullptr, 0, nullptr, nullptr, &windowSpec);
         }
     } else {
-        ops::split_qkv(ctx, buf_.qkv, buf_.q, buf_.k, buf_.v, rows, q_dim_, kv_dim_);
-        ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps,
-                           rows, nHeads, headDim);
-        ops::head_rms_norm(ctx, buf_.k, *layer.k_norm_weight, cfg_.rms_norm_eps,
-                           rows, nKv, headDim);
-        ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
-                                headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
-        if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_prep += prof_ms(pt0, pt1); pt0 = pt1; }
-
         const int kv_len = start_pos + rows;
         static const bool s_fast_verify_attn =
             aila::env::read_flag("AILA_MUSE_FAST_VERIFY_ATTN", true);
@@ -1537,6 +1528,34 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             (reinterpret_cast<std::uintptr_t>(buf_.q.data()) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(buf_.attn_out.data()) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(buf_.attn_gate.data()) & 15u) == 0;
+        static const bool s_fused_prefill_prep =
+            aila::env::read_flag("AILA_MUSE_FUSED_PREFILL_PREP", true);
+        const bool can_direct_kv_write =
+            s_fused_prefill_prep && !kvLayer.int8_kv && headDim == 128 &&
+            ((!ringLayer && kv_len <= cacheCapacity) ||
+             (ringLayer && ((can_fast_verify_attn && rows <= kvLayer.rows && (window <= 0 || rows <= window)) ||
+                            (can_fast_prefill_attn && (window <= 0 || window + rows <= kvLayer.rows)))));
+        bool kv_already_stored = false;
+        if (can_direct_kv_write) {
+            kv_already_stored = ops::prepare_qkv_d128_bf16(
+                ctx.queue(),
+                buf_.qkv.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                layer.q_norm_weight->data_as<bf16>(), layer.k_norm_weight->data_as<bf16>(),
+                k_cache.data_as<bf16>(), v_cache.data_as<bf16>(),
+                rows, start_pos, nHeads, nKv, cacheCapacity, ringLayer,
+                cfg_.rms_norm_eps, layer.ropeTheta);
+        }
+        if (!kv_already_stored) {
+            ops::split_qkv(ctx, buf_.qkv, buf_.q, buf_.k, buf_.v, rows, q_dim_, kv_dim_);
+            ops::head_rms_norm(ctx, buf_.q, *layer.q_norm_weight, cfg_.rms_norm_eps,
+                               rows, nHeads, headDim);
+            ops::head_rms_norm(ctx, buf_.k, *layer.k_norm_weight, cfg_.rms_norm_eps,
+                               rows, nKv, headDim);
+            ops::apply_rope_partial(ctx, buf_.q, buf_.k, rows, start_pos, nHeads, nKv,
+                                    headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
+        }
+        if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_prep += prof_ms(pt0, pt1); pt0 = pt1; }
+
         if (can_fast_verify_attn && verify_attn_partials_rows_ < rows) {
             const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
             verify_attn_partials_ = Tensor::allocate(
@@ -1546,10 +1565,12 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         if (ringLayer) {
             const int ringRows = kvLayer.rows;
             if (can_fast_verify_attn && rows <= ringRows && (window <= 0 || rows <= window)) {
-                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
-                                ringRows);
-                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
-                                ringRows);
+                if (!kv_already_stored) {
+                    ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                    ringRows);
+                    ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                    ringRows);
+                }
                 ops::attention_verify_gqa16_bf16(
                     ctx.queue(),
                     buf_.q.data_as<bf16>(),
@@ -1563,10 +1584,12 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             } else if (can_fast_prefill_attn && (window <= 0 || window + rows <= ringRows)) {
                 // Direct ring-aware GQA-16 prefill attention: zero gather, zero
                 // slice copy, zero 5.2 MB sliding mask tensor.
-                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
-                                ringRows);
-                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
-                                ringRows);
+                if (!kv_already_stored) {
+                    ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                    ringRows);
+                    ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                    ringRows);
+                }
                 ops::attention_prefill_gqa16_bf16(
                     ctx.queue(),
                     buf_.q.data_as<bf16>(),
@@ -1658,8 +1681,10 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                 }
             }
         } else {
-            ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
-            ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+            if (!kv_already_stored) {
+                ops::copy_to_cache(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+                ops::copy_to_cache(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim, cacheCapacity);
+            }
 
             if (can_fast_verify_attn && kv_len <= cacheCapacity) {
                 ops::attention_verify_gqa16_bf16(

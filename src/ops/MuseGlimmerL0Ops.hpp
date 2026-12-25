@@ -187,6 +187,15 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
     const bf16* next_w, bf16* norm_out,
     int rows, int hidden_size, float post_eps, float next_eps);
 
+// Eager fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store (C6-4b).
+bool prepare_qkv_d128_bf16(
+    sycl::queue& q,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    bf16* k_cache, bf16* v_cache,
+    int rows, int start_pos, int num_heads_q, int num_kv_heads,
+    int cache_rows, bool is_ring, float eps, float theta);
+
 // Fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store.
 // Reads interleaved [rows, (nQ + 2*nKv) * 128] qkv_rows, writes contiguous [rows, nQ * 128] q_out,
 // and writes K/V directly to k_cache/v_cache slots starting at d_ctrl->step.
