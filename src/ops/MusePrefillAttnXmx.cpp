@@ -560,7 +560,8 @@ struct MuseAttnPrefillGqa16Xmx4RowKernel {
 
 // C6-2d: 32-key tile, 4 rows/WG, pre-packed VNNI B_v in SLM (zero per-row V shuffle),
 // single online-softmax rescale across 32 keys, and 2x fewer barriers (192 vs 384 per 2K keys).
-template <bool Pow2Ring, bool IsRing, bool HasGate>
+// SingleP=true drops the P_lo residual dpas pass (halves P*V dpas from 32->16, cuts P regs & ALU).
+template <bool Pow2Ring, bool IsRing, bool HasGate, bool SingleP = false>
 struct MuseAttnPrefillGqa16Xmx32KeyKernel {
     static constexpr int kRowsPerWg = 4;
     static constexpr int kWg = kRowsPerWg * 2;        // 8 threads: 4 query rows x 2 d_halves (64 dims each)
@@ -812,13 +813,15 @@ struct MuseAttnPrefillGqa16Xmx32KeyKernel {
                     running_max[q] = new_max;
 
                     esimd::simd<bf16, 16> ph0 = esimd::convert<bf16>(pf0);
-                    esimd::simd<bf16, 16> pl0 = esimd::convert<bf16>(pf0 - esimd::convert<float>(ph0));
                     esimd::simd<bf16, 16> ph1 = esimd::convert<bf16>(pf1);
-                    esimd::simd<bf16, 16> pl1 = esimd::convert<bf16>(pf1 - esimd::convert<float>(ph1));
                     P_hi0.template select<16, 1>(q * 16) = ph0;
-                    P_lo0.template select<16, 1>(q * 16) = pl0;
                     P_hi1.template select<16, 1>(q * 16) = ph1;
-                    P_lo1.template select<16, 1>(q * 16) = pl1;
+                    if constexpr (!SingleP) {
+                        esimd::simd<bf16, 16> pl0 = esimd::convert<bf16>(pf0 - esimd::convert<float>(ph0));
+                        esimd::simd<bf16, 16> pl1 = esimd::convert<bf16>(pf1 - esimd::convert<float>(ph1));
+                        P_lo0.template select<16, 1>(q * 16) = pl0;
+                        P_lo1.template select<16, 1>(q * 16) = pl1;
+                    }
 #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
                         O_acc[nt].template select<8, 1>(q * 8) *= rescale;
@@ -833,16 +836,21 @@ struct MuseAttnPrefillGqa16Xmx32KeyKernel {
                 for (int nt = 0; nt < 8; ++nt) {
                     esimd::simd<bf16, 128> bv0 = esimd::slm_block_load<bf16, 128>(v0_base + static_cast<uint32_t>(nt * 256));
                     O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv0, P_hi0);
-                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv0, P_lo0);
+                    if constexpr (!SingleP) {
+                        O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv0, P_lo0);
+                    }
                     esimd::simd<bf16, 128> bv1 = esimd::slm_block_load<bf16, 128>(v1_base + static_cast<uint32_t>(nt * 256));
                     O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv1, P_hi1);
-                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv1, P_lo1);
+                    if constexpr (!SingleP) {
+                        O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv1, P_lo1);
+                    }
                 }
             }
             esimd::barrier();
         }
 
         if (!row_valid) return;
+        constexpr float kLog2e = 1.4426950408889634f;
 #pragma unroll
         for (int q = 0; q < kGTile; ++q) {
             const float rsum = float(running_sum[q]);
@@ -856,7 +864,7 @@ struct MuseAttnPrefillGqa16Xmx32KeyKernel {
                                     static_cast<size_t>(h0 + q)) * kD + d_base;
             if constexpr (HasGate) {
                 esimd::simd<float, 64> gv = esimd::convert<float>(esimd::block_load<bf16, 64>(gate + out_off, kA16));
-                esimd::simd<float, 64> sig = 1.0f / (1.0f + esimd::exp(-gv));
+                esimd::simd<float, 64> sig = 1.0f / (1.0f + esimd::exp2(-gv * kLog2e));
                 out_f *= sig;
             }
             esimd::block_store<bf16, 64>(O + out_off, esimd::convert<bf16>(out_f), kA16);
@@ -872,6 +880,29 @@ void launch_xmx(
     int rows, int start_pos, int num_heads, int num_kv_heads,
     int cache_rows, int window, float scale_log2e) {
     static const bool s_32key = aila::env::read_flag("AILA_MUSE_XMX_PREFILL_32KEY", true);
+    static const bool s_single_p = aila::env::read_flag("AILA_MUSE_XMX_SINGLE_P", true);
+    if (s_32key && rows >= 4) {
+        if (s_single_p) {
+            using KT32 = MuseAttnPrefillGqa16Xmx32KeyKernel<Pow2Ring, IsRing, HasGate, true>;
+            const int groups_per_row = num_heads / KT32::kGTile;
+            const int row_groups = (rows + KT32::kRowsPerWg - 1) / KT32::kRowsPerWg;
+            const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(total_wgs * KT32::kWg), sycl::range<1>(KT32::kWg)),
+                KT32{q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+                     rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+        } else {
+            using KT32 = MuseAttnPrefillGqa16Xmx32KeyKernel<Pow2Ring, IsRing, HasGate, false>;
+            const int groups_per_row = num_heads / KT32::kGTile;
+            const int row_groups = (rows + KT32::kRowsPerWg - 1) / KT32::kRowsPerWg;
+            const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(total_wgs * KT32::kWg), sycl::range<1>(KT32::kWg)),
+                KT32{q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+                     rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e});
+        }
+        return;
+    }
     if (s_32key && rows >= 4) {
         using KT32 = MuseAttnPrefillGqa16Xmx32KeyKernel<Pow2Ring, IsRing, HasGate>;
         const int groups_per_row = num_heads / KT32::kGTile;
