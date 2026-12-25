@@ -3,7 +3,38 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-24, оркестратор Antigravity — C2-d5 закрыт: **B=32 = 450.15 tok/s / 5/5 чисто / ctest 6/6!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — C4-1..C4-4 закрыты: **p=80 155.47 tok/s без lookup, p=1700 129.27 tok/s, draft sub-9 ms, 6/6 hot L0 kernels spill=0/priv=0!**)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `ec075a6` (+ docs sync) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `12937b9` | origin `savvadesogle/Aurex` — запушено |
+
+Пара **`Aila@ec075a6 ↔ Aurex@12937b9`** — всегда указывать оба sha.
+
+### Итоги Фазы C4 (24–25.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2`, `30,22`, `shared_ctx=1`, `DFlash-2` `int4sym`)
+
+| этап | Aila / Aurex | пара | `p=80` (no-lookup) | `p=1700` r2 | `L0Prof sum` (`backbone / lmhead / host_sel`) | ключевой результат |
+|---|---|---|---|---|---|---|
+| **C4-1** (unfused `gate_up` `16×256` + `SwigluRows`) | `c3f309b` / `e21135d` | `(0,1)` | `140.04` | — | `12.935` (`8.693 / 3.14 / 0.53`) | `L0:mlp 1.435→0.849 ms`, `draft −16.8%` |
+| **C4-2** (dual `(Q,K)` `BK=256`) | `8aea8b8` / `e21135d` | `(0,1)` | `143.09` | — | `12.269` (`8.686 / 3.137 / 0.271`) | `L0:oth 0.724→0.701 ms`, `+2.2%` |
+| **C4-2b** (single-pass BF16 NT GEMM для `conv.kernel_proj` + `selector_hidden_proj`) | `0f69841` / `e21135d` | `(0,1)` | `149.15` | `106.90` (lookup) | `11.866` (`8.071 / 3.206 / 0.057*`) | −675 МБ/draft; чат `(2,3)`: `math 70.60, code 56.95, ru_free 35.69, tmpl_r2 77.63` |
+| **C4-2c** (`codebooks_on_host=1` по умолчанию для Muse PP + pre-touch mmap) | `a65a00c` / `e21135d` | `(2,3)` | **`155.47`** (pk `156.15`) | — | **`9.579`** (`6.752 / 2.626 / 0.064`) | `steps=5 host_sel 3.253→0.064 ms (51×)`, +197.3 MiB VRAM; `cb=0` `17×` быстрее `cb=1` (`0.057 vs 0.970 ms`) |
+| **C4-3** (opt-in `AILA_MUSE_LM_HEAD_INT4SYM=1`) | `ec075a6` / `12937b9` | `(2,3)` | `144.65` (`EAL=12.75`) | **`129.27`** (`0.99s`) | **`8.974`** (`6.729 / 2.057 / 0.059`) | `lmhead −22.5%` на `(2,3)` (`2.655→2.057`) и **`−29.2%`** на `(0,1)` (`3.206→2.269`); чат `(0,1)`: `math 83.10, ru_free 35.17, tmpl_r2 75.97`; `B=16 249.20, p1 B=16 230.42` |
+| **C4-4** (аудит `spillMemSize`/`privateMemSize`) | `ec075a6` / `12937b9` | `(0)` | — | — | — | `6/6` горячих L0-ядер Aurex: **`spill=0 B, priv=0 B`** (`audit_c44_props.cpp`) |
+
+- **Честный Go/No-Go по `W4A8` prefill (`M=512`, `bench_c4_bf16_b5.cpp` vs `bench_c4_w4a8_v7.cpp`):**
+  - Продакшен `Aurex BF16 128×256`: `mlp_gu_sw 4.931 ms`, `mlp_down 2.964 ms`, `qkv 0.922 ms (34.1 TFLOPS, 2.25w tail!)`, `attn_gate 0.533 ms (52.4 TFLOPS, 2.00w!)`, `o_proj 0.716 ms`.
+  - **`W4A8 g64`** (`128×128` hoisted / `128×256`): **`mlp_gu 5.069 / 5.414 ms`**, **`mlp_down 3.243 / 3.522 ms`** → **NO-GO** (медленнее BF16 ещё до `quant` и `bias`).
+  - **`W4A8 per_row_A`** (`128×128`): `3.849 / 2.212 / 0.586 / 0.494 ms` (~1.32× быстрее), но `rel_rmse=3.77%` на выбросах → только как R&D с FWHT/SmoothQuant.
+  - **NF4 `16×256` (`lm_head` `714.4 МБ`):** `aurex_nf4_16x128` **`2.908 ms (245.7 GB/s)`** vs `aurex_int4sym_16x256` **`2.201 ms (324.6 GB/s)`** vs `nf4_16x256` `3.25–3.85 ms` (**NO-GO** для `NF4 16×256` из-за цены 16-входного `merge` LUT).
+- **Следующие рычаги (если продолжать):** (1) **wave-tail оптимизация BF16 `128×256`** для `qkv` (`72 WGs = 2.25w → 0.922 ms` против `0.534 ms` у `n4096`) и `M=262` хвостов; (2) **`Q5/int4sym-all`** для `conv.kernel_proj` в DFlash-2 (`221.5 МБ → 55 МБ`, +165 MiB VRAM); (3) **FWHT/SmoothQuant + `W4A8 per_row_A`** для prefill.
+
+*(Ниже — архивный снимок от 24.12 по итогам C2-d5.)*
+
+---
+
+## Где мы (архив C2-d5, 2026-12-24, оркестратор Antigravity — C2-d5 закрыт: **B=32 = 450.15 tok/s / 5/5 чисто / ctest 6/6!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
