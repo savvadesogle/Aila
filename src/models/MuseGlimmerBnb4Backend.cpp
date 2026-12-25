@@ -1358,7 +1358,10 @@ void MuseGlimmerBnb4Backend::ensure_ring_scratch(Context& ctx, int rows) {
 void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer,
                                            int layerIndex, Session& session,
                                            int start_pos, int rows, bool decode,
-                                           Tensor& hidden_state) {
+                                           Tensor& hidden_state,
+                                           bool skip_input_norm,
+                                           const Tensor* next_input_ln_weight,
+                                           bool use_fused_norm) {
     // KV tensors are indexed by the stage-local layer order.
     const int cacheIndex = layerIndex - stage_layer_begin();
     Session::KvLayer& kvLayer = session.kv(static_cast<std::size_t>(cacheIndex));
@@ -1389,8 +1392,10 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     static thread_local VerifyProf s_vp{};
     ProfClock::time_point pt0, pt1;
     if (prof) { ctx.synchronize(); pt0 = ProfClock::now(); }
-    ops::rms_norm(ctx, hidden_state, *layer.input_ln_weight, cfg_.rms_norm_eps,
-                  buf_.normed, rows, H);
+    if (!skip_input_norm) {
+        ops::rms_norm(ctx, hidden_state, *layer.input_ln_weight, cfg_.rms_norm_eps,
+                      buf_.normed, rows, H);
+    }
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.norm += prof_ms(pt0, pt1); pt0 = pt1; }
 
     auto forward_proj = [&](Projection& nf4_proj, MuseGlimmerLayer::Int4SymProj& i4_proj,
@@ -1715,12 +1720,21 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_sdpa += prof_ms(pt0, pt1); pt0 = pt1; }
     forward_proj(layer.o_proj, layer.int4_o_proj, buf_.attn_out, buf_.proj_out);
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.o_proj += prof_ms(pt0, pt1); pt0 = pt1; }
-    ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
-                            cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+    if (!use_fused_norm ||
+        !ops::post_norm_residual_and_rmsnorm_rows_bf16(
+            ctx.queue(),
+            hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+            layer.post_attn_ln_weight->data_as<bf16>(),
+            layer.pre_ff_ln_weight->data_as<bf16>(),
+            buf_.normed.data_as<bf16>(),
+            rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+        ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
+                                cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 
-    // 4. Centered pre-FFN norm (eps = rms_norm_eps).
-    ops::rms_norm(ctx, hidden_state, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
-                  buf_.normed, rows, H);
+        // 4. Centered pre-FFN norm (eps = rms_norm_eps).
+        ops::rms_norm(ctx, hidden_state, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
+                      buf_.normed, rows, H);
+    }
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.norm += prof_ms(pt0, pt1); pt0 = pt1; }
 
     // 5. SwiGLU MLP: down(silu(gate(x)) * up(x)).
@@ -1778,9 +1792,27 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_down += prof_ms(pt0, pt1); pt0 = pt1; }
 
-    // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add.
-    ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_ff_ln_weight,
-                            cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+    // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add,
+    //    optionally fused with the next layer's input RMSNorm (C6-4a).
+    const bool fused_post_ff =
+        use_fused_norm &&
+        (next_input_ln_weight
+             ? ops::post_norm_residual_and_rmsnorm_rows_bf16(
+                   ctx.queue(),
+                   hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                   layer.post_ff_ln_weight->data_as<bf16>(),
+                   next_input_ln_weight->data_as<bf16>(),
+                   buf_.normed.data_as<bf16>(),
+                   rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)
+             : ops::post_norm_residual_rows_bf16(
+                   ctx.queue(),
+                   hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                   layer.post_ff_ln_weight->data_as<bf16>(),
+                   rows, H, cfg_.post_norm_eps));
+    if (!fused_post_ff) {
+        ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_ff_ln_weight,
+                                cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
+    }
     if (prof) {
         ctx.synchronize();
         pt1 = ProfClock::now();
@@ -2214,9 +2246,20 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         if (g_debug_hidden_callback && !input_is_hidden && last_chunk) {
             capture_debug_hidden(ctx, "embed", -1, chunk_last_row, static_cast<size_t>(H));
         }
+        static const bool s_fused_prefill_norm =
+            aila::env::read_flag("AILA_MUSE_FUSED_PREFILL_NORM", true);
+        const bool can_fused_norm =
+            s_fused_prefill_norm && !decode && chunk >= 2 && (H & 7) == 0 &&
+            ((reinterpret_cast<std::uintptr_t>(hidden_chunk.data()) |
+              reinterpret_cast<std::uintptr_t>(buf_.proj_out.data()) |
+              reinterpret_cast<std::uintptr_t>(buf_.normed.data())) & 15u) == 0;
         for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+            const bool has_next = (i + 1 < stage_layer_end());
+            const Tensor* next_in_ln =
+                (can_fused_norm && has_next) ? layers_[static_cast<size_t>(i + 1)].input_ln_weight : nullptr;
+            const bool skip_in = can_fused_norm && (i > stage_layer_begin());
             execute_layer(ctx, layers_[static_cast<size_t>(i)], i, session, pos, chunk, decode,
-                          hidden_chunk);
+                          hidden_chunk, skip_in, next_in_ln, can_fused_norm);
             if (dflash_capture) {
                 // Tap semantics mirror Qwen: capture_layer_indices holds 1-based
                 // layer entries, so entry i + 1 is the residual stream at the

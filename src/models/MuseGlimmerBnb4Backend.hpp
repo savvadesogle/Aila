@@ -393,7 +393,9 @@ private:
     void ValidateSession(const Session& session) const;
     void execute_layer(Context& ctx, MuseGlimmerLayer& layer, int layerIndex,
                        Session& session, int start_pos, int rows, bool decode,
-                       Tensor& hidden_state);
+                       Tensor& hidden_state, bool skip_input_norm = false,
+                       const Tensor* next_input_ln_weight = nullptr,
+                       bool use_fused_norm = false);
     // Validation half of Truncate: runs against the head session and every
     // follower session before any of them mutates its logical length, so a
     // refusal (invalid length or a rewind deeper than the retained sliding

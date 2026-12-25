@@ -175,6 +175,18 @@ void append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
     const bf16* next_w, bf16* norm_out,
     int rows, int hidden_size, float post_eps, float next_eps);
 
+// Eager SYCL launchers reusing the GRF-cached multi-row norm kernels (C6-4a).
+bool post_norm_residual_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* w,
+    int rows, int hidden_size, float eps);
+
+bool post_norm_residual_and_rmsnorm_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out,
+    int rows, int hidden_size, float post_eps, float next_eps);
+
 // Fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store.
 // Reads interleaved [rows, (nQ + 2*nKv) * 128] qkv_rows, writes contiguous [rows, nQ * 128] q_out,
 // and writes K/V directly to k_cache/v_cache slots starting at d_ctrl->step.

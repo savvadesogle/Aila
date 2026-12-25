@@ -3371,4 +3371,45 @@ bool attention_prefill_gqa16_bf16(
     return true;
 }
 
+bool post_norm_residual_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* w,
+    int rows, int hidden_size, float eps) {
+    if (!hidden || !sublayer || !w || rows < 1 || hidden_size <= 0 || (hidden_size & 7) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(hidden) |
+          reinterpret_cast<std::uintptr_t>(sublayer) |
+          reinterpret_cast<std::uintptr_t>(w)) & 15u) != 0) {
+        return false;
+    }
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 256u), sycl::range<1>(256u)),
+        MusePostNormResidualRowsL0Kernel{hidden, sublayer, w, hidden_size, eps});
+    return true;
+}
+
+bool post_norm_residual_and_rmsnorm_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out,
+    int rows, int hidden_size, float post_eps, float next_eps) {
+    if (!hidden || !sublayer || !post_w || !next_w || !norm_out ||
+        rows < 1 || hidden_size <= 0 || (hidden_size & 7) != 0) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(hidden) |
+          reinterpret_cast<std::uintptr_t>(sublayer) |
+          reinterpret_cast<std::uintptr_t>(post_w) |
+          reinterpret_cast<std::uintptr_t>(next_w) |
+          reinterpret_cast<std::uintptr_t>(norm_out)) & 15u) != 0) {
+        return false;
+    }
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 256u), sycl::range<1>(256u)),
+        MusePostNormResidualAndRmsNormRowsL0Kernel{
+            hidden, sublayer, post_w, next_w, norm_out, hidden_size, post_eps, next_eps});
+    return true;
+}
+
 } // namespace ops
