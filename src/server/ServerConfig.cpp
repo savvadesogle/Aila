@@ -2123,7 +2123,7 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.reuseSessions = ParseCliUnsigned(value, 0, 1, name) != 0;
             result.cliProvided.reuseSessions = true;
         } else if (name == "--sessions") {
-            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16, name));
+            options.maxSessions = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 32, name));
             result.cliProvided.sessions = true;
         } else if (name == "--decode-batch-size") {
             options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16, name));
@@ -2378,8 +2378,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
         throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
     }
-    if (options.maxSessions < 1 || options.maxSessions > 16) {
-        throw std::invalid_argument("--sessions must be in 1..16");
+    if (options.maxSessions < 1 || options.maxSessions > 32) {
+        throw std::invalid_argument("--sessions must be in 1..32");
     }
     if (!cliProvided.decodeBatchSize && !filePresence.decodeBatchSize &&
         options.maxDecodeBatchSize > options.maxSessions) {

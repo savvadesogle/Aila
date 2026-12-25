@@ -1306,7 +1306,7 @@ void MuseGlimmerBnb4Backend::L0BatchPlanDeleter::operator()(L0BatchPlan* p) cons
 
 bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds,
-    bool inputIsHidden, bool emitLogits) {
+    bool inputIsHidden, bool emitLogits, const int* hostTokenIds) {
     static const bool s_enable = aila::env::read_flag("AILA_MUSE_BATCH_GRAPH", true);
     if (!s_enable || !is_int4sym_) return false;
     const int B = static_cast<int>(sessions.size());
@@ -1725,8 +1725,12 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
     bool drained_sycl = false;
     if (!inputIsHidden) {
         int32_t tmp_ids[L0BatchPlan::kMaxBatch]{};
-        ctx.memcpy_d2h(tmp_ids, deviceTokenIds, static_cast<size_t>(B) * sizeof(int32_t));
-        drained_sycl = true;
+        if (hostTokenIds) {
+            std::memcpy(tmp_ids, hostTokenIds, static_cast<size_t>(B) * sizeof(int32_t));
+        } else {
+            ctx.memcpy_d2h(tmp_ids, deviceTokenIds, static_cast<size_t>(B) * sizeof(int32_t));
+            drained_sycl = true;
+        }
         const int64_t vocab_rows = embed_host_.shape[0];
         for (int r = 0; r < B; ++r) {
             const int32_t tok = tmp_ids[r];

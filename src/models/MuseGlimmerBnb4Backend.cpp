@@ -2862,8 +2862,8 @@ bool MuseGlimmerBnb4Backend::SupportsDecodeBatch() const noexcept {
 
 void MuseGlimmerBnb4Backend::run_decode_batch_stage(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds,
-    bool inputIsHidden, bool emitLogits) {
-    if (TryForwardL0BatchStage(ctx, sessions, deviceTokenIds, inputIsHidden, emitLogits)) {
+    bool inputIsHidden, bool emitLogits, const int* hostTokenIds) {
+    if (TryForwardL0BatchStage(ctx, sessions, deviceTokenIds, inputIsHidden, emitLogits, hostTokenIds)) {
         return;
     }
     const int batchSize = static_cast<int>(sessions.size());
@@ -3138,6 +3138,92 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatch(
         ctx, buf_.logits.data(),
         {batchSize, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
     return logitsView_;
+}
+
+void MuseGlimmerBnb4Backend::ForwardDecodeStage0(
+    Context& ctx, const std::vector<Session*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("MuseGlimmer PP Ping-Pong requires 2-stage pipeline head");
+    }
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > 16) {
+        throw std::invalid_argument("MuseGlimmer ForwardDecodeStage0: count must be in 1..16");
+    }
+    for (auto* s : sessions) {
+        if (!s || s->peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("MuseGlimmer ForwardDecodeStage0: peer session mismatch");
+        }
+        if (s->CurrentLength() >= s->Capacity()) {
+            throw std::invalid_argument("MuseGlimmer ForwardDecodeStage0: context window exceeded");
+        }
+    }
+    if (count == 1) {
+        ForwardStage(ctx, *sessions[0], tokenIdsDevice, 1,
+                     /*input_is_hidden=*/false, /*emit_logits=*/false,
+                     /*emit_all_rows_logits=*/false, /*advance_session=*/false,
+                     /*explicit_start_pos=*/-1, hostTokenIds);
+    } else {
+        if (!TryForwardL0BatchStage(ctx, sessions, tokenIdsDevice,
+                                    /*inputIsHidden=*/false, /*emitLogits=*/false,
+                                    hostTokenIds)) {
+            if (hostTokenIds && tokenIdsDevice) {
+                ctx.memcpy_h2d(const_cast<int*>(tokenIdsDevice), hostTokenIds,
+                               static_cast<size_t>(count) * sizeof(int));
+            }
+            run_decode_batch_stage(ctx, sessions, tokenIdsDevice,
+                                   /*inputIsHidden=*/false, /*emitLogits=*/false,
+                                   hostTokenIds);
+        }
+    }
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    aila::multigpu::TransferMeta meta{};
+    meta.rows = count;
+    meta.hidden_bytes = hidden_bytes;
+    pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes, nullptr, 0, meta);
+    for (auto* s : sessions) s->advance(1);
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardDecodeStageTail(
+    const std::vector<Session*>& sessions, uint32_t slot,
+    int* outL0ArgmaxRows, std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax) {
+    (void)outL0Argmax;
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("MuseGlimmer PP Ping-Pong requires 2-stage pipeline head");
+    }
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > 16) {
+        throw std::invalid_argument("MuseGlimmer ForwardDecodeStageTail: count must be in 1..16");
+    }
+    auto& tail = pp_peers_.back();
+    std::vector<Session*> peer_sessions;
+    peer_sessions.reserve(sessions.size());
+    for (auto* s : sessions) {
+        if (!s || s->peer_sessions_.empty() || !s->peer_sessions_.back()) {
+            throw std::runtime_error("MuseGlimmer ForwardDecodeStageTail: missing peer session");
+        }
+        peer_sessions.push_back(s->peer_sessions_.back().get());
+    }
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    tail.backend->ensure_runtime_buffers(*tail.ctx, count);
+    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHiddenData(),
+                              hidden_bytes, nullptr, 0);
+
+    if (count == 1) {
+        tail.backend->ForwardStage(*tail.ctx, *peer_sessions[0], nullptr, 1,
+                                   /*input_is_hidden=*/true, /*emit_logits=*/true,
+                                   /*emit_all_rows_logits=*/false, /*advance_session=*/false,
+                                   /*explicit_start_pos=*/-1);
+    } else {
+        tail.backend->run_decode_batch_stage(*tail.ctx, peer_sessions, nullptr,
+                                             /*inputIsHidden=*/true, /*emitLogits=*/true);
+    }
+    for (auto* ps : peer_sessions) ps->advance(1);
+    if (outL0ArgmaxRows) *outL0ArgmaxRows = 0;
+    tail.backend->logitsView_ = Tensor::view(
+        *tail.ctx, tail.backend->buf_.logits.data(),
+        {count, static_cast<int64_t>(cfg_.vocab_size)}, aila::DType::bf16);
+    return tail.backend->logitsView_;
 }
 
 std::vector<std::pair<int, int>> MuseGlimmerBnb4Backend::pipeline_stage_layer_ranges() const {

@@ -1379,7 +1379,8 @@ private:
 public:
 
     bool SupportsPipelinePingPong() const noexcept override {
-        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                      std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             static const bool s_pingpong = aila::env::read_flag("AILA_PP_PINGPONG", true);
             return s_pingpong && ModelBackend().SupportsPipelinePingPong();
         } else {
@@ -1739,7 +1740,8 @@ public:
         const std::vector<BackendDecodeInput>& stage0Rows, uint32_t stage0Slot,
         const std::vector<BackendDecodeInput>& tailRows, uint32_t tailSlot,
         std::vector<ExecutionResult>& tailResults) override {
-        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             (void)stage0Rows; (void)stage0Slot; (void)tailRows; (void)tailSlot; (void)tailResults;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support PP ping-pong");
         } else {

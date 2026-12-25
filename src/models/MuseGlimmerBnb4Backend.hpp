@@ -243,10 +243,10 @@ public:
     // reservation sums over all of them (see Model.cpp and SessionMemory.hpp).
     std::vector<std::pair<int, int>> pipeline_stage_layer_ranges() const;
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
-    // TODO(PP ping-pong): concurrent two-stage decode overlap is not wired for
-    // Muse yet; the engine falls back to the serialized head-relay path.
-    // Ping-pong is opt-in and requires exactly two stages.
-    bool SupportsPipelinePingPong() const noexcept { return false; }
+    bool SupportsPipelinePingPong() const noexcept {
+        static const bool s_pp = aila::env::read_flag("AILA_MUSE_PP_PINGPONG", true);
+        return s_pp && pp_peers_.size() == 1 && pp_transport_ != nullptr;
+    }
     int PipelinePeerCount() const noexcept { return static_cast<int>(pp_peers_.size()); }
     Context& PipelinePeerContext(int p) { return *pp_peers_[static_cast<size_t>(p)].ctx; }
     MuseGlimmerBnb4Backend& PipelinePeerBackend(int p) { return *pp_peers_[static_cast<size_t>(p)].backend; }
@@ -314,10 +314,16 @@ public:
                                const int* deviceTokenIds);
     void run_decode_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
                                 const int* deviceTokenIds, bool inputIsHidden,
-                                bool emitLogits);
+                                bool emitLogits, const int* hostTokenIds = nullptr);
     bool TryForwardL0BatchStage(Context& ctx, const std::vector<Session*>& sessions,
                                 const int* deviceTokenIds, bool inputIsHidden,
-                                bool emitLogits);
+                                bool emitLogits, const int* hostTokenIds = nullptr);
+    void ForwardDecodeStage0(Context& ctx, const std::vector<Session*>& sessions,
+                             const int* tokenIdsDevice, const int* hostTokenIds,
+                             uint32_t slot);
+    Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
+                                   int* outL0ArgmaxRows = nullptr,
+                                   std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);

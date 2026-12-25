@@ -127,10 +127,10 @@ Limits extended_context_limits() noexcept;
 // ceilings to 8 (e.g. dual-GPU PP 4+4 micro-batch Ping-Pong) and scales the
 // aggregate outstanding token ceiling accordingly.
 inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
-inline constexpr uint32_t kExtendedMaxSessions = 16;
-inline constexpr uint32_t kExtendedMaxActiveRequests = 16;
+inline constexpr uint32_t kExtendedMaxSessions = 32;
+inline constexpr uint32_t kExtendedMaxActiveRequests = 32;
 inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
-    16ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
+    32ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 Limits extended_sessions_limits() noexcept;
 // Elementwise maximum of every optional-extension ceiling. This is the exact
 // absolute bound that admits extended_generation_v1 and extended_context_v1

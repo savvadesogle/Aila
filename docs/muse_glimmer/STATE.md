@@ -3,12 +3,20 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C9-1` (`566104f`) + `C9-2` (`INT8 L0Batch dp4a`) закрыты: `B=16` вернулся `63.91 → 223.66 tok/s` (`int4sym`) / `192.41` (`q8`), `2K B=16: 134.55 vs 130.56 BF16`, `10/10` exact prefix match, `0 UTF-8`, `0 Event 4101`!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **`C9-3` (`PP=2 PipelinePingPong`, `--sessions 32`) закрыт: **`2× A770 B=32` = `411.75 tok/s` (`16.00×` к `B=1`!), `B=2: 34.65→46.72 (+34.8%)`, `B=16: 223.66→234.57 (+4.9%)`, `6/6` exact match, `0 UTF-8`, `0 Event 4101`!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-2` (поверх `566104f` `C9-1`, `62c6d3c`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C9-3` (поверх `e3b8199` `C9-2`, `566104f` `C9-1`, `62c6d3c`, `88e9711`, `a719ef5`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `f8f07aa` | origin `savvadesogle/Aurex` — запушено |
+
+- **`C9-3` `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1` default) + `--sessions 32` (`InferenceProtocol.hpp`, `ServerConfig.cpp`, `Model.cpp`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
+  - Включены `SupportsPipelinePingPong()` / `ForwardDecodeStage0()` / `ForwardDecodeStageTail()` (микробатчи `B/2 + B/2`, `hostTokenIds` без лишнего D2H, `ops::argmax` на GPU 1 без `6.4 MB` D2D logits copy).
+  - Лимит `--sessions` / `kExtendedMaxSessions` поднят `16 → 32` (`--decode-batch-size` остаётся `1..16`, `Scheduler` уже держит `2 × maxDecodeBatchSize = 32` → `16+16` одновременно на 2 GPU!).
+  - **`2× A770 (0,1)`, `26,26`, `int4sym lm_head` (`c93_pp_b32_i4head_2626.json`, `6/6` exact `sample0`/`sample1` match, `bad_utf8=0`, `0 Event 4101`):**
+    - `short`: `B=1` `25.74` | `B=2` **`46.72 (+34.8%)`** | `B=4` `66.74` | `B=8` `126.48` | `B=16` **`234.57 (+4.9%)`** | **`B=32` `411.75 tok/s` (`9.95s` wall, `16.00×` к `B=1`, `+19.5%` быстрее `1× B70 344.65`!)**.
+    - `2K` (`2,362` tok/req, w/ prefill): `B=1` `21.11` | `B=2` **`39.43 (+35.8%)`** | `B=4` `50.87` | `B=8` `84.99` | `B=16` `131.92` | **`B=32` `175.94 tok/s`** (`75,578` prompt + `4,096` gen tok за `23.28s`).
+  - *(Найден пре-существующий баг `reuse_sessions=1`: при реюзе сессии на более короткий/другой промпт `MuseGlimmerBnb4Backend::Truncate` бросает `rewind of 2337 tokens exceeds the retained sliding ring rewind of 2048 tokens; call Reset() to re-prefill instead` — записано в BACKLOG.)*
 
 - **Бинари и тестовые артефакты (25.12):**
   - `build-aot/AilaWorker.exe`, `AilaMuseGlimmerSessionTests.exe`, `AilaMuseGlimmerPpTests.exe` и `build-server/AilaServer.exe` синхронизированы (`build-server` под `566104f`; после коммита `C9-2` пересинхронизировать `buildId`).
