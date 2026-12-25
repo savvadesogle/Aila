@@ -1404,6 +1404,15 @@ bool DFlash2DraftModel::Load(Context& ctx,
     pred_codebook_host_ = reinterpret_cast<const bf16*>(pred_hv.ptr);
     succ_codebook_host_ = reinterpret_cast<const bf16*>(succ_hv.ptr);
     if (codebooks_on_host_) {
+        // Pre-touch 1 byte per 4 KB page during load so step 1 does not stall on cold mmap faults.
+        volatile uint8_t sink = 0;
+        for (const HostTensorView* hv : {&pred_hv, &succ_hv}) {
+            const auto* p = static_cast<const uint8_t*>(hv->ptr);
+            for (size_t off = 0; off < hv->bytes; off += 4096) {
+                sink = static_cast<uint8_t>(sink ^ p[off]);
+            }
+        }
+        (void)sink;
         host_bytes += pred_hv.bytes + succ_hv.bytes;
     } else {
         pred_codebook_dev_ = upload_tensor("candidate_selector.predecessor_codebook");

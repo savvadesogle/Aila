@@ -2714,7 +2714,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
                 gpuCodebooks = (it->second == "1" || it->second == "true" || it->second == "on");
             } else if (const auto envCb = ReadProcessEnvUtf8("AILA_DFLASH2_GPU_CODEBOOKS"); envCb) {
                 gpuCodebooks = (*envCb == "1" || *envCb == "true" || *envCb == "on");
-            } else if (hasPpMultiGpu) {
+            } else if (hasPpMultiGpu && options.backend != "muse_glimmer_nf4") {
                 gpuCodebooks = true;
                 options.env["AILA_DFLASH2_GPU_CODEBOOKS"] = "1";
                 _putenv_s("AILA_DFLASH2_GPU_CODEBOOKS", "1");
