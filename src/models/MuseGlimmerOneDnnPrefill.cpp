@@ -7,6 +7,7 @@
 #include <oneapi/dnnl/dnnl_sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <tuple>
@@ -18,9 +19,21 @@ namespace {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-// Repack Aurex INT4Sym W[N, K/2] (hi = q_even+8, lo = q_odd+8) into oneDNN s4
-// format_tag::ba {K, N} (lo = q_even, hi = q_odd, two's complement [-8..7]).
+// Vectorized (16-byte) repack Aurex INT4Sym W[N, K/2] (hi = q_even+8, lo = q_odd+8)
+// into oneDNN s4 format_tag::ba {K, N} (lo = q_even, hi = q_odd, two's complement [-8..7]).
 // Exact identity: v = (((u >> 4) & 0x0F0F0F0Fu) | ((u << 4) & 0xF0F0F0F0u)) ^ 0x88888888u.
+struct RepackAurexToOneDnnS4Vec4Kernel {
+    const sycl::uint4* src;
+    sycl::uint4* dst;
+    size_t n_u4;
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t idx = static_cast<size_t>(it.get_global_id(0));
+        if (idx >= n_u4) return;
+        const sycl::uint4 u = src[idx];
+        dst[idx] = (((u >> 4u) & 0x0F0F0F0Fu) | ((u << 4u) & 0xF0F0F0F0u)) ^ 0x88888888u;
+    }
+};
+
 struct RepackAurexToOneDnnS4Kernel {
     const uint32_t* src;
     uint32_t* dst;
@@ -80,6 +93,9 @@ struct DeviceState {
     size_t s_ab_cap = 0;
     uint8_t* dnnl_scratch = nullptr;
     size_t dnnl_scratch_cap = 0;
+    // Cached pre-transposed BF16 scale tables [G, N] keyed by immutable weight
+    // scale pointer (~148 MiB total for 30 layers of 30B INT4Sym).
+    std::unordered_map<const void*, bf16*> scale_cache;
     std::unordered_map<MatmulKey, CachedMatmul, MatmulKeyHash> cache;
 
     explicit DeviceState(sycl::queue queue)
@@ -89,11 +105,26 @@ struct DeviceState {
 
     ~DeviceState() {
         try {
-            if (w_s4_scratch || s_ab_scratch || dnnl_scratch) q.wait();
+            if (w_s4_scratch || s_ab_scratch || dnnl_scratch || !scale_cache.empty()) q.wait();
         } catch (...) {}
         if (w_s4_scratch) sycl::free(w_s4_scratch, q);
         if (s_ab_scratch) sycl::free(s_ab_scratch, q);
         if (dnnl_scratch) sycl::free(dnnl_scratch, q);
+        for (auto& kv : scale_cache) sycl::free(kv.second, q);
+    }
+
+    bf16* get_or_transpose_scales(const void* src_ptr, int N, int G) {
+        auto it = scale_cache.find(src_ptr);
+        if (it != scale_cache.end()) return it->second;
+        const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
+        bf16* dst = sycl::aligned_alloc_device<bf16>(64, s_elems, q);
+        const size_t gg = static_cast<size_t>((G + 15) / 16) * 16;
+        const size_t nn = static_cast<size_t>((N + 15) / 16) * 16;
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(gg, nn), sycl::range<2>(16, 16)),
+                       TransposeScalesBf16Kernel{
+                           reinterpret_cast<const bf16*>(src_ptr), dst, N, G});
+        scale_cache.emplace(src_ptr, dst);
+        return dst;
     }
 
     void ensure_scratch(size_t w_bytes, size_t s_elems, size_t sp_bytes = 0) {
@@ -203,23 +234,39 @@ bool try_onednn_int4sym_prefill(
     st.ensure_scratch(w_bytes, s_elems, sp_bytes);
     auto& q = ctx.queue();
 
-    // 1. Repack Aurex INT4Sym -> oneDNN s4 (lo=even, hi=odd, signed [-8..7]).
-    const size_t n_u32 = w_bytes >> 2;
-    const size_t wg1 = 256;
-    const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
-    q.parallel_for(sycl::nd_range<1>(g1, wg1),
-                   RepackAurexToOneDnnS4Kernel{
-                       reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
-                       reinterpret_cast<uint32_t*>(st.w_s4_scratch),
-                       n_u32});
+    static const bool s_prof = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
+    using ProfClock = std::chrono::steady_clock;
+    static double s_repack_ms = 0.0, s_trans_ms = 0.0, s_mm_ms = 0.0;
+    static int s_calls = 0;
+    ProfClock::time_point t0, t1, t2, t3;
+    if (s_prof) { q.wait(); t0 = ProfClock::now(); }
 
-    // 2. Transpose scales [N, G] -> [G, N] BF16 (oneDNN ab).
-    const size_t gg = static_cast<size_t>((G + 15) / 16) * 16;
-    const size_t nn = static_cast<size_t>((N + 15) / 16) * 16;
-    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(gg, nn), sycl::range<2>(16, 16)),
-                   TransposeScalesBf16Kernel{
-                       reinterpret_cast<const bf16*>(scales_bf16.data()),
-                       st.s_ab_scratch, N, G});
+    // 1. Repack Aurex INT4Sym -> oneDNN s4 (lo=even, hi=odd, signed [-8..7]).
+    const auto w_addr = reinterpret_cast<std::uintptr_t>(w_packed_aurex.data());
+    if ((w_bytes & 15u) == 0 && (w_addr & 15u) == 0) {
+        const size_t n_u4 = w_bytes >> 4;
+        const size_t wg1 = 256;
+        const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
+        q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                       RepackAurexToOneDnnS4Vec4Kernel{
+                           reinterpret_cast<const sycl::uint4*>(w_packed_aurex.data()),
+                           reinterpret_cast<sycl::uint4*>(st.w_s4_scratch),
+                           n_u4});
+    } else {
+        const size_t n_u32 = w_bytes >> 2;
+        const size_t wg1 = 256;
+        const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
+        q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                       RepackAurexToOneDnnS4Kernel{
+                           reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
+                           reinterpret_cast<uint32_t*>(st.w_s4_scratch),
+                           n_u32});
+    }
+    if (s_prof) { q.wait(); t1 = ProfClock::now(); }
+
+    // 2. Cached pre-transposed scales [N, G] -> [G, N] BF16 (oneDNN ab).
+    bf16* scales_ab_ptr = st.get_or_transpose_scales(scales_bf16.data(), N, G);
+    if (s_prof) { q.wait(); t2 = ProfClock::now(); }
 
     // 3. Execute native oneDNN bf16 x s4 g64 matmul on the same in-order SYCL stream.
     auto src_md = dnnl::memory::desc({M, K}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
@@ -229,7 +276,7 @@ bool try_onednn_int4sym_prefill(
     dnnl::memory sm(src_md, st.eng, const_cast<void*>(in_bf16.data()));
     dnnl::memory wm(wei_md, st.eng, st.w_s4_scratch);
     dnnl::memory dm(dst_md, st.eng, out_bf16.data());
-    dnnl::memory wsm(ws_md, st.eng, st.s_ab_scratch);
+    dnnl::memory wsm(ws_md, st.eng, scales_ab_ptr);
     if (sp_bytes > 0) {
         dnnl::memory spm(entry.sp_desc, st.eng, st.dnnl_scratch);
         entry.mm.execute(st.strm, {
@@ -246,6 +293,18 @@ bool try_onednn_int4sym_prefill(
             {DNNL_ARG_DST, dm},
             {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
         });
+    }
+    if (s_prof) {
+        q.wait(); t3 = ProfClock::now();
+        s_repack_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        s_trans_ms  += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        s_mm_ms     += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        if (++s_calls % 260 == 0) {
+            std::fprintf(stderr, "[OneDnnProf] calls=%d repack=%.2fms transpose=%.2fms matmul=%.2fms sum=%.2fms\n",
+                         s_calls, s_repack_ms, s_trans_ms, s_mm_ms, s_repack_ms + s_trans_ms + s_mm_ms);
+            std::fflush(stderr);
+            s_repack_ms = s_trans_ms = s_mm_ms = 0.0;
+        }
     }
     return true;
 }

@@ -1354,7 +1354,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
 
     // 1. Centered input RMSNorm (1 + w already synthesized, eps = rms_norm_eps).
     static const bool s_prof_verify = aila::env::read_flag("AILA_MUSE_PROFILE_VERIFY", false);
-    const bool prof = s_prof_verify && (rows >= 2 && rows <= 32);
+    const bool prof = s_prof_verify && (rows >= 2 && rows <= 2048);
     using ProfClock = std::chrono::steady_clock;
     auto prof_ms = [](ProfClock::time_point a, ProfClock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
