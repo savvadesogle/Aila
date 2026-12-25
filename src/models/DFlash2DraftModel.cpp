@@ -1243,12 +1243,14 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return t;
     };
 
-    const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc);
+    const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc ||
+                              options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
     const bool q_backbone = (options.quant_mode != DFlash2QuantMode::BF16);
     const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
                        options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
-                       options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc);
-    const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+                       use_int4sym);
+    const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                        options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
 
     auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
         const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
