@@ -64,6 +64,11 @@ struct MatmulKeyHash {
     }
 };
 
+struct CachedMatmul {
+    dnnl::matmul mm;
+    dnnl::memory::desc sp_desc;
+};
+
 struct DeviceState {
     std::mutex mu;
     sycl::queue q;
@@ -73,7 +78,9 @@ struct DeviceState {
     size_t w_s4_cap = 0;
     bf16* s_ab_scratch = nullptr;
     size_t s_ab_cap = 0;
-    std::unordered_map<MatmulKey, dnnl::matmul, MatmulKeyHash> cache;
+    uint8_t* dnnl_scratch = nullptr;
+    size_t dnnl_scratch_cap = 0;
+    std::unordered_map<MatmulKey, CachedMatmul, MatmulKeyHash> cache;
 
     explicit DeviceState(sycl::queue queue)
         : q(std::move(queue)),
@@ -82,14 +89,15 @@ struct DeviceState {
 
     ~DeviceState() {
         try {
-            if (w_s4_scratch || s_ab_scratch) q.wait();
+            if (w_s4_scratch || s_ab_scratch || dnnl_scratch) q.wait();
         } catch (...) {}
         if (w_s4_scratch) sycl::free(w_s4_scratch, q);
         if (s_ab_scratch) sycl::free(s_ab_scratch, q);
+        if (dnnl_scratch) sycl::free(dnnl_scratch, q);
     }
 
-    void ensure_scratch(size_t w_bytes, size_t s_elems) {
-        if (w_bytes <= w_s4_cap && s_elems <= s_ab_cap) return;
+    void ensure_scratch(size_t w_bytes, size_t s_elems, size_t sp_bytes = 0) {
+        if (w_bytes <= w_s4_cap && s_elems <= s_ab_cap && sp_bytes <= dnnl_scratch_cap) return;
         // Never free USM scratch while async Repack/Transpose/matmul kernels
         // submitted earlier on this queue may still reference it (causes WDDM
         // GPU page fault / TDR / display reset).
@@ -108,9 +116,16 @@ struct DeviceState {
             s_ab_scratch = sycl::aligned_alloc_device<bf16>(64, s_elems, q);
             s_ab_cap = s_elems;
         }
+        if (sp_bytes > dnnl_scratch_cap) {
+            if (dnnl_scratch) sycl::free(dnnl_scratch, q);
+            dnnl_scratch = nullptr;
+            dnnl_scratch_cap = 0;
+            dnnl_scratch = sycl::aligned_alloc_device<uint8_t>(64, sp_bytes, q);
+            dnnl_scratch_cap = sp_bytes;
+        }
     }
 
-    dnnl::matmul& get_matmul(int M, int N, int K, int G) {
+    CachedMatmul& get_matmul(int M, int N, int K, int G) {
         const MatmulKey key{M, N, K, G};
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
@@ -118,10 +133,12 @@ struct DeviceState {
         auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
         auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
         dnnl::primitive_attr attr;
+        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
         attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::bf16);
         attr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
         auto pd = dnnl::matmul::primitive_desc(eng, src_md, wei_md, dst_md, attr);
-        return cache.emplace(key, dnnl::matmul(pd)).first->second;
+        CachedMatmul entry{dnnl::matmul(pd), pd.scratchpad_desc()};
+        return cache.emplace(key, std::move(entry)).first->second;
     }
 };
 
@@ -181,7 +198,9 @@ bool try_onednn_int4sym_prefill(
 
     auto& st = get_state(ctx);
     std::lock_guard<std::mutex> slk(st.mu);
-    st.ensure_scratch(w_bytes, s_elems);
+    auto& entry = st.get_matmul(M, N, K, group_size);
+    const size_t sp_bytes = entry.sp_desc.get_size();
+    st.ensure_scratch(w_bytes, s_elems, sp_bytes);
     auto& q = ctx.queue();
 
     // 1. Repack Aurex INT4Sym -> oneDNN s4 (lo=even, hi=odd, signed [-8..7]).
@@ -203,7 +222,6 @@ bool try_onednn_int4sym_prefill(
                        st.s_ab_scratch, N, G});
 
     // 3. Execute native oneDNN bf16 x s4 g64 matmul on the same in-order SYCL stream.
-    auto& mm = st.get_matmul(M, N, K, group_size);
     auto src_md = dnnl::memory::desc({M, K}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
     auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
     auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
@@ -212,12 +230,23 @@ bool try_onednn_int4sym_prefill(
     dnnl::memory wm(wei_md, st.eng, st.w_s4_scratch);
     dnnl::memory dm(dst_md, st.eng, out_bf16.data());
     dnnl::memory wsm(ws_md, st.eng, st.s_ab_scratch);
-    mm.execute(st.strm, {
-        {DNNL_ARG_SRC, sm},
-        {DNNL_ARG_WEIGHTS, wm},
-        {DNNL_ARG_DST, dm},
-        {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
-    });
+    if (sp_bytes > 0) {
+        dnnl::memory spm(entry.sp_desc, st.eng, st.dnnl_scratch);
+        entry.mm.execute(st.strm, {
+            {DNNL_ARG_SRC, sm},
+            {DNNL_ARG_WEIGHTS, wm},
+            {DNNL_ARG_DST, dm},
+            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm},
+            {DNNL_ARG_SCRATCHPAD, spm}
+        });
+    } else {
+        entry.mm.execute(st.strm, {
+            {DNNL_ARG_SRC, sm},
+            {DNNL_ARG_WEIGHTS, wm},
+            {DNNL_ARG_DST, dm},
+            {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, wsm}
+        });
+    }
     return true;
 }
 

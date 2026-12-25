@@ -40,6 +40,15 @@ int round_up_seq(int v, int granularity) {
 // chunked prefill (only the GEMM row tiling changes).
 constexpr int kMaxPrefillRowsPerChunk = 512;
 
+int prefill_row_chunk_cap() noexcept {
+    static const int s_cap = []() {
+        const int env_cap = aila::env::read_int_raw("AILA_MUSE_PREFILL_CHUNK", -1);
+        if (env_cap >= 64) return std::min(env_cap, 4096);
+        return aila::muse::onednn_int4sym_prefill_enabled() ? 2048 : kMaxPrefillRowsPerChunk;
+    }();
+    return s_cap;
+}
+
 // Copies cache rows [slice_start, slice_start + slice_len) into a dense
 // [slice_len, kv_heads * head_dim] buffer. Used only by the sliding-window
 // prefill path, where the visible prefix is a bounded tail slice.
@@ -1993,7 +2002,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     // Rows are processed in chunks of at most kMaxPrefillRowsPerChunk (see the
     // constant comment): a single huge prefill call keeps the sliding-window
     // mask and the layer scratch bounded instead of growing with rows.
-    const int chunk_cap = std::min(rows, kMaxPrefillRowsPerChunk);
+    const int chunk_cap = std::min(rows, prefill_row_chunk_cap());
     const bool last_stage_logits = stage_cfg_.is_last_stage() && emit_logits;
     // A DFlash 2 tap capture needs aux_hidden_concat_dev to hold every row of
     // this call. Dropping the taps silently would leave the drafter reading
@@ -2224,7 +2233,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
                 ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
         }
     }
-    const int scratch_rows = std::min(count, kMaxPrefillRowsPerChunk);
+    const int scratch_rows = std::min(count, prefill_row_chunk_cap());
     const std::size_t hidden_bytes = StageHiddenBytes(count);
 
     // Baked L0 decode relay (2-stage shared-context fast path): eliminates both
@@ -2374,7 +2383,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     const int H = hidden_size_;
     // `micro_chunk` rows must fit the boundary buffers, while the per-row layer
     // scratch stays capped at the internal prefill chunk size.
-    const int scratch_rows = std::min(micro_chunk, kMaxPrefillRowsPerChunk);
+    const int scratch_rows = std::min(micro_chunk, prefill_row_chunk_cap());
     ensure_runtime_buffers(ctx, micro_chunk, scratch_rows);
     for (auto& peer : pp_peers_) {
         peer.backend->ensure_runtime_buffers(*peer.ctx, micro_chunk, scratch_rows);
@@ -2535,7 +2544,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyPipelined(
                 ", got=" + std::to_string(peer_sess.CurrentLength()) + ")");
         }
     }
-    const int scratch_rows = std::min(count, kMaxPrefillRowsPerChunk);
+    const int scratch_rows = std::min(count, prefill_row_chunk_cap());
     const std::size_t hidden_bytes = StageHiddenBytes(count);
     auto& tail = pp_peers_.back();
     tail.backend->ensure_verify_logits(*tail.ctx, count);
