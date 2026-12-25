@@ -2240,11 +2240,13 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         // tokens on, chunk 512 rows (= kMaxPrefillRowsPerChunk, so the layer
         // shapes and scratch rows are unchanged) and overlap stage 0 chunk c+1
         // with stage 1 chunk c.
+        // Keep micro_chunk <= count/4 (full PP=2 overlap) and <= 2048 so
+        // sliding-window ring layers satisfy window + rows <= ring_rows (4096)
+        // and stay on the fast direct-ring XMX prefill attention path.
         if (count < 1024) micro_chunk = 0;
         else if (count <= 3072) micro_chunk = 512;
-        else if (count <= 4096) micro_chunk = 2048;
-        else if (count <= 12288) micro_chunk = 3072;
-        else micro_chunk = 4096;
+        else if (count <= 12288) micro_chunk = 1024;
+        else micro_chunk = 1536;
     }
     // Head only: there is no follower to overlap with.
     if (pp_peers_.empty()) micro_chunk = 0;
