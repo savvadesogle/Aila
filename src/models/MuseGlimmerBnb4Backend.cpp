@@ -1474,6 +1474,14 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             (reinterpret_cast<std::uintptr_t>(buf_.q.data()) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(buf_.attn_out.data()) & 15u) == 0 &&
             (reinterpret_cast<std::uintptr_t>(buf_.attn_gate.data()) & 15u) == 0;
+        static const bool s_fast_prefill_attn =
+            aila::env::read_flag("AILA_MUSE_FAST_PREFILL_ATTN", true);
+        const bool can_fast_prefill_attn =
+            s_fast_prefill_attn && rows >= 17 && headDim == 128 &&
+            nHeads == 16 * nKv &&
+            (reinterpret_cast<std::uintptr_t>(buf_.q.data()) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(buf_.attn_out.data()) & 15u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(buf_.attn_gate.data()) & 15u) == 0;
         if (can_fast_verify_attn && verify_attn_partials_rows_ < rows) {
             const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
             verify_attn_partials_ = Tensor::allocate(
@@ -1495,6 +1503,22 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                     buf_.attn_gate.data_as<bf16>(),
                     buf_.attn_out.data_as<bf16>(),
                     verify_attn_partials_.data_as<float>(),
+                    rows, start_pos, nHeads, nKv, headDim, ringRows,
+                    window, /*is_ring=*/true);
+            } else if (can_fast_prefill_attn && (window <= 0 || window + rows <= ringRows)) {
+                // Direct ring-aware GQA-16 prefill attention: zero gather, zero
+                // slice copy, zero 5.2 MB sliding mask tensor.
+                ring_store_rows(ctx, buf_.k, k_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ring_store_rows(ctx, buf_.v, v_cache, rows, start_pos, nKv, headDim,
+                                ringRows);
+                ops::attention_prefill_gqa16_bf16(
+                    ctx.queue(),
+                    buf_.q.data_as<bf16>(),
+                    k_cache.data_as<bf16>(),
+                    v_cache.data_as<bf16>(),
+                    buf_.attn_gate.data_as<bf16>(),
+                    buf_.attn_out.data_as<bf16>(),
                     rows, start_pos, nHeads, nKv, headDim, ringRows,
                     window, /*is_ring=*/true);
             } else if (kv_len <= window) {
@@ -1556,6 +1580,16 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                     buf_.attn_gate.data_as<bf16>(),
                     buf_.attn_out.data_as<bf16>(),
                     verify_attn_partials_.data_as<float>(),
+                    rows, start_pos, nHeads, nKv, headDim, cacheCapacity,
+                    layer.sliding ? cfg_.sliding_window : 0, /*is_ring=*/false);
+            } else if (can_fast_prefill_attn && kv_len <= cacheCapacity) {
+                ops::attention_prefill_gqa16_bf16(
+                    ctx.queue(),
+                    buf_.q.data_as<bf16>(),
+                    k_cache.data_as<bf16>(),
+                    v_cache.data_as<bf16>(),
+                    buf_.attn_gate.data_as<bf16>(),
+                    buf_.attn_out.data_as<bf16>(),
                     rows, start_pos, nHeads, nKv, headDim, cacheCapacity,
                     layer.sliding ? cfg_.sliding_window : 0, /*is_ring=*/false);
             } else if (!layer.sliding || kv_len <= cfg_.sliding_window) {

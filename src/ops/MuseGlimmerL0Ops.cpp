@@ -3167,4 +3167,201 @@ void append_muse_dflash2_scatter_tap_bf16_l0(
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_stap launch");
 }
 
+namespace {
+
+template <bool Pow2Ring, bool IsRing>
+void launch_muse_attn_prefill_gqa16_bf16(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows,
+    int window,
+    float scale_log2e) {
+    constexpr int kHeadDim = 128;
+    constexpr int kLanes = 16;
+    constexpr int kDPerLane = 8;
+    constexpr int kGqa = 16;
+    constexpr int kWg = kGqa * kLanes; // 256 threads = 16 Q heads sharing 1 KV head
+    constexpr int kTile = 32;          // 32 * 128 * 2B = 8 KB K + 8 KB V = 16 KB SLM
+    const size_t total_wgs = static_cast<size_t>(rows) * static_cast<size_t>(num_kv_heads);
+
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<bf16, 1> smem_k(sycl::range<1>(kTile * kHeadDim), cgh);
+        sycl::local_accessor<bf16, 1> smem_v(sycl::range<1>(kTile * kHeadDim), cgh);
+
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * kWg), sycl::range<1>(kWg)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int tid = static_cast<int>(item.get_local_id(0));
+                const int gid = static_cast<int>(item.get_group(0));
+
+                // Heavy-first dispatch: longest causal rows start first to avoid tail waves.
+                const int kv_h = gid % num_kv_heads;
+                const int q_idx = (rows - 1) - (gid / num_kv_heads);
+                const int q_head = kv_h * kGqa + sg_id;
+                const int abs_q = start_pos + q_idx;
+                const int key_lo = (window > 0) ? sycl::max(0, abs_q - window + 1) : 0;
+                const int key_hi = abs_q;
+                const int mask = cache_rows - 1;
+                const int d_base = lane * kDPerLane;
+
+                const size_t kv_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows) * kHeadDim;
+                const bf16* k_head = k_cache + kv_base;
+                const bf16* v_head = v_cache + kv_base;
+
+                const size_t q_off = (static_cast<size_t>(q_idx) * static_cast<size_t>(num_heads) +
+                                      static_cast<size_t>(q_head)) * kHeadDim + d_base;
+                const auto qv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(q_ptr + q_off);
+                float q_reg[kDPerLane];
+                float acc[kDPerLane];
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    q_reg[e] = static_cast<float>(qv[e]);
+                    acc[e] = 0.0f;
+                }
+
+                float m = -1.0e30f;
+                float l = 0.0f;
+
+                const int load_t = tid >> 4;        // 0..15
+                const int load_d = (tid & 15) * 8;  // 0,8,..,120
+
+                for (int t0 = key_lo; t0 <= key_hi; t0 += kTile) {
+                    const int tile_len = sycl::min(kTile, key_hi + 1 - t0);
+
+                    // Cooperatively load kTile K/V rows (2x 16-byte loads per thread) into SLM.
+                    #pragma unroll
+                    for (int sub = 0; sub < kTile; sub += 16) {
+                        const int tl = sub + load_t;
+                        if (tl < tile_len) {
+                            const int abs_k = t0 + tl;
+                            int slot = abs_k;
+                            if constexpr (IsRing) {
+                                if constexpr (Pow2Ring) {
+                                    slot = abs_k & mask;
+                                } else {
+                                    slot = abs_k % cache_rows;
+                                }
+                            }
+                            const size_t src_off = static_cast<size_t>(slot) * kHeadDim + load_d;
+                            const size_t dst_off = static_cast<size_t>(tl) * kHeadDim + load_d;
+                            *reinterpret_cast<sycl::vec<bf16, 8>*>(&smem_k[dst_off]) =
+                                *reinterpret_cast<const sycl::vec<bf16, 8>*>(k_head + src_off);
+                            *reinterpret_cast<sycl::vec<bf16, 8>*>(&smem_v[dst_off]) =
+                                *reinterpret_cast<const sycl::vec<bf16, 8>*>(v_head + src_off);
+                        }
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    float scores[kTile];
+                    float tile_max = -1.0e30f;
+                    for (int u = 0; u < tile_len; ++u) {
+                        const auto kv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            &smem_k[static_cast<size_t>(u) * kHeadDim + d_base]);
+                        float part = 0.0f;
+                        #pragma unroll
+                        for (int e = 0; e < kDPerLane; ++e) {
+                            part = sycl::fma(q_reg[e], static_cast<float>(kv[e]), part);
+                        }
+                        const float s = sycl::reduce_over_group(sg, part, sycl::plus<float>{}) * scale_log2e;
+                        scores[u] = s;
+                        tile_max = sycl::fmax(tile_max, s);
+                    }
+
+                    const float new_m = (t0 == key_lo) ? tile_max : sycl::fmax(m, tile_max);
+                    const float corr = (t0 == key_lo) ? 0.0f : sycl::native::exp2(m - new_m);
+                    m = new_m;
+                    l *= corr;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc[e] *= corr;
+
+                    for (int u = 0; u < tile_len; ++u) {
+                        const float p = sycl::native::exp2(scores[u] - m);
+                        l += p;
+                        const auto vv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            &smem_v[static_cast<size_t>(u) * kHeadDim + d_base]);
+                        #pragma unroll
+                        for (int e = 0; e < kDPerLane; ++e) {
+                            acc[e] = sycl::fma(p, static_cast<float>(vv[e]), acc[e]);
+                        }
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
+                }
+
+                const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+                sycl::vec<bf16, 8> out_v;
+                if (gate_ptr) {
+                    const auto gv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_ptr + q_off);
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) {
+                        const float g = static_cast<float>(gv[e]);
+                        const float sig = 1.0f / (1.0f + sycl::native::exp(-g));
+                        out_v[e] = bf16((acc[e] * inv_l) * sig);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) {
+                        out_v[e] = bf16(acc[e] * inv_l);
+                    }
+                }
+                *reinterpret_cast<sycl::vec<bf16, 8>*>(out_ptr + q_off) = out_v;
+            });
+    });
+}
+
+} // namespace
+
+bool attention_prefill_gqa16_bf16(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const bf16* k_cache,
+    const bf16* v_cache,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int cache_rows,
+    int window,
+    bool is_ring) {
+    if (!q_ptr || !k_cache || !v_cache || !out_ptr) return false;
+    if (rows < 1 || head_dim != 128 || num_kv_heads <= 0) return false;
+    if (num_heads != num_kv_heads * 16) return false;
+    if (cache_rows <= 0 || start_pos < 0) return false;
+    if (!is_ring && start_pos + rows > cache_rows) return false;
+    if (is_ring && window > 0 && window + rows > cache_rows) return false;
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+    const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);
+    if (is_ring) {
+        if (pow2) {
+            launch_muse_attn_prefill_gqa16_bf16<true, true>(
+                q, q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+                rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+        } else {
+            launch_muse_attn_prefill_gqa16_bf16<false, true>(
+                q, q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+                rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+        }
+    } else {
+        launch_muse_attn_prefill_gqa16_bf16<false, false>(
+            q, q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+            rows, start_pos, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+    }
+    return true;
+}
+
 } // namespace ops
