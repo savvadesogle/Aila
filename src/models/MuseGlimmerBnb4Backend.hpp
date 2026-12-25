@@ -157,17 +157,21 @@ public:
 
     private:
         friend class MuseGlimmerBnb4Backend;
-        // One layer's BF16 K/V pool. Full layers are [kv_heads, capacity,
-        // head_dim]; sliding layers are either the same linear layout when
-        // capacity <= 2 * sliding_window (no wrap possible) or a ring of
-        // [kv_heads, 2 * sliding_window, head_dim] rows addressed by
-        // pos % rows. `ring` marks the wrapped layout.
+        // One layer's K/V pool. Full layers are [kv_heads, capacity, head_dim]
+        // (BF16, or symmetric per-token/per-head INT8 with f32 scales when
+        // AILA_MUSE_GLOBAL_KV_INT8=1); sliding layers are either the same
+        // linear layout when capacity <= 2 * sliding_window (no wrap possible)
+        // or a ring of [kv_heads, 2 * sliding_window, head_dim] rows addressed
+        // by pos % rows. `ring` marks the wrapped layout.
         struct KvLayer {
             Tensor k;
             Tensor v;
+            Tensor k_scale;
+            Tensor v_scale;
             int rows = 0;
             int window = 0;
             bool ring = false;
+            bool int8_kv = false;
         };
         Session(Context& ctx, const MuseGlimmerTextConfig& config, int capacity,
                 int cacheLayerCount, int layerBegin,

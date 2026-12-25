@@ -1,0 +1,117 @@
+#pragma once
+
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+
+namespace ops {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// Symmetric per-token, per-KV-head INT8 global (non-ring) KV cache helpers for
+// Muse Glimmer 1.5 (head_dim=128, GQA=16:1). Keeps sliding-window ring layers
+// in exact BF16 while cutting global KV VRAM & DRAM bandwidth ~1.94x.
+bool muse_global_kv_int8_enabled() noexcept;
+
+void store_global_kv_int8_d128(
+    sycl::queue& q,
+    const bf16* k_bf16,
+    const bf16* v_bf16,
+    int8_t* k_i8,
+    int8_t* v_i8,
+    float* k_scale,
+    float* v_scale,
+    int rows,
+    int start_pos,
+    int num_kv_heads,
+    int cache_rows);
+
+bool attention_decode_global_int8_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    float* partials,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows);
+
+bool attention_verify_global_int8_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    float* partials,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows);
+
+bool attention_prefill_global_int8_xmx_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    const bf16* gate_ptr,
+    bf16* out_ptr,
+    int rows,
+    int start_pos,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows);
+
+void append_muse_decode_prepare_qkv_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,
+    const bf16* q_norm, const bf16* k_norm,
+    int8_t* k_i8, int8_t* v_i8,
+    float* k_scale, float* v_scale,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads_q, int num_kv_heads,
+    int cache_rows, float eps);
+
+void append_muse_verify_prepare_qkv_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    int8_t* k_i8, int8_t* v_i8,
+    float* k_scale, float* v_scale,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads_q, int num_kv_heads,
+    int cache_rows, float eps);
+
+bool append_muse_attention_decode_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    bf16* out_ptr, const bf16* gate_ptr,
+    float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads, int num_kv_heads, int cache_rows);
+
+bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_ptr, bf16* out_ptr,
+    float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads, int num_kv_heads, int cache_rows);
+
+} // namespace ops

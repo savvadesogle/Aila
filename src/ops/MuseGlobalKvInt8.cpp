@@ -1,0 +1,1172 @@
+#include "MuseGlobalKvInt8.hpp"
+#include "MuseGlimmerL0Ops.hpp"
+#include "../utils/EnvUtils.hpp"
+
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+
+namespace ops {
+namespace {
+
+namespace esimd = sycl::ext::intel::esimd;
+constexpr auto kA16 = esimd::properties{esimd::alignment<16>};
+constexpr int kD = 128;
+constexpr int kSplitK = kMuseAttnVerifySplitK; // 16
+constexpr float kLog2e = 1.4426950408889634f;
+
+inline void l0_check_g8(ze_result_t r, const char* what) {
+    if (r != ZE_RESULT_SUCCESS) {
+        std::ostringstream oss;
+        oss << "MuseGlobalKvInt8: " << what << " failed (ze_result=0x" << std::hex << r << ")";
+        throw std::runtime_error(oss.str());
+    }
+}
+
+struct CachedL0KernelG8 {
+    sycl::kernel_bundle<sycl::bundle_state::executable> bundle;
+    sycl::kernel sk;
+    ze_kernel_handle_t zk = nullptr;
+};
+
+struct KernelCacheKeyG8 {
+    ze_context_handle_t zctx = nullptr;
+    ze_device_handle_t zdev = nullptr;
+    std::string name;
+    bool operator==(const KernelCacheKeyG8& o) const noexcept {
+        return zctx == o.zctx && zdev == o.zdev && name == o.name;
+    }
+};
+
+struct KernelCacheHashG8 {
+    size_t operator()(const KernelCacheKeyG8& k) const noexcept {
+        size_t h = std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.zctx));
+        h ^= std::hash<uintptr_t>{}(reinterpret_cast<uintptr_t>(k.zdev)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.name) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+template <typename KernelT>
+ze_kernel_handle_t get_or_load_g8(aurex::Context& actx, const std::string& name, int expected_args) {
+    static std::mutex mu;
+    static std::unordered_map<KernelCacheKeyG8, std::unique_ptr<CachedL0KernelG8>, KernelCacheHashG8> cache;
+    const KernelCacheKeyG8 key{actx.ze_context(), actx.ze_device(), name};
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second->zk;
+
+    auto bundle = sycl::get_kernel_bundle<sycl::bundle_state::executable>(
+        actx.sycl_queue().get_context(), {actx.sycl_queue().get_device()},
+        {sycl::get_kernel_id<KernelT>()});
+    sycl::kernel sk = bundle.get_kernel(sycl::get_kernel_id<KernelT>());
+    ze_kernel_handle_t zk = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(sk);
+    ze_kernel_properties_t props{};
+    props.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    l0_check_g8(zeKernelGetProperties(zk, &props), "zeKernelGetProperties");
+    if (expected_args > 0 && static_cast<int>(props.numKernelArgs) != expected_args) {
+        std::ostringstream oss;
+        oss << "MuseGlobalKvInt8: kernel " << name << " arg count mismatch (got="
+            << props.numKernelArgs << ", expected=" << expected_args << ")";
+        throw std::runtime_error(oss.str());
+    }
+    auto entry = std::make_unique<CachedL0KernelG8>(CachedL0KernelG8{std::move(bundle), std::move(sk), zk});
+    cache.emplace(key, std::move(entry));
+    return zk;
+}
+
+inline int8_t quant_sym_i8(float x, float inv_scale) {
+    float q = sycl::rint(x * inv_scale);
+    q = sycl::fmax(-127.0f, sycl::fmin(127.0f, q));
+    return static_cast<int8_t>(static_cast<int>(q));
+}
+
+// --- 1. Eager symmetric INT8 KV store (prefill/decode, head_dim=128) ---
+// Grid: rows * num_kv_heads WGs, WG=16 (1 SG per (row, kv_h), 8 dims/lane).
+struct StoreGlobalKvInt8Kernel {
+    const bf16* k_bf16;
+    const bf16* v_bf16;
+    int8_t* k_i8;
+    int8_t* v_i8;
+    float* k_scale;
+    float* v_scale;
+    int start_pos;
+    int num_kv_heads;
+    int cache_rows;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gid = static_cast<int>(item.get_group(0));
+        const int row = gid / num_kv_heads;
+        const int kv_h = gid - row * num_kv_heads;
+        const int abs_pos = start_pos + row;
+        const int d_base = lane * 8;
+
+        const size_t src_off = (static_cast<size_t>(row) * static_cast<size_t>(num_kv_heads) +
+                                static_cast<size_t>(kv_h)) * kD + d_base;
+        const size_t sc_off = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows) +
+                              static_cast<size_t>(abs_pos);
+        const size_t dst_off = sc_off * kD + d_base;
+
+        const auto kv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(k_bf16 + src_off);
+        const auto vv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(v_bf16 + src_off);
+        float kf[8], vf[8];
+        float kamax = 0.0f, vamax = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            kf[e] = static_cast<float>(kv[e]);
+            vf[e] = static_cast<float>(vv[e]);
+            kamax = sycl::fmax(kamax, sycl::fabs(kf[e]));
+            vamax = sycl::fmax(vamax, sycl::fabs(vf[e]));
+        }
+        kamax = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>{});
+        vamax = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>{});
+        const float ks = (kamax > 0.0f) ? (kamax * (1.0f / 127.0f)) : 1.0f;
+        const float vs = (vamax > 0.0f) ? (vamax * (1.0f / 127.0f)) : 1.0f;
+        const float kinv = 1.0f / ks;
+        const float vinv = 1.0f / vs;
+
+        sycl::vec<int8_t, 8> kq, vq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            kq[e] = quant_sym_i8(kf[e], kinv);
+            vq[e] = quant_sym_i8(vf[e], vinv);
+        }
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(k_i8 + dst_off) = kq;
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(v_i8 + dst_off) = vq;
+        if (lane == 0) {
+            k_scale[sc_off] = ks;
+            v_scale[sc_off] = vs;
+        }
+    }
+};
+
+// --- 2. L0 decode prepare QKV + INT8 global KV store (NoPE, rows=1) ---
+// Grid: num_heads_q + num_kv_heads WGs, WG=16.
+struct DecodePrepQkvGlobalInt8CtrlKernel {
+    bf16* q_ptr;
+    const bf16* k_ptr;
+    const bf16* v_ptr;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    int8_t* k_i8;
+    int8_t* v_i8;
+    float* k_scale;
+    float* v_scale;
+    const aurex::GraphControl* d_ctrl;
+    int num_heads_q;
+    int cache_rows;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gid = static_cast<int>(item.get_group(0));
+        const int d_base = lane * 8;
+        const int step = d_ctrl->step;
+
+        if (gid < num_heads_q) {
+            bf16* qh = q_ptr + static_cast<size_t>(gid) * kD + d_base;
+            const auto qv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(qh);
+            const auto wv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(q_norm + d_base);
+            float qf[8];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                qf[e] = static_cast<float>(qv[e]);
+                sum_sq = sycl::fma(qf[e], qf[e], sum_sq);
+            }
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+            const float inv = sycl::rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+            sycl::vec<bf16, 8> out;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                out[e] = bf16((qf[e] * inv) * static_cast<float>(wv[e]));
+            }
+            *reinterpret_cast<sycl::vec<bf16, 8>*>(qh) = out;
+        } else {
+            const int kv_h = gid - num_heads_q;
+            const auto kv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                k_ptr + static_cast<size_t>(kv_h) * kD + d_base);
+            const auto vv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                v_ptr + static_cast<size_t>(kv_h) * kD + d_base);
+            const auto wk = *reinterpret_cast<const sycl::vec<bf16, 8>*>(k_norm + d_base);
+            float kf[8], vf[8];
+            float sum_sq = 0.0f, vamax = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kf[e] = static_cast<float>(kv[e]);
+                vf[e] = static_cast<float>(vv[e]);
+                sum_sq = sycl::fma(kf[e], kf[e], sum_sq);
+                vamax = sycl::fmax(vamax, sycl::fabs(vf[e]));
+            }
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+            const float inv = sycl::rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+            float kamax = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kf[e] = (kf[e] * inv) * static_cast<float>(wk[e]);
+                kamax = sycl::fmax(kamax, sycl::fabs(kf[e]));
+            }
+            kamax = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>{});
+            vamax = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>{});
+            const float ks = (kamax > 0.0f) ? (kamax * (1.0f / 127.0f)) : 1.0f;
+            const float vs = (vamax > 0.0f) ? (vamax * (1.0f / 127.0f)) : 1.0f;
+            const float kinv = 1.0f / ks;
+            const float vinv = 1.0f / vs;
+
+            const size_t sc_off = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows) +
+                                  static_cast<size_t>(step);
+            const size_t dst_off = sc_off * kD + d_base;
+            sycl::vec<int8_t, 8> kq, vq;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kq[e] = quant_sym_i8(kf[e], kinv);
+                vq[e] = quant_sym_i8(vf[e], vinv);
+            }
+            *reinterpret_cast<sycl::vec<int8_t, 8>*>(k_i8 + dst_off) = kq;
+            *reinterpret_cast<sycl::vec<int8_t, 8>*>(v_i8 + dst_off) = vq;
+            if (lane == 0) {
+                k_scale[sc_off] = ks;
+                v_scale[sc_off] = vs;
+            }
+        }
+    }
+};
+
+// --- 3. L0 verify prepare QKV + INT8 global KV store (NoPE, rows=2..16) ---
+// Grid: rows * (num_heads_q + num_kv_heads) WGs, WG=16.
+struct VerifyPrepQkvGlobalInt8CtrlKernel {
+    const bf16* qkv_rows;
+    bf16* q_out;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    int8_t* k_i8;
+    int8_t* v_i8;
+    float* k_scale;
+    float* v_scale;
+    const aurex::GraphControl* d_ctrl;
+    int num_heads_q;
+    int num_kv_heads;
+    int cache_rows;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int gid = static_cast<int>(item.get_group(0));
+        const int per_row = num_heads_q + num_kv_heads;
+        const int row = gid / per_row;
+        const int h_idx = gid - row * per_row;
+        const int d_base = lane * 8;
+        const int qkv_stride = (num_heads_q + 2 * num_kv_heads) * kD;
+        const bf16* qkv_r = qkv_rows + static_cast<size_t>(row) * static_cast<size_t>(qkv_stride);
+
+        if (h_idx < num_heads_q) {
+            const auto qv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                qkv_r + static_cast<size_t>(h_idx) * kD + d_base);
+            const auto wv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(q_norm + d_base);
+            float qf[8];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                qf[e] = static_cast<float>(qv[e]);
+                sum_sq = sycl::fma(qf[e], qf[e], sum_sq);
+            }
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+            const float inv = sycl::rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+            sycl::vec<bf16, 8> out;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                out[e] = bf16((qf[e] * inv) * static_cast<float>(wv[e]));
+            }
+            const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(num_heads_q) +
+                                  static_cast<size_t>(h_idx)) * kD + d_base;
+            *reinterpret_cast<sycl::vec<bf16, 8>*>(q_out + q_off) = out;
+        } else {
+            const int kv_h = h_idx - num_heads_q;
+            const int abs_pos = d_ctrl->step + row;
+            const int q_dim = num_heads_q * kD;
+            const int kv_dim = num_kv_heads * kD;
+            const auto kv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                qkv_r + q_dim + static_cast<size_t>(kv_h) * kD + d_base);
+            const auto vv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                qkv_r + q_dim + kv_dim + static_cast<size_t>(kv_h) * kD + d_base);
+            const auto wk = *reinterpret_cast<const sycl::vec<bf16, 8>*>(k_norm + d_base);
+            float kf[8], vf[8];
+            float sum_sq = 0.0f, vamax = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kf[e] = static_cast<float>(kv[e]);
+                vf[e] = static_cast<float>(vv[e]);
+                sum_sq = sycl::fma(kf[e], kf[e], sum_sq);
+                vamax = sycl::fmax(vamax, sycl::fabs(vf[e]));
+            }
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+            const float inv = sycl::rsqrt(sum_sq * (1.0f / 128.0f) + eps);
+            float kamax = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kf[e] = (kf[e] * inv) * static_cast<float>(wk[e]);
+                kamax = sycl::fmax(kamax, sycl::fabs(kf[e]));
+            }
+            kamax = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>{});
+            vamax = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>{});
+            const float ks = (kamax > 0.0f) ? (kamax * (1.0f / 127.0f)) : 1.0f;
+            const float vs = (vamax > 0.0f) ? (vamax * (1.0f / 127.0f)) : 1.0f;
+            const float kinv = 1.0f / ks;
+            const float vinv = 1.0f / vs;
+
+            const size_t sc_off = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows) +
+                                  static_cast<size_t>(abs_pos);
+            const size_t dst_off = sc_off * kD + d_base;
+            sycl::vec<int8_t, 8> kq, vq;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kq[e] = quant_sym_i8(kf[e], kinv);
+                vq[e] = quant_sym_i8(vf[e], vinv);
+            }
+            *reinterpret_cast<sycl::vec<int8_t, 8>*>(k_i8 + dst_off) = kq;
+            *reinterpret_cast<sycl::vec<int8_t, 8>*>(v_i8 + dst_off) = vq;
+            if (lane == 0) {
+                k_scale[sc_off] = ks;
+                v_scale[sc_off] = vs;
+            }
+        }
+    }
+};
+
+// --- 4. GQA-16 Split-K Decode/Verify Attention over INT8 Global KV ---
+// WG=256 (16 SGs x 16 lanes = 16 Q heads sharing 1 KV head in L1/cache).
+// Each WG covers 2 query rows (or 1 when rows==1) and 1 Split-K slice.
+// 1.94x less DRAM traffic than BF16 KV!
+template <bool UseCtrl>
+struct GlobalInt8Stage1Kernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    const aurex::GraphControl* d_ctrl;
+    int rows;
+    int start_pos_val;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..15 (Q head within KV group)
+        const int lane = static_cast<int>(sg.get_local_linear_id());  // 0..15 (8 dims/lane)
+        const int gid = static_cast<int>(item.get_group(0));
+
+        const int split = gid % kSplitK;
+        const int tmp = gid / kSplitK;
+        const int kv_h = tmp % num_kv_heads;
+        const int q_chunk = tmp / num_kv_heads;
+        const int q_base = q_chunk * 2;
+        const int q_cnt = (rows - q_base >= 2) ? 2 : 1;
+        const int head = kv_h * 16 + sg_id;
+        const int start_pos = UseCtrl ? d_ctrl->step : start_pos_val;
+        const int d_base = lane * 8;
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+
+        const size_t q0_off = (static_cast<size_t>(q_base) * static_cast<size_t>(num_heads) +
+                               static_cast<size_t>(head)) * kD + d_base;
+        const auto q0v = *reinterpret_cast<const sycl::vec<bf16, 8>*>(q_ptr + q0_off);
+        float q0[8], acc0[8], q1[8], acc1[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            q0[e] = static_cast<float>(q0v[e]);
+            acc0[e] = 0.0f;
+            q1[e] = 0.0f;
+            acc1[e] = 0.0f;
+        }
+        if (q_cnt > 1) {
+            const size_t q1_off = q0_off + static_cast<size_t>(num_heads) * kD;
+            const auto q1v = *reinterpret_cast<const sycl::vec<bf16, 8>*>(q_ptr + q1_off);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) q1[e] = static_cast<float>(q1v[e]);
+        }
+
+        const int max_hi = start_pos + q_base + q_cnt - 1;
+        const int total_keys = max_hi + 1;
+        // Contiguous Split-K slice: sequential DRAM streaming + hardware prefetch
+        // (replaces stride-16 jumping across 2 KB cache lines).
+        const int keys_per_split = (total_keys + kSplitK - 1) / kSplitK;
+        const int s_beg = split * keys_per_split;
+        const int s_end_raw = s_beg + keys_per_split;
+        const int s_end = (s_end_raw < total_keys) ? s_end_raw : total_keys;
+
+        const size_t kv_sc_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows);
+        const int8_t* k_head = k_i8 + kv_sc_base * kD + d_base;
+        const int8_t* v_head = v_i8 + kv_sc_base * kD + d_base;
+        const float* ks_head = k_scale + kv_sc_base;
+        const float* vs_head = v_scale + kv_sc_base;
+
+        float m0 = -1.0e30f, l0 = 0.0f;
+        float m1 = -1.0e30f, l1 = 0.0f;
+        const int hi0 = start_pos + q_base;
+        const int hi1 = hi0 + 1;
+
+        // Cooperative 16-key scale fetch: each lane loads 1 k_scale and 1 v_scale
+        // for the 16-key block, then broadcasts via subgroup shuffle (16x fewer
+        // uncoalesced scalar scale loads per key).
+        for (int t_blk = s_beg; t_blk < s_end; t_blk += 16) {
+            const int blk_rem = s_end - t_blk;
+            const int blk_n = (blk_rem < 16) ? blk_rem : 16;
+            const bool lane_valid = (lane < blk_n);
+            const float ks_lane = lane_valid ? (ks_head[t_blk + lane] * scale_log2e) : 0.0f;
+            const float vs_lane = lane_valid ? vs_head[t_blk + lane] : 0.0f;
+
+            // Fast interior path when all 16 keys are strictly causal for both rows.
+            const bool full_interior = (blk_n == 16) && (t_blk + 15 <= hi0);
+            if (full_interior) {
+#pragma unroll 4
+                for (int kk = 0; kk < 16; ++kk) {
+                    const int t = t_blk + kk;
+                    const float ks = sycl::select_from_group(sg, ks_lane, static_cast<uint32_t>(kk));
+                    const float vs = sycl::select_from_group(sg, vs_lane, static_cast<uint32_t>(kk));
+                    const auto kq = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(k_head + static_cast<size_t>(t) * kD);
+                    const auto vq = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(v_head + static_cast<size_t>(t) * kD);
+
+                    float p0 = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) p0 = sycl::fma(q0[e], static_cast<float>(kq[e]), p0);
+                    const float s0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>{}) * ks;
+                    const float nm0 = sycl::fmax(m0, s0);
+                    const float c0 = (l0 == 0.0f) ? 0.0f : sycl::native::exp2(m0 - nm0);
+                    const float e0 = sycl::native::exp2(s0 - nm0);
+                    m0 = nm0;
+                    l0 = sycl::fma(l0, c0, e0);
+                    const float ev0 = e0 * vs;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc0[e] = sycl::fma(ev0, static_cast<float>(vq[e]), acc0[e] * c0);
+
+                    if (q_cnt > 1) {
+                        float p1 = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) p1 = sycl::fma(q1[e], static_cast<float>(kq[e]), p1);
+                        const float s1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>{}) * ks;
+                        const float nm1 = sycl::fmax(m1, s1);
+                        const float c1 = (l1 == 0.0f) ? 0.0f : sycl::native::exp2(m1 - nm1);
+                        const float e1 = sycl::native::exp2(s1 - nm1);
+                        m1 = nm1;
+                        l1 = sycl::fma(l1, c1, e1);
+                        const float ev1 = e1 * vs;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc1[e] = sycl::fma(ev1, static_cast<float>(vq[e]), acc1[e] * c1);
+                    }
+                }
+            } else {
+                for (int kk = 0; kk < blk_n; ++kk) {
+                    const int t = t_blk + kk;
+                    const float ks = sycl::select_from_group(sg, ks_lane, static_cast<uint32_t>(kk));
+                    const float vs = sycl::select_from_group(sg, vs_lane, static_cast<uint32_t>(kk));
+                    const auto kq = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(k_head + static_cast<size_t>(t) * kD);
+                    const auto vq = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(v_head + static_cast<size_t>(t) * kD);
+
+                    if (t <= hi0) {
+                        float p0 = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) p0 = sycl::fma(q0[e], static_cast<float>(kq[e]), p0);
+                        const float s0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>{}) * ks;
+                        const float nm0 = sycl::fmax(m0, s0);
+                        const float c0 = (l0 == 0.0f) ? 0.0f : sycl::native::exp2(m0 - nm0);
+                        const float e0 = sycl::native::exp2(s0 - nm0);
+                        m0 = nm0;
+                        l0 = sycl::fma(l0, c0, e0);
+                        const float ev0 = e0 * vs;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc0[e] = sycl::fma(ev0, static_cast<float>(vq[e]), acc0[e] * c0);
+                    }
+                    if (q_cnt > 1 && t <= hi1) {
+                        float p1 = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) p1 = sycl::fma(q1[e], static_cast<float>(kq[e]), p1);
+                        const float s1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>{}) * ks;
+                        const float nm1 = sycl::fmax(m1, s1);
+                        const float c1 = (l1 == 0.0f) ? 0.0f : sycl::native::exp2(m1 - nm1);
+                        const float e1 = sycl::native::exp2(s1 - nm1);
+                        m1 = nm1;
+                        l1 = sycl::fma(l1, c1, e1);
+                        const float ev1 = e1 * vs;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc1[e] = sycl::fma(ev1, static_cast<float>(vq[e]), acc1[e] * c1);
+                    }
+                }
+            }
+        }
+
+        const size_t ml_idx0 = static_cast<size_t>(q_base) * ml_stride +
+                               static_cast<size_t>(head) * kSplitK + split;
+        if (lane == 0) {
+            partial_m[ml_idx0] = m0;
+            partial_l[ml_idx0] = l0;
+        }
+        sycl::vec<float, 8> out0;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) out0[e] = acc0[e];
+        *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx0 * kD + d_base) = out0;
+
+        if (q_cnt > 1) {
+            const size_t ml_idx1 = static_cast<size_t>(q_base + 1) * ml_stride +
+                                   static_cast<size_t>(head) * kSplitK + split;
+            if (lane == 0) {
+                partial_m[ml_idx1] = m1;
+                partial_l[ml_idx1] = l1;
+            }
+            sycl::vec<float, 8> out1;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out1[e] = acc1[e];
+            *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx1 * kD + d_base) = out1;
+        }
+    }
+};
+
+struct GlobalInt8Stage2Kernel {
+    static constexpr int kSgsPerWg = 8;
+    static constexpr int kWg = kSgsPerWg * 16;
+
+    const float* partial_o;
+    const float* partial_m;
+    const float* partial_l;
+    const bf16* gate_ptr;
+    bf16* out_ptr;
+    int total_qh;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(item.get_group(0)) * kSgsPerWg + sg_id;
+        if (qh >= total_qh) return;
+
+        const size_t base_ml = static_cast<size_t>(qh) * kSplitK;
+        const float m_s = partial_m[base_ml + lane];
+        const float l_s = partial_l[base_ml + lane];
+        const float g_max = sycl::reduce_over_group(
+            sg, (l_s > 0.0f) ? m_s : -1.0e30f, sycl::maximum<float>{});
+        const float alpha_s = (l_s > 0.0f) ? sycl::native::exp2(m_s - g_max) : 0.0f;
+        const float g_l = sycl::reduce_over_group(sg, l_s * alpha_s, sycl::plus<float>{});
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        const int d_base = lane * 8;
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+        for (int s = 0; s < kSplitK; ++s) {
+            const float ws = sycl::group_broadcast(sg, alpha_s, s);
+            if (ws > 0.0f) {
+                const auto ov = *reinterpret_cast<const sycl::vec<float, 8>*>(
+                    partial_o + (base_ml + s) * kD + d_base);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] = sycl::fma(ov[e], ws, acc[e]);
+            }
+        }
+
+        const size_t out_off = static_cast<size_t>(qh) * kD + d_base;
+        sycl::vec<bf16, 8> out_v;
+        if (gate_ptr) {
+            const auto gv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_ptr + out_off);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float g = static_cast<float>(gv[e]);
+                const float sig = 1.0f / (1.0f + sycl::native::exp(-g));
+                out_v[e] = bf16((acc[e] * inv_l) * sig);
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out_v[e] = bf16(acc[e] * inv_l);
+        }
+        *reinterpret_cast<sycl::vec<bf16, 8>*>(out_ptr + out_off) = out_v;
+    }
+};
+
+// --- 5. ESIMD XMX dpas 32-key 4-row Prefill Attention over INT8 Global KV ---
+// Reads INT8 K/V (2x less DRAM than BF16), dequantizes once inside Phase 0 into
+// 24 KB SLM B_bf / B_v tiles reused by all 4 query rows x 8 Q heads!
+SYCL_ESIMD_FUNCTION inline esimd::simd<uint32_t, 32> g8_transpose_8x4_u32_reg(
+    esimd::simd<uint32_t, 4> r0, esimd::simd<uint32_t, 4> r1,
+    esimd::simd<uint32_t, 4> r2, esimd::simd<uint32_t, 4> r3,
+    esimd::simd<uint32_t, 4> r4, esimd::simd<uint32_t, 4> r5,
+    esimd::simd<uint32_t, 4> r6, esimd::simd<uint32_t, 4> r7) {
+    esimd::simd<uint32_t, 8> t0, t1, t2, t3;
+    t0.select<4, 2>(0) = r0; t0.select<4, 2>(1) = r1;
+    t1.select<4, 2>(0) = r2; t1.select<4, 2>(1) = r3;
+    t2.select<4, 2>(0) = r4; t2.select<4, 2>(1) = r5;
+    t3.select<4, 2>(0) = r6; t3.select<4, 2>(1) = r7;
+    auto q0 = t0.bit_cast_view<uint64_t>();
+    auto q1 = t1.bit_cast_view<uint64_t>();
+    auto q2 = t2.bit_cast_view<uint64_t>();
+    auto q3 = t3.bit_cast_view<uint64_t>();
+    esimd::simd<uint64_t, 8> u_lo, u_hi;
+    u_lo.select<4, 2>(0) = q0; u_lo.select<4, 2>(1) = q1;
+    u_hi.select<4, 2>(0) = q2; u_hi.select<4, 2>(1) = q3;
+    auto lo32 = u_lo.bit_cast_view<uint32_t>();
+    auto hi32 = u_hi.bit_cast_view<uint32_t>();
+    esimd::simd<uint32_t, 32> out;
+    out.select<4, 1>(0)  = lo32.select<4, 1>(0);
+    out.select<4, 1>(4)  = hi32.select<4, 1>(0);
+    out.select<4, 1>(8)  = lo32.select<4, 1>(4);
+    out.select<4, 1>(12) = hi32.select<4, 1>(4);
+    out.select<4, 1>(16) = lo32.select<4, 1>(8);
+    out.select<4, 1>(20) = hi32.select<4, 1>(8);
+    out.select<4, 1>(24) = lo32.select<4, 1>(12);
+    out.select<4, 1>(28) = hi32.select<4, 1>(12);
+    return out;
+}
+
+template <bool HasGate>
+struct GlobalInt8PrefillXmx32KeyKernel {
+    static constexpr int kRowsPerWg = 4;
+    static constexpr int kWg = kRowsPerWg * 2;
+    static constexpr int kDSlice = 64;
+    static constexpr int kGTile = 8;
+    static constexpr int kAccElems = kGTile * 8;
+    static constexpr int kAElems = kGTile * 16;
+    static constexpr uint32_t kKBase = 0u;
+    static constexpr uint32_t kVBase = 8192u;
+    static constexpr uint32_t kSBase = 16384u;
+    static constexpr uint32_t kSlmBytes = 24576u;
+
+    const bf16* Q;
+    const int8_t* K_i8;
+    const int8_t* V_i8;
+    const float* K_sc;
+    const float* V_sc;
+    const bf16* gate;
+    bf16* O;
+    int rows;
+    int start_pos;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+
+        const int group_id = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int r_loc = tid >> 1;
+        const int dh = tid & 1;
+        const int d_base = dh * kDSlice;
+
+        const int groups_per_row = num_heads / kGTile;
+        const int row_groups = (rows + kRowsPerWg - 1) / kRowsPerWg;
+        const int rg = (row_groups - 1) - (group_id / groups_per_row);
+        const int g_idx = group_id % groups_per_row;
+        const int row0 = rg * kRowsPerWg;
+        const int row_last = (row0 + kRowsPerWg - 1 < rows) ? (row0 + kRowsPerWg - 1) : (rows - 1);
+        const int my_row = row0 + r_loc;
+        const bool row_valid = (my_row < rows);
+        const int h0 = g_idx * kGTile;
+        const int kv_h = h0 / 16;
+
+        const int win_hi = start_pos + row_last;
+        const int my_hi = row_valid ? (start_pos + my_row) : (start_pos + row0);
+
+        esimd::simd<bf16, kAElems> Q_reg[4];
+        if (row_valid) {
+#pragma unroll
+            for (int q = 0; q < kGTile; ++q) {
+                const size_t q_off = (static_cast<size_t>(my_row) * static_cast<size_t>(num_heads) +
+                                      static_cast<size_t>(h0 + q)) * kD + d_base;
+                esimd::simd<bf16, 64> qv = esimd::block_load<bf16, 64>(Q + q_off, kA16);
+                Q_reg[0].template select<16, 1>(q * 16) = qv.template select<16, 1>(0);
+                Q_reg[1].template select<16, 1>(q * 16) = qv.template select<16, 1>(16);
+                Q_reg[2].template select<16, 1>(q * 16) = qv.template select<16, 1>(32);
+                Q_reg[3].template select<16, 1>(q * 16) = qv.template select<16, 1>(48);
+            }
+        }
+
+        esimd::simd<float, kAccElems> O_acc[8];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) O_acc[nt] = 0.0f;
+        esimd::simd<float, kGTile> running_max(-1.0e30f);
+        esimd::simd<float, kGTile> running_sum(0.0f);
+        bool has_any_tile = false;
+
+        const size_t kv_sc_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows);
+        const int8_t* k_head = K_i8 + kv_sc_base * kD;
+        const int8_t* v_head = V_i8 + kv_sc_base * kD;
+        const float* ks_head = K_sc + kv_sc_base;
+        const float* vs_head = V_sc + kv_sc_base;
+        const esimd::simd<int, 16> iota16(0, 1);
+
+        for (int t0 = 0; t0 <= win_hi; t0 += 32) {
+            const int tile_valid = (win_hi + 1 - t0) < 32 ? (win_hi + 1 - t0) : 32;
+
+            // Phase 0: threads 0..3 load INT8 K + dequant to BF16 + transpose;
+            //          threads 4..7 load INT8 V + dequant to BF16 + pre-pack B_v.
+            if (tid < 4) {
+                const int kth = tid >> 1;
+                const int kdh = tid & 1;
+                const int kd_off = kdh * kDSlice;
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    esimd::simd<uint32_t, 32> kr[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const int li = sub * 16 + kth * 8 + j;
+                        const int slot = (li < tile_valid) ? (t0 + li) : 0;
+                        esimd::simd<int8_t, 64> qk = esimd::block_load<int8_t, 64>(
+                            k_head + static_cast<size_t>(slot) * kD + kd_off, kA16);
+                        const float s = (li < tile_valid) ? ks_head[slot] : 0.0f;
+                        esimd::simd<bf16, 64> bk = esimd::convert<bf16>(esimd::convert<float>(qk) * s);
+                        kr[j] = bk.template bit_cast_view<uint32_t>().read();
+                    }
+#pragma unroll
+                    for (int ks = 0; ks < 4; ++ks) {
+                        const int u0 = ks * 8;
+                        esimd::simd<uint32_t, 64> B_u32;
+                        B_u32.template select<32, 1>(0) = g8_transpose_8x4_u32_reg(
+                            kr[0].template select<4, 1>(u0).read(),
+                            kr[1].template select<4, 1>(u0).read(),
+                            kr[2].template select<4, 1>(u0).read(),
+                            kr[3].template select<4, 1>(u0).read(),
+                            kr[4].template select<4, 1>(u0).read(),
+                            kr[5].template select<4, 1>(u0).read(),
+                            kr[6].template select<4, 1>(u0).read(),
+                            kr[7].template select<4, 1>(u0).read());
+                        B_u32.template select<32, 1>(32) = g8_transpose_8x4_u32_reg(
+                            kr[0].template select<4, 1>(u0 + 4).read(),
+                            kr[1].template select<4, 1>(u0 + 4).read(),
+                            kr[2].template select<4, 1>(u0 + 4).read(),
+                            kr[3].template select<4, 1>(u0 + 4).read(),
+                            kr[4].template select<4, 1>(u0 + 4).read(),
+                            kr[5].template select<4, 1>(u0 + 4).read(),
+                            kr[6].template select<4, 1>(u0 + 4).read(),
+                            kr[7].template select<4, 1>(u0 + 4).read());
+                        const uint32_t dst_off = kKBase + static_cast<uint32_t>(((((sub * 2 + kth) * 2 + kdh) * 4) + ks) * 256);
+                        esimd::slm_block_store<uint32_t, 64>(dst_off, B_u32);
+                    }
+                }
+            } else {
+                const int vt = tid - 4;
+                const int v_sub = vt >> 1;
+                const int v_dh = vt & 1;
+                const int vd_off = v_dh * kDSlice;
+                esimd::simd<bf16, 128> bv[8];
+#pragma unroll
+                for (int kp = 0; kp < 8; ++kp) {
+                    const int le = v_sub * 16 + kp * 2 + 0;
+                    const int lo = v_sub * 16 + kp * 2 + 1;
+                    const int se = (le < tile_valid) ? (t0 + le) : 0;
+                    const int so = (lo < tile_valid) ? (t0 + lo) : 0;
+                    esimd::simd<int8_t, 64> qe = esimd::block_load<int8_t, 64>(
+                        v_head + static_cast<size_t>(se) * kD + vd_off, kA16);
+                    esimd::simd<int8_t, 64> qo = esimd::block_load<int8_t, 64>(
+                        v_head + static_cast<size_t>(so) * kD + vd_off, kA16);
+                    const float fse = (le < tile_valid) ? vs_head[se] : 0.0f;
+                    const float fso = (lo < tile_valid) ? vs_head[so] : 0.0f;
+                    esimd::simd<bf16, 64> ve = esimd::convert<bf16>(esimd::convert<float>(qe) * fse);
+                    esimd::simd<bf16, 64> vo = esimd::convert<bf16>(esimd::convert<float>(qo) * fso);
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        bv[nt].template select<8, 2>(kp * 16 + 0) = ve.template select<8, 1>(nt * 8);
+                        bv[nt].template select<8, 2>(kp * 16 + 1) = vo.template select<8, 1>(nt * 8);
+                    }
+                }
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    const uint32_t dst_off = kVBase + static_cast<uint32_t>(((v_sub * 2 + v_dh) * 8 + nt) * 256);
+                    esimd::slm_block_store<bf16, 128>(dst_off, bv[nt]);
+                }
+            }
+            esimd::barrier();
+
+            const bool tile_active = row_valid && (t0 <= my_hi);
+            if (tile_active) {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+                    for (int th = 0; th < 2; ++th) {
+                        esimd::simd<float, kAccElems> s_part(0.0f);
+#pragma unroll
+                        for (int ks = 0; ks < 4; ++ks) {
+                            const uint32_t k_off = kKBase + static_cast<uint32_t>(((((sub * 2 + th) * 2 + dh) * 4) + ks) * 256);
+                            esimd::simd<uint32_t, 64> B_u32 = esimd::slm_block_load<uint32_t, 64>(k_off);
+                            esimd::simd<bf16, 128> B_bf = B_u32.template bit_cast_view<bf16>().read();
+                            s_part = esimd::xmx::dpas<8, kGTile, float>(s_part, B_bf, Q_reg[ks]);
+                        }
+                        const uint32_t s_off = kSBase + static_cast<uint32_t>((((r_loc * 2 + dh) * 2 + sub) * 2 + th) * 256);
+                        esimd::slm_block_store<float, kAccElems>(s_off, s_part);
+                    }
+                }
+            }
+            esimd::barrier();
+
+            if (tile_active) {
+                const uint32_t s0_base = kSBase + static_cast<uint32_t>((r_loc * 2 * 4) * 256);
+                const uint32_t s1_base = kSBase + static_cast<uint32_t>(((r_loc * 2 + 1) * 4) * 256);
+                esimd::simd<float, kAccElems> s00 =
+                    esimd::slm_block_load<float, kAccElems>(s0_base + 0u) +
+                    esimd::slm_block_load<float, kAccElems>(s1_base + 0u);
+                esimd::simd<float, kAccElems> s01 =
+                    esimd::slm_block_load<float, kAccElems>(s0_base + 256u) +
+                    esimd::slm_block_load<float, kAccElems>(s1_base + 256u);
+                esimd::simd<float, kAccElems> s10 =
+                    esimd::slm_block_load<float, kAccElems>(s0_base + 512u) +
+                    esimd::slm_block_load<float, kAccElems>(s1_base + 512u);
+                esimd::simd<float, kAccElems> s11 =
+                    esimd::slm_block_load<float, kAccElems>(s0_base + 768u) +
+                    esimd::slm_block_load<float, kAccElems>(s1_base + 768u);
+
+                const esimd::simd_mask<16> inv0 = (iota16 + t0) > my_hi;
+                const esimd::simd_mask<16> inv1 = (iota16 + (t0 + 16)) > my_hi;
+                const bool full_valid = (t0 + 31 <= my_hi);
+
+                esimd::simd<bf16, kAElems> P_hi0, P_lo0, P_hi1, P_lo1;
+#pragma unroll
+                for (int q = 0; q < kGTile; ++q) {
+                    esimd::simd<float, 16> sc0, sc1;
+                    sc0.template select<8, 1>(0) = s00.template select<8, 1>(q * 8) * scale_log2e;
+                    sc0.template select<8, 1>(8) = s01.template select<8, 1>(q * 8) * scale_log2e;
+                    sc1.template select<8, 1>(0) = s10.template select<8, 1>(q * 8) * scale_log2e;
+                    sc1.template select<8, 1>(8) = s11.template select<8, 1>(q * 8) * scale_log2e;
+                    if (!full_valid) {
+                        sc0.merge(-1.0e30f, inv0);
+                        sc1.merge(-1.0e30f, inv1);
+                    }
+                    const float m0 = esimd::hmax<float>(sc0);
+                    const float m1 = esimd::hmax<float>(sc1);
+                    const float tile_max = (m0 > m1) ? m0 : m1;
+                    const float prev_max = float(running_max[q]);
+                    const float new_max = !has_any_tile ? tile_max : ((tile_max > prev_max) ? tile_max : prev_max);
+                    const float rescale = !has_any_tile ? 0.0f : esimd::exp2(prev_max - new_max);
+
+                    esimd::simd<float, 16> pf0 = esimd::exp2(esimd::max<float>(sc0 - new_max, -126.0f));
+                    esimd::simd<float, 16> pf1 = esimd::exp2(esimd::max<float>(sc1 - new_max, -126.0f));
+                    if (!full_valid) {
+                        pf0.merge(0.0f, inv0);
+                        pf1.merge(0.0f, inv1);
+                    }
+                    running_sum[q] = float(running_sum[q]) * rescale +
+                                     esimd::reduce<float>(pf0 + pf1, std::plus<>{});
+                    running_max[q] = new_max;
+
+                    esimd::simd<bf16, 16> ph0 = esimd::convert<bf16>(pf0);
+                    esimd::simd<bf16, 16> pl0 = esimd::convert<bf16>(pf0 - esimd::convert<float>(ph0));
+                    esimd::simd<bf16, 16> ph1 = esimd::convert<bf16>(pf1);
+                    esimd::simd<bf16, 16> pl1 = esimd::convert<bf16>(pf1 - esimd::convert<float>(ph1));
+                    P_hi0.template select<16, 1>(q * 16) = ph0;
+                    P_lo0.template select<16, 1>(q * 16) = pl0;
+                    P_hi1.template select<16, 1>(q * 16) = ph1;
+                    P_lo1.template select<16, 1>(q * 16) = pl1;
+#pragma unroll
+                    for (int nt = 0; nt < 8; ++nt) {
+                        O_acc[nt].template select<8, 1>(q * 8) *= rescale;
+                    }
+                }
+                has_any_tile = true;
+
+                const uint32_t v0_base = kVBase + static_cast<uint32_t>(dh * 8 * 256);
+                const uint32_t v1_base = kVBase + static_cast<uint32_t>(((2 + dh) * 8) * 256);
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    esimd::simd<bf16, 128> bv0 = esimd::slm_block_load<bf16, 128>(v0_base + static_cast<uint32_t>(nt * 256));
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv0, P_hi0);
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv0, P_lo0);
+                    esimd::simd<bf16, 128> bv1 = esimd::slm_block_load<bf16, 128>(v1_base + static_cast<uint32_t>(nt * 256));
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv1, P_hi1);
+                    O_acc[nt] = esimd::xmx::dpas<8, kGTile, float>(O_acc[nt], bv1, P_lo1);
+                }
+            }
+            esimd::barrier();
+        }
+
+        if (!row_valid) return;
+#pragma unroll
+        for (int q = 0; q < kGTile; ++q) {
+            const float rsum = float(running_sum[q]);
+            const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+            esimd::simd<float, 64> out_f;
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                out_f.template select<8, 1>(nt * 8) = O_acc[nt].template select<8, 1>(q * 8) * inv_sum;
+            }
+            const size_t out_off = (static_cast<size_t>(my_row) * static_cast<size_t>(num_heads) +
+                                    static_cast<size_t>(h0 + q)) * kD + d_base;
+            if constexpr (HasGate) {
+                esimd::simd<float, 64> gv = esimd::convert<float>(esimd::block_load<bf16, 64>(gate + out_off, kA16));
+                esimd::simd<float, 64> sig = 1.0f / (1.0f + esimd::exp(-gv));
+                out_f *= sig;
+            }
+            esimd::block_store<bf16, 64>(O + out_off, esimd::convert<bf16>(out_f), kA16);
+        }
+    }
+};
+
+} // namespace
+
+bool muse_global_kv_int8_enabled() noexcept {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", false);
+    return s_en;
+}
+
+void store_global_kv_int8_d128(
+    sycl::queue& q,
+    const bf16* k_bf16, const bf16* v_bf16,
+    int8_t* k_i8, int8_t* v_i8,
+    float* k_scale, float* v_scale,
+    int rows, int start_pos, int num_kv_heads, int cache_rows) {
+    if (rows <= 0 || num_kv_heads <= 0) return;
+    const size_t wgs = static_cast<size_t>(rows) * static_cast<size_t>(num_kv_heads);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs * 16u), sycl::range<1>(16u)),
+        StoreGlobalKvInt8Kernel{k_bf16, v_bf16, k_i8, v_i8, k_scale, v_scale,
+                                start_pos, num_kv_heads, cache_rows});
+}
+
+bool attention_verify_global_int8_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_ptr, bf16* out_ptr, float* partials,
+    int rows, int start_pos, int num_heads, int num_kv_heads, int cache_rows) {
+    if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr || !partials) return false;
+    if (rows < 1 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
+    if (start_pos < 0 || start_pos + rows > cache_rows) return false;
+
+    const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kSplitK * kD;
+    const size_t pm_elems = total_qh * kSplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+
+    const int q_chunks = (rows + 1) / 2;
+    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kSplitK;
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs1 * 256u), sycl::range<1>(256u)),
+        GlobalInt8Stage1Kernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                      partial_o, partial_m, partial_l, nullptr,
+                                      rows, start_pos, num_heads, num_kv_heads,
+                                      cache_rows, scale_log2e});
+    const size_t wgs2 = (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) /
+                        GlobalInt8Stage2Kernel::kSgsPerWg;
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs2 * GlobalInt8Stage2Kernel::kWg),
+                          sycl::range<1>(GlobalInt8Stage2Kernel::kWg)),
+        GlobalInt8Stage2Kernel{partial_o, partial_m, partial_l, gate_ptr, out_ptr,
+                               static_cast<int>(total_qh)});
+    return true;
+}
+
+bool attention_decode_global_int8_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_ptr, bf16* out_ptr, float* partials,
+    int start_pos, int num_heads, int num_kv_heads, int cache_rows) {
+    return attention_verify_global_int8_d128(
+        q, q_ptr, k_i8, v_i8, k_scale, v_scale, gate_ptr, out_ptr, partials,
+        1, start_pos, num_heads, num_kv_heads, cache_rows);
+}
+
+bool attention_prefill_global_int8_xmx_d128(
+    sycl::queue& q,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_ptr, bf16* out_ptr,
+    int rows, int start_pos, int num_heads, int num_kv_heads, int cache_rows) {
+    if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr) return false;
+    if (rows < 1 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
+    if (start_pos < 0 || start_pos + rows > cache_rows) return false;
+    if (((reinterpret_cast<std::uintptr_t>(q_ptr) |
+          reinterpret_cast<std::uintptr_t>(k_i8) |
+          reinterpret_cast<std::uintptr_t>(v_i8) |
+          reinterpret_cast<std::uintptr_t>(out_ptr) |
+          reinterpret_cast<std::uintptr_t>(gate_ptr)) & 15u) != 0) {
+        return false;
+    }
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+    const int groups_per_row = num_heads / 8;
+    const int row_groups = (rows + 3) / 4;
+    const size_t total_wgs = static_cast<size_t>(row_groups) * static_cast<size_t>(groups_per_row);
+    if (gate_ptr) {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
+            GlobalInt8PrefillXmx32KeyKernel<true>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                                  gate_ptr, out_ptr, rows, start_pos,
+                                                  num_heads, num_kv_heads, cache_rows, scale_log2e});
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(total_wgs * 8u), sycl::range<1>(8u)),
+            GlobalInt8PrefillXmx32KeyKernel<false>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                                                   gate_ptr, out_ptr, rows, start_pos,
+                                                   num_heads, num_kv_heads, cache_rows, scale_log2e});
+    }
+    return true;
+}
+
+void append_muse_decode_prepare_qkv_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,
+    const bf16* q_norm, const bf16* k_norm,
+    int8_t* k_i8, int8_t* v_i8, float* k_scale, float* v_scale,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads_q, int num_kv_heads, int cache_rows, float eps) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            DecodePrepQkvGlobalInt8CtrlKernel{});
+    }
+    ze_kernel_handle_t zk = get_or_load_g8<DecodePrepQkvGlobalInt8CtrlKernel>(
+        actx, "muse_dec_prep_qkv_gi8_d128_ctrl", 13);
+    l0_check_g8(zeKernelSetArgumentValue(zk, 0, sizeof(q_ptr), &q_ptr), "dp_gi8 a0");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 1, sizeof(k_ptr), &k_ptr), "dp_gi8 a1");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 2, sizeof(v_ptr), &v_ptr), "dp_gi8 a2");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 3, sizeof(q_norm), &q_norm), "dp_gi8 a3");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 4, sizeof(k_norm), &k_norm), "dp_gi8 a4");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 5, sizeof(k_i8), &k_i8), "dp_gi8 a5");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 6, sizeof(v_i8), &v_i8), "dp_gi8 a6");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 7, sizeof(k_scale), &k_scale), "dp_gi8 a7");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 8, sizeof(v_scale), &v_scale), "dp_gi8 a8");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 9, sizeof(d_ctrl), &d_ctrl), "dp_gi8 a9");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 10, sizeof(num_heads_q), &num_heads_q), "dp_gi8 a10");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 11, sizeof(cache_rows), &cache_rows), "dp_gi8 a11");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "dp_gi8 a12");
+    l0_check_g8(zeKernelSetGroupSize(zk, 16, 1, 1), "dp_gi8 gs");
+    ze_group_count_t d{static_cast<uint32_t>(num_heads_q + num_kv_heads), 1, 1};
+    l0_check_g8(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "dp_gi8 launch");
+}
+
+void append_muse_verify_prepare_qkv_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* qkv_rows, bf16* q_out,
+    const bf16* q_norm, const bf16* k_norm,
+    int8_t* k_i8, int8_t* v_i8, float* k_scale, float* v_scale,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads_q, int num_kv_heads, int cache_rows, float eps) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            VerifyPrepQkvGlobalInt8CtrlKernel{});
+    }
+    ze_kernel_handle_t zk = get_or_load_g8<VerifyPrepQkvGlobalInt8CtrlKernel>(
+        actx, "muse_ver_prep_qkv_gi8_d128_ctrl", 13);
+    l0_check_g8(zeKernelSetArgumentValue(zk, 0, sizeof(qkv_rows), &qkv_rows), "vp_gi8 a0");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 1, sizeof(q_out), &q_out), "vp_gi8 a1");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 2, sizeof(q_norm), &q_norm), "vp_gi8 a2");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 3, sizeof(k_norm), &k_norm), "vp_gi8 a3");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 4, sizeof(k_i8), &k_i8), "vp_gi8 a4");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 5, sizeof(v_i8), &v_i8), "vp_gi8 a5");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 6, sizeof(k_scale), &k_scale), "vp_gi8 a6");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 7, sizeof(v_scale), &v_scale), "vp_gi8 a7");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 8, sizeof(d_ctrl), &d_ctrl), "vp_gi8 a8");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads_q), &num_heads_q), "vp_gi8 a9");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 10, sizeof(num_kv_heads), &num_kv_heads), "vp_gi8 a10");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 11, sizeof(cache_rows), &cache_rows), "vp_gi8 a11");
+    l0_check_g8(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "vp_gi8 a12");
+    l0_check_g8(zeKernelSetGroupSize(zk, 16, 1, 1), "vp_gi8 gs");
+    ze_group_count_t d{static_cast<uint32_t>(rows * (num_heads_q + num_kv_heads)), 1, 1};
+    l0_check_g8(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "vp_gi8 launch");
+}
+
+bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_ptr, bf16* out_ptr, float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads, int num_kv_heads, int cache_rows) {
+    if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr || !partials || !d_ctrl) return false;
+    if (rows < 1 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            GlobalInt8Stage1Kernel<true>{});
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            GlobalInt8Stage2Kernel{});
+    }
+
+    const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kSplitK * kD;
+    const size_t pm_elems = total_qh * kSplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+
+    // Note: GlobalInt8Stage1Kernel<true> reads d_ctrl->step, so IGC dead-arg
+    // eliminates `start_pos_val`, leaving exactly 14 live kernel arguments.
+    ze_kernel_handle_t z1 = get_or_load_g8<GlobalInt8Stage1Kernel<true>>(
+        actx, "muse_attn_gi8_s1_ctrl", 14);
+    l0_check_g8(zeKernelSetArgumentValue(z1, 0, sizeof(q_ptr), &q_ptr), "gi8_s1 a0");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 1, sizeof(k_i8), &k_i8), "gi8_s1 a1");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 2, sizeof(v_i8), &v_i8), "gi8_s1 a2");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 3, sizeof(k_scale), &k_scale), "gi8_s1 a3");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 4, sizeof(v_scale), &v_scale), "gi8_s1 a4");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 5, sizeof(partial_o), &partial_o), "gi8_s1 a5");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 6, sizeof(partial_m), &partial_m), "gi8_s1 a6");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 7, sizeof(partial_l), &partial_l), "gi8_s1 a7");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 8, sizeof(d_ctrl), &d_ctrl), "gi8_s1 a8");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(rows), &rows), "gi8_s1 a9");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_heads), &num_heads), "gi8_s1 a10");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a11");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(cache_rows), &cache_rows), "gi8_s1 a12");
+    l0_check_g8(zeKernelSetArgumentValue(z1, 13, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a13");
+    l0_check_g8(zeKernelSetGroupSize(z1, 256, 1, 1), "gi8_s1 gs");
+    const int q_chunks = (rows + 1) / 2;
+    ze_group_count_t d1{static_cast<uint32_t>(q_chunks * num_kv_heads * kSplitK), 1, 1};
+    l0_check_g8(zeCommandListAppendLaunchKernel(cl, z1, &d1, nullptr, 0, nullptr), "gi8_s1 launch");
+    l0_check_g8(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "gi8 barrier");
+
+    const int total_qh_i = static_cast<int>(total_qh);
+    ze_kernel_handle_t z2 = get_or_load_g8<GlobalInt8Stage2Kernel>(
+        actx, "muse_attn_gi8_s2", 6);
+    l0_check_g8(zeKernelSetArgumentValue(z2, 0, sizeof(partial_o), &partial_o), "gi8_s2 a0");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 1, sizeof(partial_m), &partial_m), "gi8_s2 a1");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 2, sizeof(partial_l), &partial_l), "gi8_s2 a2");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 3, sizeof(gate_ptr), &gate_ptr), "gi8_s2 a3");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 4, sizeof(out_ptr), &out_ptr), "gi8_s2 a4");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 5, sizeof(total_qh_i), &total_qh_i), "gi8_s2 a5");
+    l0_check_g8(zeKernelSetGroupSize(z2, GlobalInt8Stage2Kernel::kWg, 1, 1), "gi8_s2 gs");
+    const uint32_t wgs2 = static_cast<uint32_t>(
+        (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) / GlobalInt8Stage2Kernel::kSgsPerWg);
+    ze_group_count_t d2{wgs2, 1, 1};
+    l0_check_g8(zeCommandListAppendLaunchKernel(cl, z2, &d2, nullptr, 0, nullptr), "gi8_s2 launch");
+    return true;
+}
+
+bool append_muse_attention_decode_global_int8_d128_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr,
+    const int8_t* k_i8, const int8_t* v_i8,
+    const float* k_scale, const float* v_scale,
+    bf16* out_ptr, const bf16* gate_ptr, float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int num_heads, int num_kv_heads, int cache_rows) {
+    return append_muse_attention_verify_global_int8_d128_ctrl_l0(
+        actx, cl, q_ptr, k_i8, v_i8, k_scale, v_scale, gate_ptr, out_ptr, partials,
+        d_ctrl, 1, num_heads, num_kv_heads, cache_rows);
+}
+
+} // namespace ops

@@ -1,5 +1,6 @@
 #include "MuseGlimmerBnb4Backend.hpp"
 #include "../ops/MuseGlimmerL0Ops.hpp"
+#include "../ops/MuseGlobalKvInt8.hpp"
 #include "../utils/EnvUtils.hpp"
 
 #include <aurex/aurex.hpp>
@@ -433,20 +434,42 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         l0_barrier(cl);
 
         // Weightless QK norm (q_norm already folds 3.87) + optional RoPE + KV cache write.
-        ops::append_muse_decode_prepare_qkv_ctrl_l0(
-            actx, cl, q_ptr, k_ptr, v_ptr,
-            layer.q_norm_weight->data_as<bf16>(),
-            layer.k_norm_weight->data_as<bf16>(),
-            k_cache, v_cache, plan->d_ctrl,
-            nHeads, nKv, headDim, ring_rows, kvLayer.ring,
-            cfg_.rms_norm_eps, layer.ropeTheta);
-        l0_barrier(cl);
+        if (kvLayer.int8_kv && !layer.sliding && layer.ropeTheta == 0.0f &&
+            headDim == 128 && plan->attn_partials != nullptr) {
+            ops::append_muse_decode_prepare_qkv_global_int8_d128_ctrl_l0(
+                actx, cl, q_ptr, k_ptr, v_ptr,
+                layer.q_norm_weight->data_as<bf16>(),
+                layer.k_norm_weight->data_as<bf16>(),
+                kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                plan->d_ctrl, nHeads, nKv, ring_rows, cfg_.rms_norm_eps);
+            l0_barrier(cl);
 
-        // Barrier-free 32xSG16 direct ring/linear SDPA with fused sigmoid gate.
-        ops::append_muse_attention_decode_ring_ctrl_l0(
-            actx, cl, q_ptr, k_cache, v_cache, attn_out_ptr, attn_gate_ptr,
-            plan->attn_partials, plan->d_ctrl, nHeads, nKv, headDim, ring_rows, window);
-        l0_barrier(cl);
+            if (!ops::append_muse_attention_decode_global_int8_d128_ctrl_l0(
+                    actx, cl, q_ptr,
+                    kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                    kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                    attn_out_ptr, attn_gate_ptr, plan->attn_partials, plan->d_ctrl,
+                    nHeads, nKv, ring_rows)) {
+                throw std::runtime_error("append_muse_attention_decode_global_int8_d128_ctrl_l0 returned false");
+            }
+            l0_barrier(cl);
+        } else {
+            ops::append_muse_decode_prepare_qkv_ctrl_l0(
+                actx, cl, q_ptr, k_ptr, v_ptr,
+                layer.q_norm_weight->data_as<bf16>(),
+                layer.k_norm_weight->data_as<bf16>(),
+                k_cache, v_cache, plan->d_ctrl,
+                nHeads, nKv, headDim, ring_rows, kvLayer.ring,
+                cfg_.rms_norm_eps, layer.ropeTheta);
+            l0_barrier(cl);
+
+            // Barrier-free 32xSG16 direct ring/linear SDPA with fused sigmoid gate.
+            ops::append_muse_attention_decode_ring_ctrl_l0(
+                actx, cl, q_ptr, k_cache, v_cache, attn_out_ptr, attn_gate_ptr,
+                plan->attn_partials, plan->d_ctrl, nHeads, nKv, headDim, ring_rows, window);
+            l0_barrier(cl);
+        }
 
         // o_proj + fused (post-attention norm residual + pre-FFN RMSNorm).
         if (layer.int4_o_proj.valid()) {
@@ -986,22 +1009,43 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 }
                 l0_barrier(cl);
 
-                ops::append_muse_verify_prepare_qkv_d128_ctrl_l0(
-                    actx, cl, qkv_ptr, q_ptr,
-                    layer.q_norm_weight->data_as<bf16>(),
-                    layer.k_norm_weight->data_as<bf16>(),
-                    k_cache, v_cache, plan.d_ctrl,
-                    rows, nHeads, nKv, kvLayer.rows, kvLayer.ring,
-                    cfg_.rms_norm_eps, layer.ropeTheta);
-                l0_barrier(cl);
+                if (kvLayer.int8_kv && !layer.sliding && layer.ropeTheta == 0.0f) {
+                    ops::append_muse_verify_prepare_qkv_global_int8_d128_ctrl_l0(
+                        actx, cl, qkv_ptr, q_ptr,
+                        layer.q_norm_weight->data_as<bf16>(),
+                        layer.k_norm_weight->data_as<bf16>(),
+                        kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        plan.d_ctrl, rows, nHeads, nKv, kvLayer.rows, cfg_.rms_norm_eps);
+                    l0_barrier(cl);
 
-                if (!ops::append_muse_attention_verify_gqa16_ctrl_l0(
-                        actx, cl, q_ptr, k_cache, v_cache, attn_gate_ptr, attn_out_ptr,
-                        plan.attn_partials, plan.d_ctrl,
-                        rows, nHeads, nKv, 128, kvLayer.rows, window, kvLayer.ring)) {
-                    throw std::runtime_error("append_muse_attention_verify_gqa16_ctrl_l0 returned false");
+                    if (!ops::append_muse_attention_verify_global_int8_d128_ctrl_l0(
+                            actx, cl, q_ptr,
+                            kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                            kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                            attn_gate_ptr, attn_out_ptr, plan.attn_partials, plan.d_ctrl,
+                            rows, nHeads, nKv, kvLayer.rows)) {
+                        throw std::runtime_error("append_muse_attention_verify_global_int8_d128_ctrl_l0 returned false");
+                    }
+                    l0_barrier(cl);
+                } else {
+                    ops::append_muse_verify_prepare_qkv_d128_ctrl_l0(
+                        actx, cl, qkv_ptr, q_ptr,
+                        layer.q_norm_weight->data_as<bf16>(),
+                        layer.k_norm_weight->data_as<bf16>(),
+                        k_cache, v_cache, plan.d_ctrl,
+                        rows, nHeads, nKv, kvLayer.rows, kvLayer.ring,
+                        cfg_.rms_norm_eps, layer.ropeTheta);
+                    l0_barrier(cl);
+
+                    if (!ops::append_muse_attention_verify_gqa16_ctrl_l0(
+                            actx, cl, q_ptr, k_cache, v_cache, attn_gate_ptr, attn_out_ptr,
+                            plan.attn_partials, plan.d_ctrl,
+                            rows, nHeads, nKv, 128, kvLayer.rows, window, kvLayer.ring)) {
+                        throw std::runtime_error("append_muse_attention_verify_gqa16_ctrl_l0 returned false");
+                    }
+                    l0_barrier(cl);
                 }
-                l0_barrier(cl);
 
                 if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
                     throw std::runtime_error("append_i4_proj(o_proj) returned false");
@@ -1269,6 +1313,10 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         if (!l.int4_qkv_proj.valid() || !l.int4_attn_gate_proj.valid() ||
             !l.int4_o_proj.valid() || !l.int4_gate_up_proj.valid() ||
             !l.int4_down_proj.valid()) {
+            return false;
+        }
+        const int local_idx = i - l_begin;
+        if (sessions[0]->kv(static_cast<std::size_t>(local_idx)).int8_kv) {
             return false;
         }
     }

@@ -103,14 +103,27 @@ inline SessionMemoryReservation muse_glimmer_session_memory(
     }
     const size_t kvHeads = positive_memory_dimension(config.num_key_value_heads);
     const size_t headDim = positive_memory_dimension(config.head_dim);
-    // K and V, each BF16.
-    const size_t bytesPerRow = checked_memory_product(
+    const bool enable_global_i8 =
+        aila::env::read_flag("AILA_MUSE_GLOBAL_KV_INT8", false) &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    // K and V: BF16 for sliding-window ring layers (and full layers when
+    // INT8 global KV is off); symmetric INT8 + f32 per-token/per-head scale
+    // for full (NoPE) layers when AILA_MUSE_GLOBAL_KV_INT8=1.
+    const size_t bytesPerRowBf16 = checked_memory_product(
         size_t{2} * sizeof(uint16_t), checked_memory_product(kvHeads, headDim));
+    const size_t bytesPerRowInt8 = checked_memory_product(
+        size_t{2},
+        checked_memory_product(kvHeads, checked_memory_sum(headDim * sizeof(int8_t), sizeof(float))));
     size_t bytes = 0;
     for (size_t i = begin; i < end; ++i) {
+        const bool sliding =
+            config.sliding_window > 0 && config.is_sliding_layer(static_cast<int>(i));
         const int rows = muse_glimmer_layer_kv_rows(config, capacity, static_cast<int>(i));
+        const size_t rowBytes = (!sliding && enable_global_i8) ? bytesPerRowInt8 : bytesPerRowBf16;
         bytes = checked_memory_sum(
-            bytes, checked_memory_product(bytesPerRow, positive_memory_dimension(rows)));
+            bytes, checked_memory_product(rowBytes, positive_memory_dimension(rows)));
     }
     return {bytes, 0};
 }
