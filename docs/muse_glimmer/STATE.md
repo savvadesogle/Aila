@@ -3,7 +3,47 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — C5 закрыт: **`Q5/int4sym-all` draft `8.66 ms` / `−157.5 MiB`, `math 85.28`, `p=1700 r3 133.21`, `C5-1` M-tail split `−16..−19%`, `arclight` `unpack+oneDNN` доказал `1.24–1.33×` prefill!**)
+## Где мы (обновлено 2026-12-25, оркестратор Antigravity — C6-1..C6-2b закрыты: **prefill `p=3400` `4.63→2.21 s (2.10×)`, `p=5100` `4.94→2.30 s (2.15×)`, чистый prefill `3.95→1.53 s (2.58×, ~1297 tok/s)`, `EAL=4.206`, `0 Event 4101`!**)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `b682c80` (+ docs sync) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `1727a64` | origin `savvadesogle/Aurex` — запушено |
+
+Пара **`Aila@b682c80 ↔ Aurex@1727a64`** — всегда указывать оба sha.
+
+### КРИТИЧЕСКАЯ ПОПРАВКА по маппингу GPU (25.12, `sycl-ls` + `Win32_VideoController` + скриншот Task Manager)
+
+| `level_zero` (SYCL) | UUID suffix | PCI bus | Монитор |
+|---|---|---|---|
+| **`level_zero:0`** | `0500` | **`5`** | **HEADLESS** |
+| **`level_zero:1`** | `0900` | **`9`** | **HEADLESS** |
+| `level_zero:2` | `8500` | `133` | headless |
+| `level_zero:3` | `8900` | **`137`** | **3440×1440 МОНИТОР (`1.3/16.0 GB`)** |
+
+Раннее предположение «`(2,3)` headless» было **ошибочным** (нумерация Windows Task Manager не совпадает с Level Zero). Все тесты и бенчмарки далее гонять строго на **`--pp-devices 0,1`**.
+
+### Итоги Фазы C6-1..C6-2b (25.12, `Muse-Glimmer-1.5-30B-INT4Sym`, `PP=2 (0,1)`, `30,22`, `0 Event 4101`)
+
+| этап | коммит | что сделано | `p=1700` (~1798 свежих) | `p=3400` (~1985 свежих) | `p=5100` (~1980 свежих) |
+|---|---|---|---:|---:|---:|
+| Baseline (`fpa=0, dnn=0`) | `aedcc46` | скалярный prefill + gather/copy/`5.2 MB` mask | `3.02 s` | `4.63 s` | `4.94 s` |
+| **C6-1** | `f0ec10a` | opt-in `oneDNN bf16 × s4 g64` prefill + фикс async UAF в `ensure_scratch()` (убрал WDDM TDR `Event 4101`) | `3.70 s` (32t, cold JIT) | `4.83 vs 5.34 s` (`−12.7%` prefill) | — |
+| **C6-1b** | `696ddfe` | `dnnl::scratchpad_mode::user` + `AILA_MUSE_PREFILL_CHUNK` (`mc=512/768` держит перекрытие PP=2; `mc=2048` теряет!) | `2.78 s` (`mc=768`) | `4.16 s` (`mc=512`, `−10.3%`) | `4.40 s` (`mc=512`, `−10.8%`) |
+| **C6-2a** | `b9c0053` | прямой ring/global GQA-16 prefill (`16 KB SLM`, heavy-first, `exp2`, fused gate; `AILA_MUSE_FAST_PREFILL_ATTN=1`) | `2.43 s` (`dnn=0`) / `2.45 s` (`dnn=1`) | `2.80 s` (`dnn=0`) / **`2.37 s`** (`dnn=1`, `−48.8%`) | `2.95 s` (`dnn=0`) / **`2.47 s`** (`dnn=1`, `−50.0%`) |
+| **C6-1c** | `e427314` | `sycl::uint4` векторизованный `Repack` + кэш предтранспонированных BF16 `scales_ab` (`~148 MiB` на 30L) + `[VerifyProf]` до `rows<=2048` | **`2.35 s`** | `2.33 s` | `2.44 s` |
+| **C6-2b** | `b682c80` | `MusePrefillAttnXmx.cpp`: ESIMD `xmx::dpas<8,8,float>` (`grf_size<256>`) + `hi+lo` BF16 `P`-сплит (`AILA_MUSE_XMX_PREFILL_ATTN=1`) | **`2.37 s`** | **`2.21 s` (`2.10×`)** | **`2.30 s` (`2.15×`)** |
+
+- **Профиль Stage 0 (`rows=512, pos=3131`, 30 слоёв, `C6-2b`):** `sum=362.90 ms/chunk` (`attn_sdpa 109.55→89.65 ms`, `mlp_gu 114.69`, `mlp_down 63.75`, `qkv_gate 41.15`, `o_proj 22.09`, `norm 21.21`, `attn_prep 10.36`).
+- **Live chat (`C6-2b` + `oneDNN=1` + `DFlash-2 Q5` + `INT4Sym lm_head`, `(0,1)`):** `math 82.29`, `code 48.05`, `ru_free 36.74`, `tmpl_r1 62.81`, `tmpl_r2 81.34`, **`EAL=4.206`**, `PpTests EXIT=0`, **`0 Event 4101`**.
+- **Архив кода для идей (`C:\aila\_research\urakozz_ref\`):** скачаны ключевые файлы `urakozz/intel-arc-inference-server` (`PR #35` merged + **новый `PR #36`** от `2026-12-25 03:41 MSK`: mid-prompt cancel recovery без защёлки `broken_` + `4096`-row hooked prefill stride).
+- **Следующие шаги:** `C6-2c` (4 строки/WG + транспонированный `B_bf` в SLM для XMX prefill attn — цель `89.6→~15–20 ms/chunk`); `C6-3` (INT8 `dpas` global KV-кэш из `arclight/glimmer_attention.cpp` для 13 NoPE-слоёв на `16K–256K`); `C6-1d` (zero-repack `s4` лейаут или `oneAPI 2026.1/2026.2` `oneDNN v3.13–3.15` `s8×u4 g64`).
+
+*(Ниже — архивный снимок C5.)*
+
+---
+
+## Где мы (архив C5, 2026-12-25, оркестратор Antigravity — C5 закрыт: **`Q5/int4sym-all` draft `8.66 ms` / `−157.5 MiB`, `math 85.28`, `p=1700 r3 133.21`, `C5-1` M-tail split `−16..−19%`, `arclight` `unpack+oneDNN` доказал `1.24–1.33×` prefill!**)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
