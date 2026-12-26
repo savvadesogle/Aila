@@ -3,14 +3,18 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C13-2 `KVQSA` `4×1` + `128-WG SLM` (`240K 40.19 t/s`, `verify 79.95 ms`, `+6.56 ms` от `64K` до `240K`!)**, **C13-1 `XMX dpas<8,8>` (`чат +14–19%`, `6/6 PASS`)**, **C12-2d/e**, **C11-5**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2c `HOST_KV=1` + VRAM prefill stage (`1M` контекст на `2× A770`, `0.00 MiB` global KV VRAM, `240K 36.89 t/s`)**, **C13-2 (`240K 40.19 t/s`, `79.95 ms`)**, **C13-1 (`6/6 PASS`)**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C13-2` поверх `9382a46`, `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2c` поверх `0c6a803` (`C13-2`), `9382a46`, `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C12-2c` (`MuseGlimmerBnb4Backend.{hpp,cpp}`, `SessionMemory.hpp`, opt-in `AILA_MUSE_GLOBAL_KV_HOST=0`):** выгрузка 13 global INT8 KV в pinned Host RAM (`Tensor::allocate_host`, учёт `hostBytes`) + общий лениво-растущий per-GPU VRAM prefill-stage (`33 MiB @ 64K` → `132 MiB @ 256K` на все слои и сессии сразу!). `PpTests --real-pp` PASS. **`EV4101=0`, `utf8=0`, `NIAH=True` 3/3:**
+    - `64K` без stage (v1): TTFT `99.711s`, `verify 76.91 ms`, `dec 72.78 t/s`.
+    - **`64K` с `33 MiB` stage (`c122c_v2_hostkv_64k.json`):** TTFT **`33.202s` (`3.00×` к v1, `+1.27s / +4.0%` к VRAM)**, `verify` **`76.73 ms` (`+3.34 ms`)**, `dec` **`73.88 t/s` (`−3.9%`)**.
+    - **`--context 1048576` (`1M`!!, `host=3168+3696 MiB`, VRAM global KV=`0.00 MiB`, `ring=80+76 MiB`, `c122c_v2_1m_240k.json`):** `120K` TTFT **`91.434s` (`+6.3%`)**, `verify` **`78.90 ms` (`+5.1%`)**, `dec` **`46.09 t/s`**; **`240K`** TTFT **`301.197s` (`+5.6%`)**, `verify` **`84.06 ms` (`+5.1%`)**, `dec` **`36.89 t/s`**, `NIAH=True`.
   - **`C13-2` (`MuseKvqsa13Global.cpp`):** `kvqsa_v_proj_qk_4x1` (`4×` меньше чтений `wqk`, `0` spill) + `kvqsa_v_score_hist` (`s_q` `≤16 KB` в SLM, сетка `32→128` WGs = `64/64` HW threads, 100% точная математика). **`c132_kvqsa_df2_240k.json` (`26,26`, `(0,1)`, `EV4101=0`, `utf8=0`, `3/3 NIAH=True`, `pos_acc` совпал побитово с `C12-2d`):**
     - `64K (59,831t)`: TTFT **`31.930s`**, `verify(16)` `74.54→` **`73.39 ms/step`** *(vs dense `99.09 ms`, `−25.9%`)*, `dec` **`76.88 t/s`**.
     - `120K (112,859t)`: TTFT **`85.975s`**, `verify(16)` `78.90→` **`75.06 ms/step`** *(vs dense `118.36 ms`, `−36.6%`)*, `dec` **`55.23 t/s` (`2.45×` к dense `22.57`)**.

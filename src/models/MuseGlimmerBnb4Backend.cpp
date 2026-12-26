@@ -229,11 +229,15 @@ MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
         config.head_dim == 128 &&
         config.num_key_value_heads > 0 &&
         config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
     kvLayers_.reserve(static_cast<size_t>(cacheLayerCount_));
     size_t fullBytes = 0;
+    size_t hostFullBytes = 0;
     size_t ringBytes = 0;
     int slidingLayers = 0;
     int int8GlobalLayers = 0;
+    int hostGlobalLayers = 0;
     for (int i = 0; i < cacheLayerCount_; ++i) {
         const int globalLayer = layerBegin + i;
         const bool sliding =
@@ -243,51 +247,59 @@ MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
         layer.window = sliding ? config.sliding_window : 0;
         layer.ring = sliding && layer.rows < capacity;
         layer.int8_kv = !sliding && enable_global_i8;
+        const bool on_host = layer.int8_kv && host_global_kv;
+        layer.on_host = on_host;
         const aila::DType kv_dtype = layer.int8_kv ? aila::DType::s8 : aila::DType::bf16;
-        layer.k = Tensor::allocate(
-            ctx,
+        auto alloc_kv = [&](const std::vector<int64_t>& shape, aila::DType dt) {
+            return on_host ? Tensor::allocate_host(ctx, shape, dt)
+                           : Tensor::allocate(ctx, shape, dt);
+        };
+        layer.k = alloc_kv(
             {static_cast<int64_t>(config.num_key_value_heads),
              static_cast<int64_t>(layer.rows),
              static_cast<int64_t>(config.head_dim)},
             kv_dtype);
-        layer.v = Tensor::allocate(
-            ctx,
+        layer.v = alloc_kv(
             {static_cast<int64_t>(config.num_key_value_heads),
              static_cast<int64_t>(layer.rows),
              static_cast<int64_t>(config.head_dim)},
             kv_dtype);
         size_t layerBytes = layer.k.size_bytes() + layer.v.size_bytes();
         if (layer.int8_kv) {
-            layer.k_scale = Tensor::allocate(
-                ctx,
+            layer.k_scale = alloc_kv(
                 {static_cast<int64_t>(config.num_key_value_heads),
                  static_cast<int64_t>(layer.rows)},
                 aila::DType::f32);
-            layer.v_scale = Tensor::allocate(
-                ctx,
+            layer.v_scale = alloc_kv(
                 {static_cast<int64_t>(config.num_key_value_heads),
                  static_cast<int64_t>(layer.rows)},
                 aila::DType::f32);
             layerBytes += layer.k_scale.size_bytes() + layer.v_scale.size_bytes();
             ++int8GlobalLayers;
         }
-        cacheBytes_ += layerBytes;
-        if (layer.ring) {
-            ringBytes += layerBytes;
-            ++slidingLayers;
+        if (on_host) {
+            hostFullBytes += layerBytes;
+            ++hostGlobalLayers;
         } else {
-            fullBytes += layerBytes;
+            cacheBytes_ += layerBytes;
+            if (layer.ring) {
+                ringBytes += layerBytes;
+                ++slidingLayers;
+            } else {
+                fullBytes += layerBytes;
+            }
         }
         kvLayers_.push_back(std::move(layer));
     }
     AILA_LOG_INFO(
-        "[MuseGlimmer] KV pool: %d layers (full=%d, int8_global=%d, sliding_ring=%d), "
-        "capacity=%d, window=%d: full=%.2f MiB + ring=%.2f MiB = %.2f MiB",
-        cacheLayerCount_, cacheLayerCount_ - slidingLayers, int8GlobalLayers, slidingLayers,
+        "[MuseGlimmer] KV pool: %d layers (full=%d, int8_global=%d, host_global=%d, sliding_ring=%d), "
+        "capacity=%d, window=%d: full=%.2f MiB + ring=%.2f MiB = %.2f MiB vram (host=%.2f MiB)",
+        cacheLayerCount_, cacheLayerCount_ - slidingLayers, int8GlobalLayers, hostGlobalLayers, slidingLayers,
         capacity, config.sliding_window,
         static_cast<double>(fullBytes) / (1024.0 * 1024.0),
         static_cast<double>(ringBytes) / (1024.0 * 1024.0),
-        static_cast<double>(cacheBytes_) / (1024.0 * 1024.0));
+        static_cast<double>(cacheBytes_) / (1024.0 * 1024.0),
+        static_cast<double>(hostFullBytes) / (1024.0 * 1024.0));
 }
 
 std::size_t MuseGlimmerBnb4Backend::Session::TotalCacheBytes() const {
@@ -1739,13 +1751,54 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                     throw std::runtime_error("attention_verify_global_int8_d128 failed");
                 }
             } else {
+                const int8_t* prefill_k = k_cache.data_as<int8_t>();
+                const int8_t* prefill_v = v_cache.data_as<int8_t>();
+                const float* prefill_ks = kvLayer.k_scale.data_as<float>();
+                const float* prefill_vs = kvLayer.v_scale.data_as<float>();
+                int prefill_rows = cacheCapacity;
+                if (kvLayer.on_host) {
+                    const int end_pos = start_pos + rows;
+                    if (host_kv_stage_rows_ < end_pos) {
+                        ctx.queue().wait();
+                        const int grow = std::min(cacheCapacity, ((end_pos + 65535) / 65536) * 65536);
+                        host_kv_stage_k_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                        host_kv_stage_v_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                        host_kv_stage_ks_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                        host_kv_stage_vs_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                        host_kv_stage_rows_ = grow;
+                        AILA_LOG_INFO("[MuseGlimmer] C12-2c host KV prefill stage resized: rows=%d (%.2f MiB VRAM)",
+                                      grow,
+                                      static_cast<double>(host_kv_stage_k_.size_bytes() + host_kv_stage_v_.size_bytes() +
+                                                          host_kv_stage_ks_.size_bytes() + host_kv_stage_vs_.size_bytes()) /
+                                          (1024.0 * 1024.0));
+                    }
+                    auto& q = ctx.queue();
+                    const size_t kv_bytes = static_cast<size_t>(end_pos) * static_cast<size_t>(headDim);
+                    const size_t sc_bytes = static_cast<size_t>(end_pos) * sizeof(float);
+                    for (int h = 0; h < nKv; ++h) {
+                        const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(cacheCapacity);
+                        const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(host_kv_stage_rows_);
+                        q.memcpy(host_kv_stage_k_.data_as<int8_t>() + dst_off * headDim,
+                                 prefill_k + src_off * headDim, kv_bytes);
+                        q.memcpy(host_kv_stage_v_.data_as<int8_t>() + dst_off * headDim,
+                                 prefill_v + src_off * headDim, kv_bytes);
+                        q.memcpy(host_kv_stage_ks_.data_as<float>() + dst_off,
+                                 prefill_ks + src_off, sc_bytes);
+                        q.memcpy(host_kv_stage_vs_.data_as<float>() + dst_off,
+                                 prefill_vs + src_off, sc_bytes);
+                    }
+                    prefill_k = host_kv_stage_k_.data_as<int8_t>();
+                    prefill_v = host_kv_stage_v_.data_as<int8_t>();
+                    prefill_ks = host_kv_stage_ks_.data_as<float>();
+                    prefill_vs = host_kv_stage_vs_.data_as<float>();
+                    prefill_rows = host_kv_stage_rows_;
+                }
                 if (!ops::attention_prefill_global_int8_xmx_d128(
                         ctx.queue(),
                         buf_.q.data_as<bf16>(),
-                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
-                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        prefill_k, prefill_v, prefill_ks, prefill_vs,
                         buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
-                        rows, start_pos, nHeads, nKv, cacheCapacity)) {
+                        rows, start_pos, nHeads, nKv, prefill_rows)) {
                     throw std::runtime_error("attention_prefill_global_int8_xmx_d128 failed");
                 }
             }

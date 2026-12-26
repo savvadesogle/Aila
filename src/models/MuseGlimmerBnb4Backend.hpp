@@ -185,6 +185,7 @@ public:
             int window = 0;
             bool ring = false;
             bool int8_kv = false;
+            bool on_host = false;
         };
         Session(Context& ctx, const MuseGlimmerTextConfig& config, int capacity,
                 int cacheLayerCount, int layerBegin,
@@ -557,6 +558,12 @@ private:
     Tensor verifyLogitsView_;
     Tensor verify_attn_partials_;
     int verify_attn_partials_rows_ = 0;
+    // C12-2c: Shared per-GPU VRAM staging buffer for host-resident global INT8 KV during prefill.
+    Tensor host_kv_stage_k_;
+    Tensor host_kv_stage_v_;
+    Tensor host_kv_stage_ks_;
+    Tensor host_kv_stage_vs_;
+    int host_kv_stage_rows_ = 0;
     std::unique_ptr<ops::MuseKvqsa13Global> kvqsa_;
 
     int runtime_seq_capacity_ = 0;
