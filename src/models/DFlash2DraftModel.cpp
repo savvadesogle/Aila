@@ -828,6 +828,130 @@ bool DFlash2DraftModel::ImportPdDraftState(
     return true;
 }
 
+bool DFlash2DraftModel::ExportPrefixCacheKv(Context& ctx, const State& state, int target_end_pos,
+                                            int& out_start_pos, int& out_count,
+                                            std::vector<uint8_t>& out_bytes) {
+    out_start_pos = 0;
+    out_count = 0;
+    out_bytes.clear();
+    if (!loaded_ || state.gpu_suspended || target_end_pos <= 0 ||
+        target_end_pos > state.prefix_len || state.layers.size() != layers_.size() ||
+        state.kv_capacity <= 0) {
+        return false;
+    }
+    const int sw = (cfg_.sliding_window > 0) ? cfg_.sliding_window : state.kv_capacity;
+    const int max_keep = std::min(sw, state.kv_capacity);
+    const int keep = std::min(target_end_pos, max_keep);
+    const int start_pos = target_end_pos - keep;
+    // Ensure the requested range [start_pos, target_end_pos) has not been overwritten by later ring writes.
+    if (state.prefix_len - start_pos > state.kv_capacity) {
+        return false;
+    }
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const int num_layers = static_cast<int>(state.layers.size());
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(keep) * row_elems;
+    const size_t total_bytes = static_cast<size_t>(num_layers) * layer_elems * sizeof(bf16);
+    out_bytes.resize(total_bytes);
+    bf16* data_out = reinterpret_cast<bf16*>(out_bytes.data());
+
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(keep, cap - ring0);
+    const int second = keep - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& lk = state.layers[static_cast<size_t>(l)];
+        bf16* dst_k = data_out + static_cast<size_t>(l) * layer_elems;
+        bf16* dst_v = dst_k + static_cast<size_t>(keep) * row_elems;
+        const bf16* src_k = lk.k.data_as<bf16>();
+        const bf16* src_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_d2h_async(dst_k, src_k + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_d2h_async(dst_v, src_v + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_d2h_async(dst_k + static_cast<size_t>(first) * row_elems, src_k,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_d2h_async(dst_v + static_cast<size_t>(first) * row_elems, src_v,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+    out_start_pos = start_pos;
+    out_count = keep;
+    return true;
+}
+
+bool DFlash2DraftModel::ImportPrefixCacheKv(Context& ctx, State& state, int expected_prefix_len,
+                                            int start_pos, int count, const void* bytes, size_t byte_size) {
+    if (!loaded_ || state.gpu_suspended || expected_prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0 ||
+        count <= 0 || count > state.kv_capacity || start_pos < 0 ||
+        start_pos + count != expected_prefix_len || !bytes) {
+        return false;
+    }
+    if (count < expected_prefix_len &&
+        !(cfg_.sliding_window > 0 && count >= cfg_.sliding_window)) {
+        return false;
+    }
+    const int num_layers = static_cast<int>(state.layers.size());
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(count) * row_elems;
+    const size_t expected_bytes = static_cast<size_t>(num_layers) * layer_elems * sizeof(bf16);
+    if (byte_size != expected_bytes) {
+        return false;
+    }
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const bf16* data_in = reinterpret_cast<const bf16*>(bytes);
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(count, cap - ring0);
+    const int second = count - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < num_layers; ++l) {
+        auto& lk = state.layers[static_cast<size_t>(l)];
+        const bf16* src_k = data_in + static_cast<size_t>(l) * layer_elems;
+        const bf16* src_v = src_k + static_cast<size_t>(count) * row_elems;
+        bf16* dst_k = lk.k.data_as<bf16>();
+        bf16* dst_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_h2d_async(dst_k + static_cast<size_t>(ring0) * row_elems, src_k,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_h2d_async(dst_v + static_cast<size_t>(ring0) * row_elems, src_v,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_h2d_async(dst_k, src_k + static_cast<size_t>(first) * row_elems,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_h2d_async(dst_v, src_v + static_cast<size_t>(first) * row_elems,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+
+    state.prefix_len = expected_prefix_len;
+    state.snapshots.clear();
+    state.suspended_kv.clear();
+    state.suspended_start_pos = 0;
+    state.suspended_count = 0;
+    state.lookup_cooldown = 0;
+    state.lookup_full_streak = 0;
+    state.ClearSpecS0();
+    ++state.alloc_gen;
+    return true;
+}
+
 void DFlash2DraftModel::SaveSnapshot(Context& ctx, State& state) {
     if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
         state.layers.size() != layers_.size() || state.kv_capacity <= 0) {

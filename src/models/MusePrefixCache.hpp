@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -42,12 +43,23 @@ public:
         ops::MuseKvqsa13Global::SessionState* kvqsa_state = nullptr;
     };
 
+    struct DraftKvBlob {
+        int start_pos = 0;
+        int count = 0;
+        std::vector<uint8_t> bytes;
+        bool valid() const noexcept { return count > 0 && !bytes.empty(); }
+    };
+
+    using DraftKvRestoreFn = std::function<bool(int restored_end_pos, int start_pos, int count,
+                                                const void* bytes, size_t size)>;
+
     struct Stats {
         uint64_t lookups = 0;
         uint64_t hits = 0;
         uint64_t saved_nodes = 0;
         uint64_t evicted_nodes = 0;
         uint64_t skipped_tokens = 0;
+        uint64_t df2_restores = 0;
         size_t total_bytes = 0;
         size_t node_count = 0;
     };
@@ -60,20 +72,27 @@ public:
 
     bool Enabled() const noexcept { return budget_bytes_ > 0; }
 
+    // Returns true if the 64-token-aligned checkpoint at (end_pos & ~63) is already stored.
+    bool HasCheckpoint(const std::vector<int>& full_tokens, int end_pos) const;
+
     // Saves a checkpoint at save_end = (end_pos & ~63), chaining from the deepest
-    // existing matching 64-token ancestor (or 0 if none).
+    // existing matching 64-token ancestor (or 0 if none). Optionally attaches DFlash-2 KV tail.
     void SaveCheckpoint(const std::vector<int>& full_tokens,
                         int end_pos,
-                        const std::vector<StageKvView>& stages);
+                        const std::vector<StageKvView>& stages,
+                        DraftKvBlob df2_kv);
 
     // Finds the deepest cached checkpoint matching history[0..start_pos) +
     // incoming[0..max_skip), restores missing global KV deltas + sliding ring +
-    // KVQSA state across all stages, and returns skipped incoming token count (>0 on hit).
+    // KVQSA state across all stages, and optionally restores attached DFlash-2 KV tail
+    // via `restore_df2` while holding the cache mutex (zero extra host copy).
     int TryRestore(const std::vector<int>& history,
                    int start_pos,
                    const int* incoming_tokens,
                    int max_skip,
-                   const std::vector<StageKvView>& stages);
+                   const std::vector<StageKvView>& stages,
+                   const DraftKvRestoreFn& restore_df2 = {},
+                   bool* out_df2_restored = nullptr);
 
     void Clear();
     Stats GetStats() const;
@@ -109,6 +128,7 @@ private:
         int end_pos = 0;   // checkpoint length (multiple of 64)
         std::vector<int> tokens_delta; // [start_pos, end_pos)
         std::vector<StageSnapshot> stages;
+        DraftKvBlob df2_kv;
         size_t bytes = 0;
         mutable uint64_t last_used = 0;
         int child_count = 0;

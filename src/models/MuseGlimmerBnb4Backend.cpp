@@ -2300,7 +2300,8 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
         session.CurrentLength() >= aila::muse::MusePrefixCache::kMinSaveTokens &&
         static_cast<int>(session.token_history_.size()) == session.CurrentLength()) {
         const auto views = BuildPrefixCacheViews(session);
-        prefix_cache_->SaveCheckpoint(session.token_history_, session.CurrentLength(), views);
+        prefix_cache_->SaveCheckpoint(session.token_history_, session.CurrentLength(), views,
+                                      aila::muse::MusePrefixCache::DraftKvBlob{});
     }
     return *out_logits;
 }
@@ -3692,14 +3693,39 @@ MuseGlimmerBnb4Backend::BuildPrefixCacheViews(Session& session) const {
     return views;
 }
 
-int MuseGlimmerBnb4Backend::TryRestorePrefixCache(Context& ctx, Session& session,
-                                                   const int* incoming_tokens, int max_skip) {
+bool MuseGlimmerBnb4Backend::HasPrefixCacheCheckpoint(const Session& session) const {
+    if (!prefix_cache_ || !prefix_cache_->Enabled()) return false;
+    const int len = session.CurrentLength();
+    if (static_cast<int>(session.token_history_.size()) != len) return false;
+    return prefix_cache_->HasCheckpoint(session.token_history_, len);
+}
+
+void MuseGlimmerBnb4Backend::SavePrefixCacheCheckpoint(
+    Session& session, aila::muse::MusePrefixCache::DraftKvBlob df2_kv) {
+    if (!prefix_cache_ || !prefix_cache_->Enabled()) return;
+    ValidateSession(session);
+    const int len = session.CurrentLength();
+    if (len < aila::muse::MusePrefixCache::kMinSaveTokens ||
+        static_cast<int>(session.token_history_.size()) != len) {
+        return;
+    }
+    const auto views = BuildPrefixCacheViews(session);
+    prefix_cache_->SaveCheckpoint(session.token_history_, len, views, std::move(df2_kv));
+}
+
+int MuseGlimmerBnb4Backend::TryRestorePrefixCache(
+    Context& ctx, Session& session, const int* incoming_tokens, int max_skip,
+    const aila::muse::MusePrefixCache::DraftKvRestoreFn& restore_df2,
+    bool* out_df2_restored) {
+    if (out_df2_restored) *out_df2_restored = false;
     if (!prefix_cache_ || !prefix_cache_->Enabled() || !incoming_tokens || max_skip < 64) return 0;
     ValidateSession(session);
     const int start_pos = session.CurrentLength();
     if (static_cast<int>(session.token_history_.size()) != start_pos) return 0;
     const auto views = BuildPrefixCacheViews(session);
-    const int skipped = prefix_cache_->TryRestore(session.token_history_, start_pos, incoming_tokens, max_skip, views);
+    bool df2_ok = false;
+    const int skipped = prefix_cache_->TryRestore(
+        session.token_history_, start_pos, incoming_tokens, max_skip, views, restore_df2, &df2_ok);
     if (skipped <= 0) return 0;
     session.advance(skipped);
     session.token_history_.insert(session.token_history_.end(), incoming_tokens, incoming_tokens + skipped);
@@ -3708,9 +3734,10 @@ int MuseGlimmerBnb4Backend::TryRestorePrefixCache(Context& ctx, Session& session
             session.peer_sessions_[p]->advance(skipped);
         }
     }
+    if (out_df2_restored) *out_df2_restored = df2_ok;
     const auto st = prefix_cache_->GetStats();
-    AILA_LOG_INFO("[MuseGlimmer PrefixCache] HIT start=%d skipped=%d -> pos=%d (hits=%llu/%llu used=%.1f MiB nodes=%zu)",
-                  start_pos, skipped, session.CurrentLength(),
+    AILA_LOG_INFO("[MuseGlimmer PrefixCache] HIT start=%d skipped=%d -> pos=%d df2=%d (hits=%llu/%llu used=%.1f MiB nodes=%zu)",
+                  start_pos, skipped, session.CurrentLength(), df2_ok ? 1 : 0,
                   static_cast<unsigned long long>(st.hits),
                   static_cast<unsigned long long>(st.lookups),
                   static_cast<double>(st.total_bytes) / (1024.0 * 1024.0),

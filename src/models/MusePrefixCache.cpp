@@ -115,9 +115,23 @@ void MusePrefixCache::EvictIfNeeded(size_t extra_bytes, uint64_t protect_hash) {
     }
 }
 
+bool MusePrefixCache::HasCheckpoint(const std::vector<int>& full_tokens, int end_pos) const {
+    if (budget_bytes_ == 0 || end_pos < kMinSaveTokens) return false;
+    const int save_end = (end_pos / kBlockTokens) * kBlockTokens;
+    if (save_end < kMinSaveTokens || static_cast<int>(full_tokens.size()) < save_end) return false;
+    uint64_t h = 0;
+    for (int b0 = 0; b0 < save_end; b0 += kBlockTokens) {
+        h = HashBlock(h, full_tokens.data() + b0, kBlockTokens);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = nodes_.find(h);
+    return it != nodes_.end() && it->second->end_pos == save_end;
+}
+
 void MusePrefixCache::SaveCheckpoint(const std::vector<int>& full_tokens,
                                      int end_pos,
-                                     const std::vector<StageKvView>& stages) {
+                                     const std::vector<StageKvView>& stages,
+                                     DraftKvBlob df2_kv) {
     if (budget_bytes_ == 0 || end_pos < kMinSaveTokens) return;
     const int save_end = (end_pos / kBlockTokens) * kBlockTokens;
     if (save_end < kMinSaveTokens || static_cast<int>(full_tokens.size()) < save_end) return;
@@ -272,6 +286,10 @@ void MusePrefixCache::SaveCheckpoint(const std::vector<int>& full_tokens,
     }
     (void)need_sync_any;
 
+    if (df2_kv.valid() && df2_kv.start_pos + df2_kv.count == save_end) {
+        node_bytes += df2_kv.bytes.size();
+        node->df2_kv = std::move(df2_kv);
+    }
     if (node_bytes > budget_bytes_) return;
     node->bytes = node_bytes;
 
@@ -294,7 +312,10 @@ int MusePrefixCache::TryRestore(const std::vector<int>& history,
                                 int start_pos,
                                 const int* incoming_tokens,
                                 int max_skip,
-                                const std::vector<StageKvView>& stages) {
+                                const std::vector<StageKvView>& stages,
+                                const DraftKvRestoreFn& restore_df2,
+                                bool* out_df2_restored) {
+    if (out_df2_restored) *out_df2_restored = false;
     if (budget_bytes_ == 0 || max_skip < kBlockTokens) return 0;
     const int total_avail = start_pos + max_skip;
     const int aligned_end = (total_avail / kBlockTokens) * kBlockTokens;
@@ -452,6 +473,16 @@ int MusePrefixCache::TryRestore(const std::vector<int>& history,
         }
         if (stage_used_queue) {
             sv.ctx->queue().wait();
+        }
+    }
+
+    if (restore_df2 && best->df2_kv.valid() &&
+        best->df2_kv.start_pos + best->df2_kv.count == best->end_pos) {
+        const bool ok = restore_df2(best->end_pos, best->df2_kv.start_pos, best->df2_kv.count,
+                                    best->df2_kv.bytes.data(), best->df2_kv.bytes.size());
+        if (ok) {
+            ++stats_.df2_restores;
+            if (out_df2_restored) *out_df2_restored = true;
         }
     }
 

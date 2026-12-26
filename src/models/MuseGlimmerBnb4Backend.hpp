@@ -308,7 +308,14 @@ public:
         return true;
     }
     bool PrefixCacheEnabled() const noexcept { return prefix_cache_ && prefix_cache_->Enabled(); }
-    int TryRestorePrefixCache(Context& ctx, Session& session, const int* incoming_tokens, int max_skip);
+    bool HasPrefixCacheCheckpoint(const Session& session) const;
+    void SavePrefixCacheCheckpoint(Session& session, aila::muse::MusePrefixCache::DraftKvBlob df2_kv);
+    int TryRestorePrefixCache(Context& ctx, Session& session, const int* incoming_tokens, int max_skip,
+                              const aila::muse::MusePrefixCache::DraftKvRestoreFn& restore_df2 = {},
+                              bool* out_df2_restored = nullptr);
+    const std::vector<int>& SessionTokenHistory(const Session& session) const noexcept {
+        return session.token_history_;
+    }
 
     // Default session for the legacy single-session API (EngineGeneration
     // DFlash 2 path and diagnostics); created lazily and owned by the backend.

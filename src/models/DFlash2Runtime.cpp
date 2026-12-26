@@ -3443,6 +3443,28 @@ bool DFlash2Runtime::ImportPdDraftState(
     return draft_.ImportPdDraftState(ctx_ ? *ctx_ : ctx, state, src, size, expectedTargetLength);
 }
 
+bool DFlash2Runtime::ExportPrefixCacheKv(Context& ctx, const DFlash2DraftModel::State& state,
+                                         int target_end_pos, int& out_start_pos, int& out_count,
+                                         std::vector<uint8_t>& out_bytes) {
+    SyncPendingL0();
+    return draft_.ExportPrefixCacheKv(ctx_ ? *ctx_ : ctx, state, target_end_pos,
+                                      out_start_pos, out_count, out_bytes);
+}
+
+bool DFlash2Runtime::ImportPrefixCacheKv(Context& ctx, DFlash2DraftModel::State& state,
+                                         int expected_prefix_len, int start_pos, int count,
+                                         const void* bytes, size_t byte_size) {
+    SyncPendingL0();
+    if (state.spec_s0_valid && muse_head_target_ && muse_head_target_->PipelineTransport()) {
+        muse_head_target_->PipelineTransport()->DiscardSlot(0, state.spec_s0_slot);
+    }
+    state.ClearSpecS0();
+    state.lookup_full_streak = 0;
+    for (auto& st : q4_stages_) st->sycl_queue_idle = false;
+    return draft_.ImportPrefixCacheKv(ctx_ ? *ctx_ : ctx, state, expected_prefix_len,
+                                      start_pos, count, bytes, byte_size);
+}
+
 void DFlash2Runtime::BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count) {
     if (!IsReady() || count <= 0) return;
     SyncPendingL0();

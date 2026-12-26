@@ -257,6 +257,11 @@ public:
     size_t EstimatePdDraftBytes(const State& state) const;
     size_t ExportPdDraftState(Context& ctx, State& state, void* dst, size_t capacity);
     bool ImportPdDraftState(Context& ctx, State& state, const void* src, size_t size, int expectedTargetLength);
+    // C11-2b: Prefix-cache exact-aligned KV tail export/import (capped to sliding_window, no redundant SaveSnapshot).
+    bool ExportPrefixCacheKv(Context& ctx, const State& state, int target_end_pos,
+                             int& out_start_pos, int& out_count, std::vector<uint8_t>& out_bytes);
+    bool ImportPrefixCacheKv(Context& ctx, State& state, int expected_prefix_len,
+                             int start_pos, int count, const void* bytes, size_t byte_size);
 
 private:
     struct Nf4LinearWeight {

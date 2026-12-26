@@ -239,6 +239,11 @@ public:
     size_t EstimatePdDraftBytes(const DFlash2DraftModel::State& state) const;
     size_t ExportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, void* dst, size_t capacity);
     bool ImportPdDraftState(Context& ctx, DFlash2DraftModel::State& state, const void* src, size_t size, int expectedTargetLength);
+    // C11-2b: Prefix-cache aligned KV tail export/import (no redundant SaveSnapshot).
+    bool ExportPrefixCacheKv(Context& ctx, const DFlash2DraftModel::State& state, int target_end_pos,
+                             int& out_start_pos, int& out_count, std::vector<uint8_t>& out_bytes);
+    bool ImportPrefixCacheKv(Context& ctx, DFlash2DraftModel::State& state, int expected_prefix_len,
+                             int start_pos, int count, const void* bytes, size_t byte_size);
 
     // --- Overlapped PP=2 Speculative Ping-Pong hooks (Qwen4Exp) ---
     void DraftQwen4ExpSpecPingPong(Qwen4ExpBnb4Backend& target,

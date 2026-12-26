@@ -1185,8 +1185,9 @@ private:
         try {
             EnsureGpuResidentAndEvictIdlePeersLocked();
             LogSessionBoundary(context, "pre", static_cast<int>(tokenIds.size()), prefillRemaining, -1);
-            // C11-2: Host-RAM chained 64-token-block Radix Prefix Cache for Muse Glimmer 1.5.
+            // C11-2 / C11-2b: Host-RAM chained 64-token-block Radix Prefix Cache (+ DFlash-2 KV tail).
             int prefixSkipped = 0;
+            bool museSavePrefixCkpt = false;
             if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                 if (ModelBackend().PrefixCacheEnabled() && tokenIds.size() >= 64 &&
                     !captureLogits && !(sampling && sampling->legacyPrefillLogits)) {
@@ -1194,10 +1195,25 @@ private:
                         ? static_cast<int>(tokenIds.size())
                         : static_cast<int>(tokenIds.size()) - 1;
                     if (maxSkip >= 64) {
+                        aila::muse::MusePrefixCache::DraftKvRestoreFn restoreDf2;
+                        if (model->dflash2 && dflash2State) {
+                            restoreDf2 = [&](int endPos, int startPos, int count,
+                                             const void* bytes, size_t size) -> bool {
+                                return model->dflash2->ImportPrefixCacheKv(
+                                    context, *dflash2State, endPos, startPos, count, bytes, size);
+                            };
+                        }
+                        bool df2Restored = false;
                         prefixSkipped = ModelBackend().TryRestorePrefixCache(
-                            context, *cache, tokenIds.data(), maxSkip);
+                            context, *cache, tokenIds.data(), maxSkip, restoreDf2, &df2Restored);
                         if (prefixSkipped > 0) {
-                            dflash2Valid = false;
+                            if (df2Restored && model->dflash2 && dflash2State) {
+                                const auto& hist = ModelBackend().SessionTokenHistory(*cache);
+                                dflash2State->lookup_tokens.assign(hist.begin(), hist.end());
+                                dflash2Valid = true;
+                            } else {
+                                dflash2Valid = false;
+                            }
                         }
                         if (prefixSkipped == static_cast<int>(tokenIds.size()) &&
                             prefillRemaining > 0 && !sampling) {
@@ -1207,6 +1223,8 @@ private:
                         }
                     }
                 }
+                museSavePrefixCkpt = ModelBackend().PrefixCacheEnabled() &&
+                    (tokenIds.size() >= 2 || prefixSkipped > 0);
             }
             const int* activeTokenData = tokenIds.data() + prefixSkipped;
             const size_t activeTokenCount = tokenIds.size() - static_cast<size_t>(prefixSkipped);
@@ -1254,7 +1272,7 @@ private:
                     const bool contiguous = (dflash2StartPos == 0) ||
                         (dflash2Valid && dflash2State->prefix_len == dflash2StartPos);
                     if (!visionActive && contiguous && !(sampling && sampling->legacyPrefillLogits)) {
-                        model->dflash2->BeginAuxCapture(context, ModelBackend(), static_cast<int>(tokenIds.size()));
+                        model->dflash2->BeginAuxCapture(context, ModelBackend(), static_cast<int>(activeTokenCount));
                         dflash2Guard.rt = model->dflash2.get();
                         dflash2Guard.b = &ModelBackend();
                         dflash2Captured = true;
@@ -1333,12 +1351,12 @@ private:
                         const bool skipD2D =
                             (activeTokenCount == 1 && sampling != nullptr &&
                              !sampling->config.do_sample && !hasBannedTokens && !captureLogits);
-                        const bool savePrefixCkpt = (tokenIds.size() >= 2 || prefixSkipped > 0);
+                        // C11-2b: Save checkpoint after CommitAuxCapture so DFlash-2 KV tail is included.
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
                             static_cast<int>(activeTokenCount),
                             activeTokenData, skipD2D, /*keep_logits_on_tail_stage=*/false,
-                            savePrefixCkpt);
+                            /*save_prefix_checkpoint=*/false);
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
@@ -1356,8 +1374,8 @@ private:
                 if (dflash2Captured) {
                     if (dflash2StartPos == 0) dflash2State->Reset();
                     model->dflash2->CommitAuxCapture(context, *dflash2State, dflash2StartPos,
-                                                     static_cast<int>(tokenIds.size()));
-                    dflash2State->RecordTokens(dflash2StartPos, tokenIds.data(), static_cast<int>(tokenIds.size()));
+                                                     static_cast<int>(activeTokenCount));
+                    dflash2State->RecordTokens(dflash2StartPos, activeTokenData, static_cast<int>(activeTokenCount));
                     dflash2Valid = true;
                     if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
                         if (cache->HasSnapshotAt(dflash2State->prefix_len)) {
@@ -1366,6 +1384,21 @@ private:
                     }
                 } else {
                     dflash2Valid = false;
+                }
+            }
+            if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                if (museSavePrefixCkpt && !ModelBackend().HasPrefixCacheCheckpoint(*cache)) {
+                    aila::muse::MusePrefixCache::DraftKvBlob df2Blob;
+                    const int alignedEnd = (cache->CurrentLength() / aila::muse::MusePrefixCache::kBlockTokens) *
+                                           aila::muse::MusePrefixCache::kBlockTokens;
+                    if (alignedEnd >= aila::muse::MusePrefixCache::kMinSaveTokens &&
+                        model->dflash2 && dflash2State && dflash2Valid &&
+                        dflash2State->prefix_len >= alignedEnd) {
+                        model->dflash2->ExportPrefixCacheKv(
+                            context, *dflash2State, alignedEnd,
+                            df2Blob.start_pos, df2Blob.count, df2Blob.bytes);
+                    }
+                    ModelBackend().SavePrefixCacheCheckpoint(*cache, std::move(df2Blob));
                 }
             }
             if (model->mtp) {
