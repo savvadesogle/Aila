@@ -110,11 +110,28 @@ public:
         // lookup_tokens[i] mirrors KV position i (0 <= i < prefix_len).
         std::vector<int32_t> lookup_tokens;
         int lookup_cooldown = 0;
+        // C10-2: Single-slot speculative Stage 0 prefetch on confident Prompt Lookup streaks.
+        int lookup_full_streak = 0;
+        bool spec_s0_valid = false;
+        int spec_s0_start_pos = 0;
+        int spec_s0_match_pos = -1;
+        uint32_t spec_s0_slot = 0;
+        std::vector<int32_t> spec_s0_ids;
+
+        void ClearSpecS0() noexcept {
+            spec_s0_valid = false;
+            spec_s0_start_pos = 0;
+            spec_s0_match_pos = -1;
+            spec_s0_slot = 0;
+            spec_s0_ids.clear();
+        }
 
         void Reset() noexcept {
             prefix_len = 0;
             lookup_tokens.clear();
             lookup_cooldown = 0;
+            lookup_full_streak = 0;
+            ClearSpecS0();
         }
         void TruncateTokens(int new_len) noexcept {
             if (new_len < 0) new_len = 0;
@@ -122,6 +139,8 @@ public:
                 lookup_tokens.resize(static_cast<size_t>(new_len));
             }
             lookup_cooldown = 0;
+            lookup_full_streak = 0;
+            ClearSpecS0();
         }
         void RecordTokens(int start_pos, const int32_t* toks, int count) {
             if (!toks || count <= 0 || start_pos < 0) return;

@@ -400,7 +400,11 @@ public:
         // this backend is still unpublished during construction). This is
         // private host metadata: querying an idle session must not wait on a
         // different session's GPU step while Scheduler::Submit admits it.
-        return cache->CurrentLength();
+        if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            return cache->PipelineTailLength();
+        } else {
+            return cache->CurrentLength();
+        }
     }
     int Capacity() const override { return model->options.maxSequenceLength; }
     int VocabSize() const override { return model->vocabSize; }
@@ -457,7 +461,12 @@ public:
                         throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
                     }
                 }
-                const int curLen = cache->CurrentLength();
+                int curLen = 0;
+                if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                    curLen = cache->PipelineTailLength();
+                } else {
+                    curLen = cache->CurrentLength();
+                }
                 const int cap = model->options.maxSequenceLength;
                 const int blockSize = model->dflash2->Config().block_size;
                 if (!dflash2State || !dflash2Valid || dflash2State->prefix_len != curLen ||
@@ -506,7 +515,11 @@ public:
                         r.extraBonusCount = 0;
                     }
                     r.consumedInputs = m;
-                    r.cacheLength = cache->CurrentLength();
+                    if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        r.cacheLength = cache->PipelineTailLength();
+                    } else {
+                        r.cacheLength = cache->CurrentLength();
+                    }
                     return r;
                 } catch (const std::exception& error) {
                     device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
@@ -626,7 +639,12 @@ public:
             try {
                 EnsureGpuResidentAndEvictIdlePeersLocked();
                 size_t written = ModelBackend().ExportSessionState(device.context, *cache, dst, capacity);
-                const int curLen = cache->CurrentLength();
+                int curLen = 0;
+                if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                    curLen = cache->PipelineTailLength();
+                } else {
+                    curLen = cache->CurrentLength();
+                }
                 if (curLen > 0 && dst && written < capacity) {
                     uint8_t* tailDst = static_cast<uint8_t*>(dst) + written;
                     const size_t tailCap = capacity - written;

@@ -1391,9 +1391,9 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const int B = cfg.block_size;
     const int H = cfg.hidden_size;
     const int V = cfg.vocab_size;
-    const int start_pos = session.CurrentLength();
-    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
     const bool is_pp = (muse_stages_.size() > 1);
+    const int start_pos = is_pp ? session.PipelineTailLength() : session.CurrentLength();
+    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
     Context& dctx = ctx_ ? *ctx_ : ctx;
     MuseGlimmerBnb4Backend& lm_target = (is_pp && muse_tail_target_) ? *muse_tail_target_ : target;
     int32_t* head_ids_ptr = is_pp ? muse_head_ids_dev_.data_as<int32_t>() : block_ids_dev_.data_as<int32_t>();
@@ -1404,12 +1404,51 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         ? sampling->banned_tokens : nullptr;
     const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
 
+    // C10-2: Consume a prefetched speculative Stage 0 block (if valid & matching anchor)
+    // when in a confident 15/15 Prompt Lookup streak on PP=2 greedy decode.
+    static const int s_lookup_spec_s0 =
+        aila::env::read_int_raw("AILA_MUSE_LOOKUP_SPEC_S0", 1);
+    bool consumed_spec_s0 = false;
+    uint32_t cur_spec_slot = 0u;
+    int lookup_best_pos = -1;
+    if (state.spec_s0_valid) {
+        const bool can_consume =
+            s_lookup_spec_s0 > 0 && is_pp && muse_stages_.size() == 2 &&
+            !do_sample && !banned && !force_reject_all_ &&
+            state.spec_s0_start_pos == start_pos &&
+            static_cast<int>(state.spec_s0_ids.size()) == B &&
+            state.spec_s0_ids[0] == anchor_token;
+        if (can_consume) {
+            consumed_spec_s0 = true;
+            cur_spec_slot = state.spec_s0_slot;
+            lookup_best_pos = state.spec_s0_match_pos;
+        } else {
+            // Discard the unconsumed Stage 0 prefetch slot and rewind Stage 0 cursor to Stage 1.
+            if (is_pp && muse_stages_.size() == 2) {
+                if (target.PipelineTransport()) {
+                    target.PipelineTransport()->DiscardSlot(0, state.spec_s0_slot);
+                }
+                (void)target.TruncateLocalStage(session, start_pos);
+            }
+            state.lookup_full_streak = 0;
+        }
+        state.ClearSpecS0();
+    }
+
     std::vector<int32_t> proposals;
     std::vector<float> draft_margins;
     DFlash2DraftDist draft_dist{};
     bool used_l0_draft = false;
     bool used_prompt_lookup = false;
     Clock::time_point t1 = t0, t2 = t0, t3 = t0, t4 = t0;
+
+    if (consumed_spec_s0) {
+        proposals.assign(state.lookup_tokens.begin() + (lookup_best_pos + 1),
+                         state.lookup_tokens.begin() + (lookup_best_pos + B));
+        used_prompt_lookup = true;
+        used_l0_draft = true;
+        t1 = Clock::now(); t2 = t1; t3 = t1; t4 = t1;
+    }
 
     // C1l: Zero-VRAM Prompt Lookup inside DFlash-2 (greedy only).
     // When the recent suffix matches an earlier occurrence in the last 4096 tokens,
@@ -1422,7 +1461,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MAX_NGRAM", 8), s_muse_lookup_min_ngram, 32);
     static const int s_muse_lookup_window =
         std::max(64, aila::env::read_int_raw("AILA_MUSE_LOOKUP_WINDOW", 4096));
-    if (s_muse_prompt_lookup > 0 && !do_sample && B >= 5 && max_emit_tokens >= 2 &&
+    if (!used_prompt_lookup && s_muse_prompt_lookup > 0 && !do_sample && B >= 5 && max_emit_tokens >= 2 &&
         state.lookup_tokens.size() >= static_cast<size_t>(s_muse_lookup_min_ngram) &&
         start_pos > 0 && static_cast<size_t>(start_pos) <= state.lookup_tokens.size()) {
         if (state.lookup_cooldown > 0) {
@@ -1462,6 +1501,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
                     }
                     used_prompt_lookup = true;
                     used_l0_draft = true;
+                    lookup_best_pos = best_pos;
                     t1 = Clock::now();
                     t2 = t1;
                     t3 = t1;
@@ -1614,6 +1654,111 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     for (int j = 0; j < verify_rows - 1; ++j) {
         verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
     }
+
+    // C10-2 fast path: when in a confident 15/15 Prompt Lookup streak on PP=2 greedy,
+    // overlap Stage 1 verify(cur_slot) on GPU 1 with speculative Stage 0(1-cur_slot)
+    // for the next verbatim B-token block on GPU 0.
+    const bool allow_spec_s0_path =
+        s_lookup_spec_s0 > 0 && is_pp && muse_stages_.size() == 2 &&
+        used_prompt_lookup && !do_sample && !banned && !force_reject_all_ &&
+        verify_rows == B;
+    if (allow_spec_s0_path) {
+        DFlash2SpecSessionCtx cur_ctx{};
+        cur_ctx.muse_session = &session;
+        cur_ctx.state = &state;
+        cur_ctx.anchor_token = anchor_token;
+        cur_ctx.verify_ids = verify_ids_host;
+        cur_ctx.used_prompt_lookup = true;
+        cur_ctx.has_draft = true;
+
+        if (!consumed_spec_s0) {
+            cur_spec_slot = 0u;
+            RunMuseSpecStage0(ctx, target, cur_ctx, B, cur_spec_slot, nullptr);
+        }
+
+        const int next_match_pos = lookup_best_pos + B;
+        const bool can_prefetch_next =
+            state.lookup_full_streak >= 1 &&
+            lookup_best_pos >= 0 &&
+            next_match_pos + B <= start_pos &&
+            start_pos + 2 * B <= session.Capacity() &&
+            max_emit_tokens >= B;
+
+        DFlash2PendingStage0Rollback out_rb{};
+        if (can_prefetch_next) {
+            const uint32_t next_slot = 1u - cur_spec_slot;
+            DFlash2SpecSessionCtx next_ctx{};
+            next_ctx.muse_session = &session;
+            next_ctx.state = &state;
+            next_ctx.verify_ids.assign(
+                state.lookup_tokens.begin() + next_match_pos,
+                state.lookup_tokens.begin() + next_match_pos + B);
+            next_ctx.anchor_token = next_ctx.verify_ids[0];
+            next_ctx.used_prompt_lookup = true;
+            next_ctx.has_draft = true;
+
+            target.SubmitPipelineTailTask([&]() {
+                res = RunMuseSpecStageTailAndDraft(
+                    target, cur_ctx, B, cur_spec_slot, max_emit_tokens,
+                    is_eos, nullptr, out_rb, /*draft_next_if_continuing=*/false, nullptr);
+            });
+            std::exception_ptr s0_err;
+            try {
+                RunMuseSpecStage0(ctx, target, next_ctx, B, next_slot, nullptr);
+            } catch (...) {
+                s0_err = std::current_exception();
+            }
+            std::exception_ptr tail_err = target.WaitPipelineTailTask();
+            if (tail_err && !s0_err && target.PipelineTransport()) {
+                target.PipelineTransport()->DiscardSlot(0, next_slot);
+            }
+            if (s0_err) std::rethrow_exception(s0_err);
+            if (tail_err) std::rethrow_exception(tail_err);
+
+            const bool hit =
+                (res.commit_len == B) && !res.stopped_eos &&
+                !res.emitted_tokens.empty() && res.emitted_tokens.back() == next_ctx.verify_ids[0];
+            if (hit) {
+                state.lookup_full_streak += 1;
+                state.spec_s0_valid = true;
+                state.spec_s0_start_pos = start_pos + B;
+                state.spec_s0_match_pos = next_match_pos;
+                state.spec_s0_slot = next_slot;
+                state.spec_s0_ids = std::move(next_ctx.verify_ids);
+            } else {
+                // Release the unconsumed speculative Stage 0 slot and rewind Stage 0 to Stage 1.
+                if (target.PipelineTransport()) {
+                    target.PipelineTransport()->DiscardSlot(0, next_slot);
+                }
+                (void)target.TruncateLocalStage(session, start_pos + res.commit_len);
+                state.lookup_full_streak = 0;
+                state.ClearSpecS0();
+            }
+        } else {
+            res = RunMuseSpecStageTailAndDraft(
+                target, cur_ctx, B, cur_spec_slot, max_emit_tokens,
+                is_eos, nullptr, out_rb, /*draft_next_if_continuing=*/false, nullptr);
+            if (out_rb.valid) {
+                FlushMuseSpecStage0Rollback(target, out_rb);
+            }
+            if (res.accept_len == B - 1 && res.commit_len == B && !res.stopped_eos) {
+                state.lookup_full_streak += 1;
+            } else {
+                state.lookup_full_streak = 0;
+            }
+        }
+        const auto t_spec_end = Clock::now();
+        stats_.draft_embed_ms += elapsed_ms(t0, t1);
+        stats_.verify_ms += elapsed_ms(t4, t_spec_end);
+        static const bool s_log_spec = aila::env::read_flag("AILA_DFLASH2_LOG_STATS", false);
+        if (s_log_spec) {
+            AILA_LOG_INFO("[DFlash2 SpecS0] step=%d pos=%d consumed=%d prefetched=%d accept=%d/%d streak=%d",
+                          stats_.verify_steps, start_pos, consumed_spec_s0 ? 1 : 0,
+                          state.spec_s0_valid ? 1 : 0, res.accept_len, B - 1, state.lookup_full_streak);
+        }
+        return res;
+    }
+
     ctx.memcpy_h2d(head_ids_ptr, verify_ids_host.data(), static_cast<size_t>(verify_rows) * sizeof(int32_t));
 
     Tensor* verify_logits = nullptr;
@@ -1682,6 +1827,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         if (used_prompt_lookup && res.accept_len < 3) {
             state.lookup_cooldown = 2;
         }
+        state.lookup_full_streak = (used_prompt_lookup && res.accept_len == B - 1) ? 1 : 0;
     }
     const auto t8 = Clock::now();
     static const bool s_log_lookup = aila::env::read_flag("AILA_DFLASH2_LOG_STATS", false);
@@ -3261,6 +3407,11 @@ void DFlash2Runtime::SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state)
 
 bool DFlash2Runtime::RestoreSnapshot(Context& ctx, DFlash2DraftModel::State& state, int target_len, bool was_valid) {
     SyncPendingL0();
+    if (state.spec_s0_valid && muse_head_target_ && muse_head_target_->PipelineTransport()) {
+        muse_head_target_->PipelineTransport()->DiscardSlot(0, state.spec_s0_slot);
+    }
+    state.ClearSpecS0();
+    state.lookup_full_streak = 0;
     for (auto& st : q4_stages_) st->sycl_queue_idle = false;
     return draft_.RestoreSnapshot(ctx_ ? *ctx_ : ctx, state, target_len, was_valid);
 }

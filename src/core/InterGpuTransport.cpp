@@ -64,6 +64,24 @@ public:
         }
     }
 
+    void DiscardSlot(int boundary_idx, uint32_t slot_id) noexcept override {
+        if (boundary_idx < 0 || boundary_idx >= static_cast<int>(boundaries_.size())) return;
+        if (slot_id >= kNumSlots) return;
+        auto& slot = boundaries_[static_cast<size_t>(boundary_idx)]->slots[slot_id];
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(slot.mu);
+            if (slot.state == SlotState::Ready) {
+                slot.state = SlotState::Empty;
+                slot.meta = {};
+                changed = true;
+            }
+        }
+        if (changed) {
+            slot.cv.notify_all();
+        }
+    }
+
     void Send(int boundary_idx, uint32_t slot_id,
               Context& src_ctx,
               const void* src_hidden_dev, size_t hidden_bytes,
