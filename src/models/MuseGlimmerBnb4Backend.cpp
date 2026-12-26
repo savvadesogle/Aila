@@ -2435,6 +2435,13 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         if (count < 1024) micro_chunk = 0;
         else if (count <= 3072) micro_chunk = 512;
         else micro_chunk = 768;
+        // Balanced uniform micro-chunks (xe-serve PR #493): avoid a tiny tail wave in oneDNN.
+        static const bool s_even_chunk = aila::env::read_flag("AILA_MUSE_PP_EVEN_CHUNK", true);
+        if (s_even_chunk && micro_chunk > 0 && count > micro_chunk) {
+            const int n_chunks = (count + micro_chunk - 1) / micro_chunk;
+            const int even = (((count + n_chunks - 1) / n_chunks) + 63) & ~63;
+            micro_chunk = std::min(micro_chunk, std::max(64, even));
+        }
     }
     // Head only: there is no follower to overlap with.
     if (pp_peers_.empty()) micro_chunk = 0;
@@ -2593,6 +2600,80 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
     return logitsView_;
 }
 
+static void quant_bf16_to_wire_i8(Context& ctx, const bf16* src, int8_t* dst,
+                                  float* scales, int rows, int H) {
+    // Domain I streaming kernel: 1 WG (256 threads, SG=16) per row, vec8 loads/stores.
+    constexpr int kWg = 256;
+    const int h8 = H / 8;
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int r = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const auto* row_in = reinterpret_cast<const sycl::vec<bf16, 8>*>(src + static_cast<size_t>(r) * H);
+                auto* row_out = reinterpret_cast<sycl::vec<int8_t, 8>*>(dst + static_cast<size_t>(r) * H);
+                float local_max = 0.0f;
+                for (int v = lid; v < h8; v += kWg) {
+                    const auto x = row_in[v];
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        local_max = sycl::fmax(local_max, sycl::fabs(static_cast<float>(x[k])));
+                    }
+                }
+                const float rmax = sycl::reduce_over_group(it.get_group(), local_max, sycl::maximum<float>());
+                const float sc = (rmax > 1e-8f) ? (rmax / 127.0f) : (1.0f / 127.0f);
+                const float inv_sc = 1.0f / sc;
+                if (lid == 0) scales[r] = sc;
+                for (int v = lid; v < h8; v += kWg) {
+                    const auto x = row_in[v];
+                    sycl::vec<int8_t, 8> q;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float f = sycl::fmin(sycl::fmax(static_cast<float>(x[k]) * inv_sc, -127.0f), 127.0f);
+                        q[k] = static_cast<int8_t>(sycl::rint(f));
+                    }
+                    row_out[v] = q;
+                }
+            });
+    });
+}
+
+static void dequant_wire_i8_to_bf16(Context& ctx, const int8_t* src, const float* scales,
+                                    bf16* dst, int rows, int H) {
+    constexpr int kWg = 256;
+    const int h8 = H / 8;
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int r = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const float sc = scales[r];
+                const auto* row_in = reinterpret_cast<const sycl::vec<int8_t, 8>*>(src + static_cast<size_t>(r) * H);
+                auto* row_out = reinterpret_cast<sycl::vec<bf16, 8>*>(dst + static_cast<size_t>(r) * H);
+                for (int v = lid; v < h8; v += kWg) {
+                    const auto q = row_in[v];
+                    sycl::vec<bf16, 8> y;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        y[k] = static_cast<bf16>(static_cast<float>(q[k]) * sc);
+                    }
+                    row_out[v] = y;
+                }
+            });
+    });
+}
+
+void MuseGlimmerBnb4Backend::ensure_wire_i8_buffers(Context& ctx, int rows) {
+    if (rows <= wire_cap_) return;
+    ctx.synchronize();
+    const int cap = std::max(rows, 512);
+    wire_i8_ = Tensor::allocate(ctx, {cap, static_cast<int64_t>(hidden_size_)}, aila::DType::s8);
+    wire_scale_ = Tensor::allocate(ctx, {cap}, aila::DType::f32);
+    wire_cap_ = cap;
+}
+
 // Double-buffered micro-chunk prefill: stage 0 on the caller thread overlaps
 // chunk c+1 with follower stages consuming chunk c (two transport slots).
 Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
@@ -2601,16 +2682,20 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
     const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
-    AILA_LOG_INFO("[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d",
-                  count, micro_chunk, num_chunks);
+    static const bool s_wire_i8 = aila::env::read_flag("AILA_MUSE_WIRE_I8", false);
+    const bool use_wire_i8 = s_wire_i8 && (hidden_size_ % 8 == 0);
+    AILA_LOG_INFO("[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d wire_i8=%d",
+                  count, micro_chunk, num_chunks, use_wire_i8 ? 1 : 0);
     const int base_start = session.CurrentLength();
     const int H = hidden_size_;
     // `micro_chunk` rows must fit the boundary buffers, while the per-row layer
     // scratch stays capped at the internal prefill chunk size.
     const int scratch_rows = std::min(micro_chunk, prefill_row_chunk_cap());
     ensure_runtime_buffers(ctx, micro_chunk, scratch_rows);
+    if (use_wire_i8) ensure_wire_i8_buffers(ctx, micro_chunk);
     for (auto& peer : pp_peers_) {
         peer.backend->ensure_runtime_buffers(*peer.ctx, micro_chunk, scratch_rows);
+        if (use_wire_i8) peer.backend->ensure_wire_i8_buffers(*peer.ctx, micro_chunk);
     }
     // Validate every follower before any stage writes a row.
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
@@ -2627,7 +2712,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
         auto* peer_sess = session.peer_sessions_[p].get();
         pp_peers_[p].worker->Submit([this, p, peer_sess, num_chunks, count, micro_chunk,
-                                     base_start, H]() {
+                                     base_start, H, use_wire_i8]() {
             auto& st = pp_peers_[p];
             try {
                 for (int c = 0; c < num_chunks; ++c) {
@@ -2637,12 +2722,24 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                     const std::size_t hidden_bytes =
                         static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
                     st.backend->mark_sycl_dirty();
-                    (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
-                                              st.backend->StageHiddenData(), hidden_bytes,
-                                              nullptr, 0);
+                    if (use_wire_i8) {
+                        const std::size_t i8_bytes = static_cast<std::size_t>(chunk_len) * H;
+                        const std::size_t sc_bytes = static_cast<std::size_t>(chunk_len) * sizeof(float);
+                        (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
+                                                  st.backend->StageWireI8Data(), i8_bytes,
+                                                  st.backend->StageWireScaleData(), sc_bytes);
+                        dequant_wire_i8_to_bf16(
+                            *st.ctx,
+                            static_cast<const int8_t*>(st.backend->StageWireI8Data()),
+                            static_cast<const float*>(st.backend->StageWireScaleData()),
+                            static_cast<bf16*>(st.backend->StageHiddenData()),
+                            chunk_len, H);
+                    } else {
+                        (void)pp_transport_->Recv(static_cast<int>(p), slot, *st.ctx,
+                                                  st.backend->StageHiddenData(), hidden_bytes,
+                                                  nullptr, 0);
+                    }
                     const bool last_chunk = (c == num_chunks - 1);
-                    // The follower's KV length is committed by the head once
-                    // every chunk of every stage succeeded.
                     const int saved_aux_off = st.backend->dflash2_capture_.aux_row_offset;
                     st.backend->dflash2_capture_.aux_row_offset = saved_aux_off + offset;
                     try {
@@ -2664,12 +2761,28 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                         aila::multigpu::TransferMeta meta{};
                         meta.rows = chunk_len;
                         meta.start_pos = base_start + offset;
-                        meta.hidden_bytes = hidden_bytes;
                         meta.sequence_id = static_cast<uint64_t>(base_start + offset);
                         st.backend->mark_sycl_dirty();
-                        pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
-                                            st.backend->StageHiddenData(), hidden_bytes,
-                                            nullptr, 0, meta);
+                        if (use_wire_i8) {
+                            const std::size_t i8_bytes = static_cast<std::size_t>(chunk_len) * H;
+                            const std::size_t sc_bytes = static_cast<std::size_t>(chunk_len) * sizeof(float);
+                            meta.hidden_bytes = i8_bytes;
+                            meta.aux_bytes = sc_bytes;
+                            quant_bf16_to_wire_i8(
+                                *st.ctx,
+                                static_cast<const bf16*>(st.backend->StageHiddenData()),
+                                static_cast<int8_t*>(st.backend->StageWireI8Data()),
+                                static_cast<float*>(st.backend->StageWireScaleData()),
+                                chunk_len, H);
+                            pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
+                                                st.backend->StageWireI8Data(), i8_bytes,
+                                                st.backend->StageWireScaleData(), sc_bytes, meta);
+                        } else {
+                            meta.hidden_bytes = hidden_bytes;
+                            pp_transport_->Send(static_cast<int>(p + 1), slot, *st.ctx,
+                                                st.backend->StageHiddenData(), hidden_bytes,
+                                                nullptr, 0, meta);
+                        }
                     }
                 }
             } catch (...) {
@@ -2703,11 +2816,25 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
             aila::multigpu::TransferMeta meta{};
             meta.rows = chunk_len;
             meta.start_pos = base_start + offset;
-            meta.hidden_bytes = hidden_bytes;
             meta.sequence_id = static_cast<uint64_t>(base_start + offset);
             mark_sycl_dirty();
-            pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
-                                nullptr, 0, meta);
+            if (use_wire_i8) {
+                const std::size_t i8_bytes = static_cast<std::size_t>(chunk_len) * H;
+                const std::size_t sc_bytes = static_cast<std::size_t>(chunk_len) * sizeof(float);
+                meta.hidden_bytes = i8_bytes;
+                meta.aux_bytes = sc_bytes;
+                quant_bf16_to_wire_i8(
+                    ctx, buf_.hidden.data_as<bf16>(),
+                    static_cast<int8_t*>(wire_i8_.data()),
+                    static_cast<float*>(wire_scale_.data()),
+                    chunk_len, H);
+                pp_transport_->Send(0, slot, ctx, wire_i8_.data(), i8_bytes,
+                                    wire_scale_.data(), sc_bytes, meta);
+            } else {
+                meta.hidden_bytes = hidden_bytes;
+                pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
+                                    nullptr, 0, meta);
+            }
         }
     } catch (...) {
         first_error = std::current_exception();

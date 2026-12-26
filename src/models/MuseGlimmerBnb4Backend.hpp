@@ -271,6 +271,9 @@ public:
     // Writable hidden input of a follower stage (populated by transport Recv).
     void EnsureStageHiddenCapacity(Context& ctx, int rows) { ensure_runtime_buffers(ctx, rows); }
     void* StageHiddenData() { return buf_.hidden.data(); }
+    void ensure_wire_i8_buffers(Context& ctx, int rows);
+    void* StageWireI8Data() { return wire_i8_.data(); }
+    void* StageWireScaleData() { return wire_scale_.data(); }
     std::size_t StageHiddenBytes(int rows) const {
         return static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden_size_) * sizeof(sycl::ext::oneapi::bfloat16);
     }
@@ -593,4 +596,8 @@ private:
     std::array<aurex::ArgmaxMarginResult, 16> last_l0_argmax_{};
     int last_l0_argmax_rows_ = 0;
     std::unique_ptr<L0BatchPlan, L0BatchPlanDeleter> l0_batch_plan_;
+    // C12-4: opt-in INT8 symmetric activation relay buffers for PP prefill (AILA_MUSE_WIRE_I8=1).
+    Tensor wire_i8_;      // [cap, hidden] i8
+    Tensor wire_scale_;   // [cap] f32
+    int wire_cap_ = 0;
 };

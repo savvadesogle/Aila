@@ -3,12 +3,24 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-25, оркестратор Antigravity — **Фаза C9 закрыта** (`C9-1..C9-5`, `C9-3b`): `7K` **`3,209 t/s`**, `14K` **`3,064 t/s`**, `30K` **`2,582 t/s`**, **`2× A770 B=32` = `411.75 tok/s`**, `B=16` `236.47 tok/s` (`SK=4`), **`DFlash-2 Q5` `math 82.24 / ru_free 38.96`**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — пауза после **C12-1**, **C10-1/C10-1b (`C=2 1.78–1.90×` на `32,20`!)**, **C12-4 (`WIRE_I8` opt-in `+0.6..1.0%`)**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `c2ab495` (`C9-4b`/`C9-5`/`C9-3b`, поверх `07e1475` `C9-4`, `5a414ca` `C9-3`, `e3b8199` `C9-2`, `566104f` `C9-1`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-4` поверх `d35a4e5` (`C10-1b`), `64cf7db` (`C10-1`+`C12-1`), `924eb76` (`C12`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
+
+- **Сессия 26.12 (на паузе по команде пользователя):**
+  - **`C12-1` (`64cf7db`, `DBlaze-P8` vs stock `assistant`):** скачаны и проверены SHA256 `DBlaze-P8` (`4/4` OK) и `KVQSA-13Global` (`5/5` OK) в `T:\models\meta-models\` (`QAT-g256` пока не скачана). На `INT4Sym g64` (`Q5/int4sym-all`, `26,26`, `0,1`, `0 UTF-8`, `0 Event 4101`): `DBlaze-P8` выиграл **`math 64.46→71.33 (+10.7%)`** и **`ru_free 33.81→36.54 (+8.1%)`**, но уступил на `code 44.48→41.55` и `tmpl_r1/r2 71.24/70.82→53.60/66.02` (`EAL 3.744 vs 3.798`, `draft 10.273 vs 10.277 ms`).
+  - **`C10-1` + `C10-1b` (`64cf7db`, `d35a4e5`, `PP=2 PipelineSpecPingPong` для Muse + DFlash-2):** добавлены `ForwardVerifyStage0`, `ForwardVerifyStageTail`, `TruncateLocalStage`, `DraftMuseSpecPingPong`, `RunMuseSpecStage0`, `RunMuseSpecStageTailAndDraft` (aux-тапы едут в том же `HostPinnedTransport::Send/Recv`), в `C10-1b` исправлен `Model.cpp:1422` (`CurrentLength()→PipelineTailLength()`, убравший лишний `Epilogue 26.5 ms` + `re-draft 20.5 ms` каждые 2 beat'а). **`exact=True` 12/12, `0 UTF-8`, `0 Event 4101`:**
+    - `32,20` (`s0=35.65 / s1=36.71 / skew=0.01 / beat=37.54 ms`): `math2` **`177.39 t/s (1.78×, +65.9% vs OFF)`**, `code2` **`80.00 (1.90×, +65.3%)`**, `ru2` **`63.06 (1.90×, +89.2%)`**, `tmpl2` **`134.89 (1.80×, +78.2%)`**! (`26,26`: `1.60–1.64×`, `30,22`: `1.74–1.81×`; лог `c101b_fixed_sweep.json`.)
+  - **`C12-4` (opt-in `AILA_MUSE_WIRE_I8=0` + `AILA_MUSE_PP_EVEN_CHUNK=1`):** Domain I `vec8` sym INT8 + `f32` row scale в `ForwardPrefillPipelinedHead`. `PpTests --real-pp` (`WIRE_I8=0`) PASS (`WIRE_I8=1`: `max_abs_diff=0.065430` на строгом BF16-тесте). A/B `26,26`, `0,1` (`c124_even_wire_ab.json`, `0 Event 4101`): `even_e1_w0` `7K 2.549s (3,055) / 14K 5.095s (3,025) / 30K 13.320s (2,480 t/s)`; `wire_e1_w1` **`7K 2.534s (3,074, +0.6%) / 14K 5.046s (3,055, +1.0%) / 30K 13.236s (2,496, +0.6%)`**.
+  - **Свежие PR (`xe-serve #493/#492/#480` от 25.12.2026; `urakozz` новых нет):** на будущее отмечены `fused attn_gate+quant_s8` перед `o_proj`, `hoisted exp2+sincos` в `qk_norm_rope_kv`, multi-slot XMX Split-KV (`#492`), векторизованный `INT8 KV` load (`#480`), `Q4` global KV (`1.24 GiB` на 256K) и переход `HostPinnedTransport` на нативный `ordinal 1` Copy Engine (из Gemini Notebook + `A770-Kernel-Optimization`).
+  - **Известный хвост (не от C10/C12):** в `SessionTests` падает проверка `deepRewindRefused` из `C9-3b` (`Model.cpp:990` перехватывает `>2048` и делает `Truncate(0)`).
+
+---
+
+## Где мы (архив C9, обновлено 2026-12-25, оркестратор Antigravity — **Фаза C9 закрыта** (`C9-1..C9-5`, `C9-3b`): `7K` **`3,209 t/s`**, `14K` **`3,064 t/s`**, `30K` **`2,582 t/s`**, **`2× A770 B=32` = `411.75 tok/s`**, `B=16` `236.47 tok/s` (`SK=4`), **`DFlash-2 Q5` `math 82.24 / ru_free 38.96`**, `0 UTF-8`, `0 Event 4101`!)
 
 - **`C9-3` `PP=2 PipelinePingPong` (`AILA_MUSE_PP_PINGPONG=1` default) + `--sessions 32` (`InferenceProtocol.hpp`, `ServerConfig.cpp`, `Model.cpp`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):**
   - Включены `SupportsPipelinePingPong()` / `ForwardDecodeStage0()` / `ForwardDecodeStageTail()` (микробатчи `B/2 + B/2`, `hostTokenIds` без лишнего D2H, `ops::argmax` на GPU 1 без `6.4 MB` D2D logits copy).
