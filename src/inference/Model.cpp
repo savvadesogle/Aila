@@ -1401,7 +1401,8 @@ public:
     }
 
     bool SupportsPipelineSpecPingPong() const noexcept override {
-        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                      std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             static const bool s_spec_pp = aila::env::read_flag("AILA_PP_SPEC_PINGPONG", true);
             return s_spec_pp && ModelBackend().SupportsPipelinePingPong() &&
                    (model->dflash2 != nullptr || model->mtp != nullptr);
@@ -1411,7 +1412,16 @@ public:
     }
 
     bool IsSpecWindowValid() const noexcept override {
-        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            return false;
+        } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            const int curLen = cache->CurrentLength();
+            if (model->dflash2) {
+                const int cap = model->options.maxSequenceLength;
+                return dflash2State && dflash2Valid && dflash2State->prefix_len == curLen &&
+                       curLen >= 1 && curLen + 2 <= cap;
+            }
             return false;
         } else {
             const int curLen = cache->PipelineTailLength();
@@ -1455,6 +1465,15 @@ public:
                         }
                     }
                 }
+            } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                if (isDFlash2 && model && model->dflash2) {
+                    for (uint32_t s = 0; s < 2; ++s) {
+                        if (pendingDfRb[s].valid) {
+                            try { model->dflash2->FlushMuseSpecStage0Rollback(*static_cast<MuseGlimmerBnb4Backend*>(model->backend.get()), pendingDfRb[s]); } catch (...) {}
+                            pendingDfRb[s].valid = false;
+                        }
+                    }
+                }
             }
         }
 
@@ -1465,12 +1484,13 @@ public:
 
     std::shared_ptr<void> BeginPipelineSpecPingPong(
         const std::vector<SessionBackend*>& members) override {
-        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             (void)members;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec ping-pong");
         } else {
             if (!SupportsPipelineSpecPingPong()) {
-                throw Error(ErrorCode::UnsupportedModel, "Qwen4Exp PP spec ping-pong is not enabled");
+                throw Error(ErrorCode::UnsupportedModel, "PP spec ping-pong is not enabled");
             }
             auto& device = *model->device;
             DeviceState::StepLock lock(device);
@@ -1510,9 +1530,171 @@ public:
         const BackendSpecPingPongInput* stage0In, uint32_t stage0Slot,
         const BackendSpecPingPongInput* tailIn, uint32_t tailSlot,
         const std::vector<BackendSpecPingPongInput>& preludeDrafts) override {
-        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+        if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             (void)poolHandle; (void)stage0In; (void)stage0Slot; (void)tailIn; (void)tailSlot; (void)preludeDrafts;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec ping-pong");
+        } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            auto* pool = static_cast<SpecPingPongPool*>(poolHandle);
+            if (!pool || pool->model.get() != model.get() || !pool->isDFlash2 || !model->dflash2) {
+                throw Error(ErrorCode::InvalidArgument, "Invalid Muse PP spec ping-pong pool handle");
+            }
+            auto toMember = [&](const BackendSpecPingPongInput* in) -> ModelSessionBackend* {
+                if (!in || !in->backend) return nullptr;
+                auto* m = dynamic_cast<ModelSessionBackend*>(in->backend);
+                if (!m || m->model.get() != model.get()) {
+                    throw Error(ErrorCode::InvalidArgument, "Muse PP spec ping-pong session belongs to another model");
+                }
+                return m;
+            };
+            ModelSessionBackend* s0Member = toMember(stage0In);
+            ModelSessionBackend* tailMember = toMember(tailIn);
+            std::vector<std::pair<ModelSessionBackend*, const BackendSpecPingPongInput*>> pdMembers;
+            pdMembers.reserve(preludeDrafts.size());
+            for (const auto& pd : preludeDrafts) {
+                if (auto* m = toMember(&pd)) pdMembers.emplace_back(m, &pd);
+            }
+
+            aila::ScopedLogDeferral deferLogs;
+            auto& device = *model->device;
+            DeviceState::StepLock lock(device);
+            device.CheckUsable();
+
+            auto buildDfSample = [&](const SamplingInput* sampling, aila::DFlash2DraftSamplingParams& out) -> const aila::DFlash2DraftSamplingParams* {
+                if (!sampling) return nullptr;
+                const bool hasSample = sampling->config.do_sample;
+                const bool canSample = hasSample &&
+                    !sampling->config.has_penalties() &&
+                    !sampling->forceHost &&
+                    ops::can_use_device_sampling(VocabSize(), sampling->config);
+                out = aila::DFlash2DraftSamplingParams{};
+                out.do_sample = canSample;
+                out.inv_temperature = canSample ? (1.0f / std::max(sampling->config.temperature, 1e-6f)) : 1.0f;
+                out.top_k = canSample ? sampling->config.top_k : 0;
+                out.top_p = canSample ? std::clamp(sampling->config.top_p, 1e-6f, 1.0f) : 1.0f;
+                out.banned_tokens = (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
+                    ? sampling->bannedTokenIds : nullptr;
+                out.rng = canSample ? &sampling->rng : nullptr;
+                return (out.do_sample || out.banned_tokens) ? &out : nullptr;
+            };
+
+            try {
+                if (!s0Member && !tailMember) {
+                    pool->FlushAllStage0Rollbacks();
+                    return std::nullopt;
+                }
+                auto& df = *model->dflash2;
+                const int cap = model->options.maxSequenceLength;
+                const int B = df.Config().block_size;
+
+                int s0Chunk = 0;
+                if (s0Member) {
+                    auto& s0Ctx = pool->dfCtxs[s0Member];
+                    if (!s0Ctx.has_draft) {
+                        aila::DFlash2DraftSamplingParams dfSamp{};
+                        const auto* dfSampPtr = buildDfSample(stage0In->sampling, dfSamp);
+                        df.DraftMuseSpecPingPong(
+                            ModelBackend(), *s0Member->cache, *s0Member->dflash2State,
+                            stage0In->pendingToken, dfSampPtr, s0Ctx);
+                    }
+                    const int curLen = s0Member->cache->CurrentLength();
+                    s0Chunk = std::min(B, std::max(0, cap - curLen));
+                    if (s0Chunk < 2) {
+                        throw Error(ErrorCode::InvalidArgument, "Muse PP spec ping-pong context window full");
+                    }
+                    pool->inflightChunk[stage0Slot] = s0Chunk;
+                }
+
+                std::optional<DecodeWindowResult> tailResult;
+                auto runTailFn = [&]() {
+                    if (tailMember) {
+                        auto& tailCtx = pool->dfCtxs[tailMember];
+                        const int tailChunk = pool->inflightChunk[tailSlot];
+                        aila::DFlash2DraftSamplingParams dfSamp{}, nextDfSamp{};
+                        const auto* dfSampPtr = buildDfSample(tailIn->sampling, dfSamp);
+                        const auto* nextDfSampPtr = buildDfSample(tailIn->nextSampling, nextDfSamp);
+                        const int curLen = tailMember->cache->PipelineTailLength();
+                        const int effMaxEmit = std::min(tailIn->maxEmitTokens, std::min(B, std::max(0, cap - curLen)));
+                        const auto isStop = [&](int32_t tok) {
+                            return tailIn->acceptToken ? !tailIn->acceptToken(static_cast<int>(tok)) : false;
+                        };
+                        aila::DFlash2PendingStage0Rollback outRb{};
+                        const auto step = df.RunMuseSpecStageTailAndDraft(
+                            ModelBackend(), tailCtx, tailChunk, tailSlot, effMaxEmit, isStop, dfSampPtr,
+                            outRb, tailIn->draftNextIfContinuing, nextDfSampPtr);
+                        pool->pendingDfRb[tailSlot] = outRb;
+                        if (!step.emitted_tokens.empty()) {
+                            const int m = static_cast<int>(step.emitted_tokens.size());
+                            DecodeWindowResult r{};
+                            r.tokenId = step.emitted_tokens[0];
+                            if (m >= 2) {
+                                r.bonusTokenId = step.emitted_tokens[1];
+                                r.firstTokenCached = true;
+                                r.extraBonusCount = m - 2;
+                                for (int i = 0; i < r.extraBonusCount; ++i) {
+                                    r.extraBonusTokenIds[static_cast<size_t>(i)] =
+                                        step.emitted_tokens[static_cast<size_t>(2 + i)];
+                                }
+                            }
+                            r.consumedInputs = m;
+                            r.cacheLength = tailMember->cache->PipelineTailLength();
+                            tailResult = r;
+                        }
+                    } else {
+                        for (const auto& [m, pd] : pdMembers) {
+                            auto& pCtx = pool->dfCtxs[m];
+                            if (!pCtx.has_draft) {
+                                aila::DFlash2DraftSamplingParams dfSamp{};
+                                const auto* dfSampPtr = buildDfSample(pd->sampling, dfSamp);
+                                df.DraftMuseSpecPingPong(
+                                    ModelBackend(), *m->cache, *m->dflash2State,
+                                    pd->pendingToken, dfSampPtr, pCtx);
+                            }
+                        }
+                    }
+                };
+
+                const bool runTailWorker = (tailMember != nullptr || !pdMembers.empty());
+                if (runTailWorker && s0Member) {
+                    ModelBackend().SubmitPipelineTailTask(runTailFn);
+                    std::exception_ptr s0Err;
+                    try {
+                        auto& s0Ctx = pool->dfCtxs[s0Member];
+                        df.RunMuseSpecStage0(
+                            device.context, ModelBackend(), s0Ctx, s0Chunk, stage0Slot,
+                            &pool->pendingDfRb[stage0Slot]);
+                        pool->pendingDfRb[stage0Slot].valid = false;
+                    } catch (...) {
+                        s0Err = std::current_exception();
+                    }
+                    std::exception_ptr tailErr = ModelBackend().WaitPipelineTailTask();
+                    if (s0Err) std::rethrow_exception(s0Err);
+                    if (tailErr) std::rethrow_exception(tailErr);
+                } else if (s0Member) {
+                    auto& s0Ctx = pool->dfCtxs[s0Member];
+                    df.RunMuseSpecStage0(
+                        device.context, ModelBackend(), s0Ctx, s0Chunk, stage0Slot,
+                        &pool->pendingDfRb[stage0Slot]);
+                    pool->pendingDfRb[stage0Slot].valid = false;
+                } else if (tailMember) {
+                    ModelBackend().SubmitPipelineTailTask(runTailFn);
+                    std::exception_ptr tailErr = ModelBackend().WaitPipelineTailTask();
+                    pool->FlushAllStage0Rollbacks();
+                    if (tailErr) std::rethrow_exception(tailErr);
+                }
+                return tailResult;
+            } catch (const Error&) {
+                pool->FlushAllStage0Rollbacks();
+                throw;
+            } catch (const std::exception& error) {
+                pool->FlushAllStage0Rollbacks();
+                device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                pool->FlushAllStage0Rollbacks();
+                device.RecordFaultNoThrow("Unknown Muse PP spec ping-pong execution failure"); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
         } else {
             auto* pool = static_cast<SpecPingPongPool*>(poolHandle);
             if (!pool || pool->model.get() != model.get()) {

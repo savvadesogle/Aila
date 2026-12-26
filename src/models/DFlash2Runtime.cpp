@@ -4066,4 +4066,366 @@ DFlash2StepResult DFlash2Runtime::RunQwen4ExpSpecStageTailAndDraft(
     return res;
 }
 
+// ============================================================================
+// C10-1: Overlapped PP=2 Speculative Ping-Pong (Muse Glimmer + DFlash-2)
+// Stage 0 (GPU 0, caller thread) runs verify(B) for session A while Stage 1
+// (GPU 1, tail worker thread) runs verify(B) + lm_head + accept/sample +
+// AppendTargetContext + Draft(B) for session B concurrently.
+// Stage 0 aux taps ride inside HostPinnedTransport::Send/Recv alongside hidden
+// activations (single round-trip per slot, zero cross-thread buffer races).
+// ============================================================================
+
+void DFlash2Runtime::DraftMuseSpecPingPong(
+    MuseGlimmerBnb4Backend& head_target,
+    MuseGlimmerBnb4Backend::Session& session,
+    DFlash2DraftModel::State& state,
+    int32_t anchor_token,
+    const DFlash2DraftSamplingParams* sampling,
+    DFlash2SpecSessionCtx& out_ctx) {
+    const auto& cfg = draft_.Config();
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+
+    Context& dctx = *ctx_;
+    MuseGlimmerBnb4Backend& lm_target = muse_tail_target_ ? *muse_tail_target_ : head_target;
+    const int start_pos = session.PipelineTailLength();
+
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    const DFlash2DraftSamplingParams* sel_sampling = (do_sample || banned) ? sampling : nullptr;
+
+    std::vector<int32_t> proposals;
+    out_ctx.draft_margins.clear();
+    out_ctx.draft_dist = {};
+    bool used_l0_draft = false;
+    bool used_prompt_lookup = false;
+
+    static const int s_muse_prompt_lookup =
+        aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+    static const int s_muse_lookup_min_ngram =
+        std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
+    static const int s_muse_lookup_max_ngram =
+        std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MAX_NGRAM", 8), s_muse_lookup_min_ngram, 32);
+    static const int s_muse_lookup_window =
+        std::max(64, aila::env::read_int_raw("AILA_MUSE_LOOKUP_WINDOW", 4096));
+    if (s_muse_prompt_lookup > 0 && !do_sample && B >= 5 &&
+        state.lookup_tokens.size() >= static_cast<size_t>(s_muse_lookup_min_ngram) &&
+        start_pos > 0 && static_cast<size_t>(start_pos) <= state.lookup_tokens.size()) {
+        if (state.lookup_cooldown > 0) {
+            state.lookup_cooldown -= 1;
+        } else {
+            const auto& hist = state.lookup_tokens;
+            const int end_pos = start_pos;
+            const int search_lo = std::max(s_muse_lookup_min_ngram - 1, end_pos - s_muse_lookup_window);
+            const int min_avail = 4;
+            int best_pos = -1;
+            int best_len = 0;
+            for (int p = end_pos - 1 - min_avail; p >= search_lo; --p) {
+                if (hist[static_cast<size_t>(p)] != anchor_token) continue;
+                int mlen = 1;
+                const int max_m = std::min({s_muse_lookup_max_ngram, p + 1, end_pos});
+                while (mlen < max_m &&
+                       hist[static_cast<size_t>(p - mlen)] == hist[static_cast<size_t>(end_pos - mlen)]) {
+                    ++mlen;
+                }
+                if (mlen >= s_muse_lookup_min_ngram && mlen > best_len) {
+                    best_len = mlen;
+                    best_pos = p;
+                    if (best_len == s_muse_lookup_max_ngram) break;
+                }
+            }
+            if (best_pos >= 0) {
+                const int avail = std::min(B - 1, end_pos - 1 - best_pos);
+                if (avail >= min_avail) {
+                    proposals.resize(static_cast<size_t>(B - 1), anchor_token);
+                    for (int j = 0; j < avail; ++j) {
+                        proposals[static_cast<size_t>(j)] = hist[static_cast<size_t>(best_pos + 1 + j)];
+                    }
+                    for (int j = avail; j < B - 1; ++j) {
+                        proposals[static_cast<size_t>(j)] = hist[static_cast<size_t>(best_pos + 1 + (j % avail))];
+                    }
+                    used_prompt_lookup = true;
+                    used_l0_draft = true;
+                }
+            }
+        }
+    }
+
+    if (!used_prompt_lookup) {
+        DFlash2LmHeadL0Desc lm_desc{};
+        if (lm_target.lm_head_nf4_enabled_) {
+            lm_desc.kind = lm_target.lm_head_int4sym_enabled_
+                ? DFlash2LmHeadL0Desc::Kind::INT4Sym
+                : DFlash2LmHeadL0Desc::Kind::NF4;
+            lm_desc.weight_ptr = lm_target.lm_head_nf4_weight_.data();
+            lm_desc.scale_ptr = lm_target.lm_head_nf4_absmax_.data();
+            lm_desc.scale_is_bf16 = (lm_target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        } else if (lm_target.lm_head_q8_enabled_) {
+            lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
+            lm_desc.weight_ptr = lm_target.lm_head_q8_weight_.data();
+            lm_desc.scale_ptr = lm_target.lm_head_q8_scale_.data();
+            lm_desc.weight_is_u8 = (lm_target.lm_head_q8_weight_.dtype() == aila::DType::u8);
+            lm_desc.scale_is_bf16 = (lm_target.lm_head_q8_scale_.dtype() == aila::DType::bf16);
+            lm_desc.group_size = 64;
+        }
+
+        const bool has_host_anchor = (muse_embed_via_host_ && muse_mask_embeds_cached_ &&
+                                      head_target.embed_host_.valid() &&
+                                      anchor_token >= 0 && anchor_token < head_target.embed_host_.shape[0]);
+        if (lm_desc.kind != DFlash2LmHeadL0Desc::Kind::None && has_host_anchor) {
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            const bf16* anchor_host_src = reinterpret_cast<const bf16*>(
+                head_target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes);
+            const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
+            used_l0_draft = draft_.TryRunDraftAndSelectL0(
+                dctx, state, anchor_host_src, mask_dev, nullptr,
+                start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
+                proposals, &out_ctx.draft_margins, sel_sampling,
+                do_sample ? &out_ctx.draft_dist : nullptr);
+        }
+
+        if (!used_l0_draft) {
+            if (!has_host_anchor) {
+                throw std::runtime_error("DFlash2 Muse PP-Spec-PingPong requires host-resident anchor embeddings");
+            }
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            dctx.memcpy_h2d(block_embeds_dev_.data(),
+                            head_target.embed_host_.ptr + static_cast<size_t>(anchor_token) * row_bytes,
+                            row_bytes);
+            Tensor& draft_hidden = draft_.ForwardBlock(dctx, state, block_embeds_dev_.data_as<bf16>(), start_pos);
+            bf16* pred_hidden_ptr = draft_hidden.data_as<bf16>() + H;
+            Tensor pred_hidden_view = Tensor::view(dctx, pred_hidden_ptr, {B - 1, H}, aila::DType::bf16);
+            lm_target.ForwardLmHead(dctx, pred_hidden_view, draft_logits_dev_, B - 1);
+            draft_.SelectTokensFromLogits(dctx, pred_hidden_ptr, draft_logits_dev_.data_as<bf16>(),
+                                          anchor_token, proposals, sel_sampling,
+                                          do_sample ? &out_ctx.draft_dist : nullptr, &out_ctx.draft_margins);
+        }
+    }
+
+    out_ctx.muse_session = &session;
+    out_ctx.state = &state;
+    out_ctx.anchor_token = anchor_token;
+    out_ctx.verify_ids.resize(static_cast<size_t>(B));
+    out_ctx.verify_ids[0] = anchor_token;
+    for (int j = 0; j < B - 1; ++j) {
+        if (proposals[static_cast<size_t>(j)] < 0 || proposals[static_cast<size_t>(j)] >= V) {
+            throw std::runtime_error("DFlash2Runtime Muse PP-Spec: invalid proposal token");
+        }
+        out_ctx.verify_ids[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
+    }
+    out_ctx.block_off = 0;
+    out_ctx.used_l0_draft = used_l0_draft;
+    out_ctx.used_prompt_lookup = used_prompt_lookup;
+    out_ctx.has_draft = true;
+}
+
+void DFlash2Runtime::FlushMuseSpecStage0Rollback(
+    MuseGlimmerBnb4Backend& head_target, DFlash2PendingStage0Rollback& rb) {
+    if (!rb.valid || !rb.muse_session) {
+        rb.valid = false;
+        return;
+    }
+    if (rb.commit_len < rb.chunk) {
+        (void)head_target.TruncateLocalStage(*rb.muse_session, rb.chunk_start_pos + rb.commit_len);
+    }
+    rb.valid = false;
+}
+
+void DFlash2Runtime::RunMuseSpecStage0(
+    Context& head_ctx,
+    MuseGlimmerBnb4Backend& head_target,
+    DFlash2SpecSessionCtx& sctx,
+    int chunk,
+    uint32_t slot,
+    const DFlash2PendingStage0Rollback* prev_rb) {
+    if (prev_rb && prev_rb->valid && prev_rb->muse_session) {
+        DFlash2PendingStage0Rollback rbCopy = *prev_rb;
+        FlushMuseSpecStage0Rollback(head_target, rbCopy);
+    }
+    if (muse_stages_.size() != 2) {
+        throw std::runtime_error("DFlash2Runtime::RunMuseSpecStage0 requires PP=2");
+    }
+    auto& st0 = *muse_stages_[0];
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
+    const int* head_ids_ptr = muse_head_ids_dev_.data_as<int>();
+    if (!head_target.embed_host_.valid()) {
+        head_ctx.memcpy_h2d(muse_head_ids_dev_.data(), sctx.verify_ids.data(),
+                            static_cast<size_t>(chunk) * sizeof(int32_t));
+    }
+
+    struct Stage0Guard {
+        MuseGlimmerBnb4Backend* b;
+        ~Stage0Guard() { b->dflash2_capture_ = {}; }
+    } guard{st0.backend};
+
+    const void* aux_src = nullptr;
+    size_t aux_bytes = 0;
+    if (local_taps > 0) {
+        st0.backend->dflash2_capture_.capture_layer_indices = &st0.stage_tap_layer_indices;
+        st0.backend->dflash2_capture_.aux_hidden_concat_dev = st0.stage_aux_buf.data_as<bf16>();
+        st0.backend->dflash2_capture_.aux_max_rows = static_cast<int>(st0.stage_aux_buf.shape(0));
+        st0.backend->dflash2_capture_.aux_row_offset = 0;
+        aux_src = st0.stage_aux_buf.data();
+        aux_bytes = static_cast<size_t>(chunk) * static_cast<size_t>(local_taps) *
+                    static_cast<size_t>(H) * sizeof(bf16);
+    } else {
+        st0.backend->dflash2_capture_ = {};
+    }
+
+    head_target.ForwardVerifyStage0(
+        head_ctx, *sctx.muse_session, head_ids_ptr, sctx.verify_ids.data(),
+        chunk, slot, aux_src, aux_bytes);
+}
+
+DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
+    MuseGlimmerBnb4Backend& head_target,
+    DFlash2SpecSessionCtx& sctx,
+    int chunk,
+    uint32_t slot,
+    int max_emit_tokens,
+    const std::function<bool(int32_t)>& is_eos,
+    const DFlash2DraftSamplingParams* sampling,
+    DFlash2PendingStage0Rollback& out_stage0_rb,
+    bool draft_next_if_continuing,
+    const DFlash2DraftSamplingParams* next_sampling) {
+    out_stage0_rb = {};
+    DFlash2StepResult res{};
+    if (max_emit_tokens <= 0) {
+        res.stopped_budget = true;
+        return res;
+    }
+    if (muse_stages_.size() != 2) {
+        throw std::runtime_error("DFlash2Runtime::RunMuseSpecStageTailAndDraft requires PP=2");
+    }
+
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int total_taps = cfg.num_taps();
+    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
+
+    Context& dctx = *ctx_;
+    auto& st0 = *muse_stages_[0];
+    auto& st_tail = *muse_stages_[1];
+    auto& peer_sess = *sctx.muse_session->PipelineTailSession();
+    const int chunk_start_pos = peer_sess.CurrentLength();
+    const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
+
+    void* tail_aux_dst = (local_taps > 0) ? st0.tail_aux_recv_buf.data() : nullptr;
+    const size_t tail_aux_cap = (local_taps > 0) ? st0.tail_aux_recv_buf.size_bytes() : 0u;
+
+    Tensor* verify_logits = nullptr;
+    {
+        struct TailGuard {
+            MuseGlimmerBnb4Backend* b;
+            ~TailGuard() { b->dflash2_capture_ = {}; }
+        } guard{st_tail.backend};
+
+        st_tail.backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        st_tail.backend->dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+        st_tail.backend->dflash2_capture_.aux_max_rows = aux_cap;
+        st_tail.backend->dflash2_capture_.aux_row_offset = 0;
+
+        verify_logits = &head_target.ForwardVerifyStageTail(
+            *sctx.muse_session, chunk, slot, tail_aux_dst, tail_aux_cap);
+    }
+
+    const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+    const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+        ? sampling->banned_tokens : nullptr;
+    std::vector<int32_t> proposals(sctx.verify_ids.begin() + 1, sctx.verify_ids.begin() + chunk);
+
+    if (banned) {
+        ::ops::mask_banned_logits_bf16(dctx, *verify_logits, chunk, V, *banned);
+    }
+    if (do_sample) {
+        const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        std::vector<float> u_target(static_cast<size_t>(chunk), 0.0f);
+        for (int r = 0; r < chunk; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+        sample_topk_topp_rows_chunked(
+            dctx.aurex(), verify_logits->data_as<bf16>(), chunk, V,
+            sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_);
+        evaluate_sampled_block_verify(
+            proposals, sctx.draft_dist, target_topk_ids_host_, target_topk_probs_host_,
+            sample_ids_host_, chunk, eff_k, max_emit_tokens, sampling, is_eos, res);
+    } else {
+        std::vector<int32_t> target_top1;
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, target_top1);
+        evaluate_linear_block_verify(proposals, target_top1, chunk, max_emit_tokens, is_eos, res);
+    }
+
+    // Rewind Tail Stage locally; defer Stage 0 rewind to Stage 0's thread!
+    if (res.commit_len < chunk) {
+        (void)st_tail.backend->TruncateLocalStage(peer_sess, chunk_start_pos + res.commit_len);
+        out_stage0_rb.valid = true;
+        out_stage0_rb.muse_session = sctx.muse_session;
+        out_stage0_rb.chunk_start_pos = chunk_start_pos;
+        out_stage0_rb.chunk = chunk;
+        out_stage0_rb.commit_len = res.commit_len;
+    }
+
+    // Scatter already-received Stage 0 aux taps (only committed rows!) into aux_capture_buf_.
+    if (res.commit_len > 0) {
+        if (local_taps > 0) {
+            if (local_taps > 16 || (H % 8) != 0) {
+                throw std::runtime_error(
+                    "DFlash2Runtime Muse PP-Spec: merge requires local_taps <= 16 and H % 8 == 0");
+            }
+            std::array<int, 16> slot_map{};
+            for (int lt = 0; lt < local_taps; ++lt) {
+                slot_map[static_cast<size_t>(lt)] = st0.stage_tap_global_slots[static_cast<size_t>(lt)];
+            }
+            const int h_vec8 = H / 8;
+            const size_t total_items = static_cast<size_t>(res.commit_len) *
+                                       static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+            using vec8 = sycl::vec<bf16, 8>;
+            const vec8* src8 = reinterpret_cast<const vec8*>(st0.tail_aux_recv_buf.data_as<bf16>());
+            vec8* dst8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>());
+            dctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t v = i % static_cast<size_t>(h_vec8);
+                    const size_t rl = i / static_cast<size_t>(h_vec8);
+                    const size_t lt = rl % static_cast<size_t>(local_taps);
+                    const size_t r = rl / static_cast<size_t>(local_taps);
+                    const size_t gt = static_cast<size_t>(slot_map[lt]);
+                    dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+                });
+            });
+        }
+        draft_.AppendTargetContext(dctx, *sctx.state, aux_capture_buf_.data_as<bf16>(),
+                                   chunk_start_pos, res.commit_len);
+        sctx.state->RecordTokens(chunk_start_pos, &sctx.anchor_token, 1);
+        if (res.commit_len > 1) {
+            sctx.state->RecordTokens(chunk_start_pos + 1, res.emitted_tokens.data(), res.commit_len - 1);
+        }
+        if (sctx.used_prompt_lookup && res.accept_len < 3) {
+            sctx.state->lookup_cooldown = 2;
+        }
+    }
+
+    stats_.verify_steps += 1;
+    stats_.total_emitted += static_cast<uint64_t>(res.emitted_tokens.size());
+    stats_.total_accepted_draft += static_cast<uint64_t>(res.accept_len);
+    for (int j = 0; j < res.accept_len && j < static_cast<int>(stats_.pos_accepts.size()); ++j) {
+        stats_.pos_accepts[static_cast<size_t>(j)] += 1;
+    }
+
+    sctx.block_off = 0;
+    sctx.has_draft = false;
+    sctx.used_prompt_lookup = false;
+    if (draft_next_if_continuing && !res.stopped_eos && !res.stopped_budget && res.next_anchor >= 0) {
+        DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
+                              res.next_anchor, next_sampling, sctx);
+    }
+    return res;
+}
+
 } // namespace aila

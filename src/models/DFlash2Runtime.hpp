@@ -65,6 +65,7 @@ struct DFlash2StepResult {
 
 struct DFlash2SpecSessionCtx {
     Qwen4ExpBnb4Backend::Session* session = nullptr;
+    MuseGlimmerBnb4Backend::Session* muse_session = nullptr;
     DFlash2DraftModel::State* state = nullptr;
     int32_t anchor_token = -1;
     std::vector<int32_t> verify_ids;   // [B]: [anchor, prop_0, ..., prop_{B-2}]
@@ -72,6 +73,7 @@ struct DFlash2SpecSessionCtx {
     DFlash2DraftDist draft_dist{};
     int block_off = 0;                 // offset within current B-token draft block
     bool used_l0_draft = false;
+    bool used_prompt_lookup = false;
     bool has_draft = false;
     bool stage0_was_l0 = false;
 };
@@ -79,6 +81,7 @@ struct DFlash2SpecSessionCtx {
 struct DFlash2PendingStage0Rollback {
     bool valid = false;
     Qwen4ExpBnb4Backend::Session* session = nullptr;
+    MuseGlimmerBnb4Backend::Session* muse_session = nullptr;
     std::array<int32_t, 4> verify_tokens{};
     int chunk_start_pos = 0;
     int chunk = 0;
@@ -265,6 +268,33 @@ public:
         bool draft_next_if_continuing,
         const DFlash2DraftSamplingParams* next_sampling);
     void FlushQwen4ExpSpecStage0Rollback(uint32_t slot, DFlash2PendingStage0Rollback& rb);
+
+    // --- Overlapped PP=2 Speculative Ping-Pong hooks (Muse Glimmer, C10-1) ---
+    void DraftMuseSpecPingPong(MuseGlimmerBnb4Backend& head_target,
+                               MuseGlimmerBnb4Backend::Session& session,
+                               DFlash2DraftModel::State& state,
+                               int32_t anchor_token,
+                               const DFlash2DraftSamplingParams* sampling,
+                               DFlash2SpecSessionCtx& out_ctx);
+    void RunMuseSpecStage0(Context& head_ctx,
+                           MuseGlimmerBnb4Backend& head_target,
+                           DFlash2SpecSessionCtx& sctx,
+                           int chunk,
+                           uint32_t slot,
+                           const DFlash2PendingStage0Rollback* prev_rb);
+    DFlash2StepResult RunMuseSpecStageTailAndDraft(
+        MuseGlimmerBnb4Backend& head_target,
+        DFlash2SpecSessionCtx& sctx,
+        int chunk,
+        uint32_t slot,
+        int max_emit_tokens,
+        const std::function<bool(int32_t)>& is_eos,
+        const DFlash2DraftSamplingParams* sampling,
+        DFlash2PendingStage0Rollback& out_stage0_rb,
+        bool draft_next_if_continuing,
+        const DFlash2DraftSamplingParams* next_sampling);
+    void FlushMuseSpecStage0Rollback(MuseGlimmerBnb4Backend& head_target,
+                                     DFlash2PendingStage0Rollback& rb);
 
 private:
     void EnsureCommonBuffers(Context& ctx);

@@ -146,6 +146,17 @@ public:
         Session& operator=(Session&&) = delete;
 
         int CurrentLength() const { return currentLen_; }
+        int PipelineTailLength() const noexcept {
+            return peer_sessions_.empty() || !peer_sessions_.back()
+                ? currentLen_
+                : peer_sessions_.back()->currentLen_;
+        }
+        Session* PipelineTailSession() noexcept {
+            return peer_sessions_.empty() ? this : peer_sessions_.back().get();
+        }
+        const Session* PipelineTailSession() const noexcept {
+            return peer_sessions_.empty() ? this : peer_sessions_.back().get();
+        }
         int Capacity() const { return capacity_; }
         // KV bytes owned by this stage (used by the per-stage memory reservation).
         std::size_t CacheBytes() const { return cacheBytes_; }
@@ -324,6 +335,15 @@ public:
     Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
                                    int* outL0ArgmaxRows = nullptr,
                                    std::array<aurex::ArgmaxMarginResult, 4>* outL0Argmax = nullptr);
+    // C10-1: Overlapped PP=2 speculative ping-pong hooks (GPU 0 runs Stage 0
+    // of request A while GPU 1 runs Stage 1 + draft of request B).
+    void ForwardVerifyStage0(Context& ctx, Session& session,
+                             const int* tokenIdsDevice, const int* hostTokenIds,
+                             int count, uint32_t slot,
+                             const void* auxSrcDev = nullptr, size_t auxBytes = 0);
+    Tensor& ForwardVerifyStageTail(Session& session, int count, uint32_t slot,
+                                   void* auxDstDev = nullptr, size_t auxDstCap = 0);
+    int TruncateLocalStage(Session& session, int newLength);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);

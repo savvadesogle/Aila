@@ -3226,6 +3226,90 @@ Tensor& MuseGlimmerBnb4Backend::ForwardDecodeStageTail(
     return tail.backend->logitsView_;
 }
 
+void MuseGlimmerBnb4Backend::ForwardVerifyStage0(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    int count, uint32_t slot,
+    const void* auxSrcDev, size_t auxBytes) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("MuseGlimmer PP Spec Ping-Pong requires 2-stage pipeline head");
+    }
+    if (count < 2 || count > 16) {
+        throw std::invalid_argument("MuseGlimmer ForwardVerifyStage0: count must be in 2..16");
+    }
+    if (session.peer_sessions_.size() != pp_peers_.size()) {
+        throw std::runtime_error("MuseGlimmer ForwardVerifyStage0: peer session mismatch");
+    }
+    if (session.CurrentLength() + count > session.Capacity()) {
+        throw std::invalid_argument("MuseGlimmer ForwardVerifyStage0: context window exceeded");
+    }
+    const int head_start = session.CurrentLength();
+    ForwardStage(ctx, session, tokenIdsDevice, count,
+                 /*input_is_hidden=*/false,
+                 /*emit_logits=*/false,
+                 /*emit_all_rows_logits=*/false,
+                 /*advance_session=*/false,
+                 /*explicit_start_pos=*/head_start,
+                 hostTokenIds);
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    aila::multigpu::TransferMeta meta{};
+    meta.rows = count;
+    meta.start_pos = head_start;
+    meta.hidden_bytes = hidden_bytes;
+    meta.aux_bytes = auxBytes;
+    meta.sequence_id = static_cast<uint64_t>(head_start);
+    // Send uses ctx.queue().memcpy; mark_sycl_dirty ensures next L0 replay drains ctx.queue().
+    mark_sycl_dirty();
+    pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
+                        auxSrcDev, auxBytes, meta);
+    session.advance(count);
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardVerifyStageTail(
+    Session& session, int count, uint32_t slot,
+    void* auxDstDev, size_t auxDstCap) {
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("MuseGlimmer PP Spec Ping-Pong requires 2-stage pipeline head");
+    }
+    if (count < 2 || count > 16) {
+        throw std::invalid_argument("MuseGlimmer ForwardVerifyStageTail: count must be in 2..16");
+    }
+    if (session.peer_sessions_.empty() || !session.peer_sessions_.back()) {
+        throw std::runtime_error("MuseGlimmer ForwardVerifyStageTail: missing peer session");
+    }
+    auto& tail = pp_peers_.back();
+    Session& peer_sess = *session.peer_sessions_.back();
+    if (peer_sess.CurrentLength() + count > peer_sess.Capacity()) {
+        throw std::invalid_argument("MuseGlimmer ForwardVerifyStageTail: context window exceeded");
+    }
+    const int scratch_rows = std::min(count, prefill_row_chunk_cap());
+    const std::size_t hidden_bytes = StageHiddenBytes(count);
+    tail.backend->ensure_runtime_buffers(*tail.ctx, count, scratch_rows);
+    tail.backend->ensure_verify_logits(*tail.ctx, count);
+    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHiddenData(),
+                              hidden_bytes, auxDstDev, auxDstCap);
+    // Recv wrote via tail.ctx->queue().memcpy; L0 verify must drain it before reading hidden.
+    tail.backend->mark_sycl_dirty();
+    const int tail_start = peer_sess.CurrentLength();
+    tail.backend->ForwardStage(*tail.ctx, peer_sess, nullptr, count,
+                               /*input_is_hidden=*/true,
+                               /*emit_logits=*/true,
+                               /*emit_all_rows_logits=*/true,
+                               /*advance_session=*/false,
+                               /*explicit_start_pos=*/tail_start);
+    peer_sess.advance(count);
+    tail.backend->verifyLogitsView_ = Tensor::view(
+        *tail.ctx, tail.backend->verify_logits_bf16_.data_as<bf16>(),
+        {count, static_cast<int64_t>(cfg_.vocab_size)});
+    return tail.backend->verifyLogitsView_;
+}
+
+int MuseGlimmerBnb4Backend::TruncateLocalStage(Session& session, int newLength) {
+    validate_truncate(session, newLength);
+    truncate_local(session, newLength);
+    return session.CurrentLength();
+}
+
 std::vector<std::pair<int, int>> MuseGlimmerBnb4Backend::pipeline_stage_layer_ranges() const {
     std::vector<std::pair<int, int>> ranges;
     ranges.emplace_back(stage_layer_begin(), stage_layer_end());
