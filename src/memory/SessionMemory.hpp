@@ -63,7 +63,15 @@ inline int muse_glimmer_layer_kv_rows(const MuseGlimmerTextConfig& config, int c
     if (!sliding) return capacity;
     // 2 * sliding_window in int would overflow for a window above ~1G rows;
     // widen first, and remember the ring never exceeds the context capacity.
-    const int64_t ring_rows = 2LL * static_cast<int64_t>(config.sliding_window);
+    // C11-4: AILA_MUSE_RING_MULT (2/4/8, power of 2, default 2) expands rewind
+    // retention from 1 window (2048t) to 3 windows (6144t at mult=4, +80/+76 MiB/sess).
+    static const int64_t s_ring_mult = []() -> int64_t {
+        const int v = aila::env::read_int_raw("AILA_MUSE_RING_MULT", 2);
+        if (v >= 8) return 8;
+        if (v >= 4) return 4;
+        return 2;
+    }();
+    const int64_t ring_rows = s_ring_mult * static_cast<int64_t>(config.sliding_window);
     return static_cast<int>(std::min<int64_t>(capacity, ring_rows));
 }
 

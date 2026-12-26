@@ -379,7 +379,13 @@ void run_virtual_or_env_pp_checks(const std::string& modelDir, const Golden& gol
     // Fixture sliding_window=8: sliding layers keep min(capacity, 2*window)=16
     // ring rows (window + one rewind window), full layers keep capacity.
     constexpr std::size_t kFixtureWindow = 8;
-    const std::size_t ringRows = std::min(capacity, 2 * kFixtureWindow);
+    static const std::size_t s_ring_mult = []() -> std::size_t {
+        const int v = aila::env::read_int_raw("AILA_MUSE_RING_MULT", 2);
+        if (v >= 8) return 8;
+        if (v >= 4) return 4;
+        return 2;
+    }();
+    const std::size_t ringRows = std::min(capacity, s_ring_mult * kFixtureWindow);
     const std::size_t stageLayers = static_cast<std::size_t>(golden.numLayers / 2);
     const std::size_t stageFull = stageLayers / 4;
     const std::size_t stageSliding = stageLayers - stageFull;

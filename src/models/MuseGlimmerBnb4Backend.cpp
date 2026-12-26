@@ -3499,11 +3499,12 @@ void MuseGlimmerBnb4Backend::validate_truncate(const Session& session, int newLe
     const int rewind = session.CurrentLength() - newLength;
     if (newLength > 0 && rewind > 0) {
         for (const auto& kvLayer : session.kvLayers_) {
-            if (kvLayer.ring && rewind > kvLayer.window) {
+            const int max_rewind = std::max(0, kvLayer.rows - kvLayer.window);
+            if (kvLayer.ring && rewind > max_rewind) {
                 throw std::invalid_argument(
                     "MuseGlimmerBnb4Backend::Truncate: rewind of " +
                     std::to_string(rewind) + " tokens exceeds the retained sliding "
-                    "ring rewind of " + std::to_string(kvLayer.window) +
+                    "ring rewind of " + std::to_string(max_rewind) +
                     " tokens; call Reset() to re-prefill instead");
             }
         }
