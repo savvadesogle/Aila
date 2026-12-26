@@ -1751,55 +1751,71 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                     throw std::runtime_error("attention_verify_global_int8_d128 failed");
                 }
             } else {
-                const int8_t* prefill_k = k_cache.data_as<int8_t>();
-                const int8_t* prefill_v = v_cache.data_as<int8_t>();
-                const float* prefill_ks = kvLayer.k_scale.data_as<float>();
-                const float* prefill_vs = kvLayer.v_scale.data_as<float>();
-                int prefill_rows = cacheCapacity;
-                if (kvLayer.on_host) {
-                    const int end_pos = start_pos + rows;
-                    if (host_kv_stage_rows_ < end_pos) {
-                        ctx.queue().wait();
-                        const int grow = std::min(cacheCapacity, ((end_pos + 65535) / 65536) * 65536);
-                        host_kv_stage_k_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
-                        host_kv_stage_v_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
-                        host_kv_stage_ks_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
-                        host_kv_stage_vs_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
-                        host_kv_stage_rows_ = grow;
-                        AILA_LOG_INFO("[MuseGlimmer] C12-2c host KV prefill stage resized: rows=%d (%.2f MiB VRAM)",
-                                      grow,
-                                      static_cast<double>(host_kv_stage_k_.size_bytes() + host_kv_stage_v_.size_bytes() +
-                                                          host_kv_stage_ks_.size_bytes() + host_kv_stage_vs_.size_bytes()) /
-                                          (1024.0 * 1024.0));
-                    }
-                    auto& q = ctx.queue();
-                    const size_t kv_bytes = static_cast<size_t>(end_pos) * static_cast<size_t>(headDim);
-                    const size_t sc_bytes = static_cast<size_t>(end_pos) * sizeof(float);
-                    for (int h = 0; h < nKv; ++h) {
-                        const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(cacheCapacity);
-                        const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(host_kv_stage_rows_);
-                        q.memcpy(host_kv_stage_k_.data_as<int8_t>() + dst_off * headDim,
-                                 prefill_k + src_off * headDim, kv_bytes);
-                        q.memcpy(host_kv_stage_v_.data_as<int8_t>() + dst_off * headDim,
-                                 prefill_v + src_off * headDim, kv_bytes);
-                        q.memcpy(host_kv_stage_ks_.data_as<float>() + dst_off,
-                                 prefill_ks + src_off, sc_bytes);
-                        q.memcpy(host_kv_stage_vs_.data_as<float>() + dst_off,
-                                 prefill_vs + src_off, sc_bytes);
-                    }
-                    prefill_k = host_kv_stage_k_.data_as<int8_t>();
-                    prefill_v = host_kv_stage_v_.data_as<int8_t>();
-                    prefill_ks = host_kv_stage_ks_.data_as<float>();
-                    prefill_vs = host_kv_stage_vs_.data_as<float>();
-                    prefill_rows = host_kv_stage_rows_;
-                }
-                if (!ops::attention_prefill_global_int8_xmx_d128(
-                        ctx.queue(),
-                        buf_.q.data_as<bf16>(),
-                        prefill_k, prefill_v, prefill_ks, prefill_vs,
+                static const bool s_kvqsa_prefill = aila::env::read_flag("AILA_MUSE_KVQSA_PREFILL", false);
+                static const int s_kvqsa_prefill_min_pos =
+                    aila::env::read_int_raw("AILA_MUSE_KVQSA_PREFILL_MIN_POS", 16384);
+                const int gi_pf = kvqsa_ ? kvqsa_->GlobalIndex(layerIndex) : -1;
+                const bool did_sparse_prefill =
+                    s_kvqsa_prefill && gi_pf >= 0 && session.kvqsa_state_ &&
+                    start_pos >= s_kvqsa_prefill_min_pos &&
+                    kvqsa_->PrefillSparseAttentionInt8D128(
+                        ctx.queue(), *session.kvqsa_state_, gi_pf,
+                        buf_.normed.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
                         buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
-                        rows, start_pos, nHeads, nKv, prefill_rows)) {
-                    throw std::runtime_error("attention_prefill_global_int8_xmx_d128 failed");
+                        rows, start_pos, nHeads, nKv, cacheCapacity, kvLayer.on_host);
+                if (!did_sparse_prefill) {
+                    const int8_t* prefill_k = k_cache.data_as<int8_t>();
+                    const int8_t* prefill_v = v_cache.data_as<int8_t>();
+                    const float* prefill_ks = kvLayer.k_scale.data_as<float>();
+                    const float* prefill_vs = kvLayer.v_scale.data_as<float>();
+                    int prefill_rows = cacheCapacity;
+                    if (kvLayer.on_host) {
+                        const int end_pos = start_pos + rows;
+                        if (host_kv_stage_rows_ < end_pos) {
+                            ctx.queue().wait();
+                            const int grow = std::min(cacheCapacity, ((end_pos + 65535) / 65536) * 65536);
+                            host_kv_stage_k_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                            host_kv_stage_v_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                            host_kv_stage_ks_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                            host_kv_stage_vs_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                            host_kv_stage_rows_ = grow;
+                            AILA_LOG_INFO("[MuseGlimmer] C12-2c host KV prefill stage resized: rows=%d (%.2f MiB VRAM)",
+                                          grow,
+                                          static_cast<double>(host_kv_stage_k_.size_bytes() + host_kv_stage_v_.size_bytes() +
+                                                              host_kv_stage_ks_.size_bytes() + host_kv_stage_vs_.size_bytes()) /
+                                              (1024.0 * 1024.0));
+                        }
+                        auto& q = ctx.queue();
+                        const size_t kv_bytes = static_cast<size_t>(end_pos) * static_cast<size_t>(headDim);
+                        const size_t sc_bytes = static_cast<size_t>(end_pos) * sizeof(float);
+                        for (int h = 0; h < nKv; ++h) {
+                            const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(cacheCapacity);
+                            const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(host_kv_stage_rows_);
+                            q.memcpy(host_kv_stage_k_.data_as<int8_t>() + dst_off * headDim,
+                                     prefill_k + src_off * headDim, kv_bytes);
+                            q.memcpy(host_kv_stage_v_.data_as<int8_t>() + dst_off * headDim,
+                                     prefill_v + src_off * headDim, kv_bytes);
+                            q.memcpy(host_kv_stage_ks_.data_as<float>() + dst_off,
+                                     prefill_ks + src_off, sc_bytes);
+                            q.memcpy(host_kv_stage_vs_.data_as<float>() + dst_off,
+                                     prefill_vs + src_off, sc_bytes);
+                        }
+                        prefill_k = host_kv_stage_k_.data_as<int8_t>();
+                        prefill_v = host_kv_stage_v_.data_as<int8_t>();
+                        prefill_ks = host_kv_stage_ks_.data_as<float>();
+                        prefill_vs = host_kv_stage_vs_.data_as<float>();
+                        prefill_rows = host_kv_stage_rows_;
+                    }
+                    if (!ops::attention_prefill_global_int8_xmx_d128(
+                            ctx.queue(),
+                            buf_.q.data_as<bf16>(),
+                            prefill_k, prefill_v, prefill_ks, prefill_vs,
+                            buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                            rows, start_pos, nHeads, nKv, prefill_rows)) {
+                        throw std::runtime_error("attention_prefill_global_int8_xmx_d128 failed");
+                    }
                 }
             }
         } else {

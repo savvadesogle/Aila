@@ -38,6 +38,15 @@ public:
         float* proj_f = nullptr;           // [max_proj_rows, 640] FP32
         int proj_rows_cap = 0;
         sycl::half* q_h = nullptr;         // [16, 4, 128] FP16 (max verify rows = 16)
+        sycl::half* q_h_prefill = nullptr; // [q_h_prefill_cap, 4, 128] FP16 (lazy for sparse prefill)
+        int q_h_prefill_cap = 0;
+        // C12-2c v4: tiny (~2 MiB) VRAM gather buffer for host-resident sparse prefill.
+        int8_t* gather_k = nullptr;
+        int8_t* gather_v = nullptr;
+        float* gather_ks = nullptr;
+        float* gather_vs = nullptr;
+        int gather_cap = 0;
+        int gather_kv_heads = 0;
         float* scores = nullptr;           // [max_blocks] FP32
         uint32_t* hist = nullptr;          // [kHistBins] uint32
         int32_t* active_blocks = nullptr;  // [max_active_blocks] int32 (compacted selected + pinned)
@@ -127,6 +136,27 @@ public:
         int num_heads,
         int num_kv_heads,
         int cache_rows) const;
+
+    // C12-2c v3: Sparse KVQSA prefill attention (rows > 16) using precomputed k_blk.
+    // Falls back (returns false) when candidate blocks <= top_k_blocks_.
+    bool PrefillSparseAttentionInt8D128(
+        sycl::queue& q,
+        SessionState& st,
+        int gi,
+        const bf16* normed_x,
+        const bf16* q_ptr,
+        const int8_t* k_i8,
+        const int8_t* v_i8,
+        const float* k_scale,
+        const float* v_scale,
+        const bf16* gate_ptr,
+        bf16* out_ptr,
+        int rows,
+        int start_pos,
+        int num_heads,
+        int num_kv_heads,
+        int cache_rows,
+        bool kv_on_host = false) const;
 
     // C12-2d: Multi-row verify (rows in [1..16]) L0 sparse/dense INT8 attention.
     // Reuses k_raw_ring safely (rollback positions are overwritten before unpinning recent_pages).

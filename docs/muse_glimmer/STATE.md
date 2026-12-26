@@ -3,14 +3,19 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2c `HOST_KV=1` + VRAM prefill stage (`1M` контекст на `2× A770`, `0.00 MiB` global KV VRAM, `240K 36.89 t/s`)**, **C13-2 (`240K 40.19 t/s`, `79.95 ms`)**, **C13-1 (`6/6 PASS`)**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2c v3/v4 sparse `KVQSA` prefill + `~2 MiB` VRAM gather (`1M` ctx, `240K` TTFT `282→145.9s` VRAM / `301→153.9s` `HOST_KV=1`, `dec 47.30 t/s`, `3.26×`!)**, **C13-2**, **C13-1**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2c` поверх `0c6a803` (`C13-2`), `9382a46`, `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2c v3/v4` поверх `8c82961` (`C12-2c v2`), `0c6a803` (`C13-2`), `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C12-2c v3/v4` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlimmerBnb4Backend.cpp`, opt-in `AILA_MUSE_KVQSA_PREFILL=0`, `MIN_POS=16384`):** sparse `KVQSA` prefill (`sub=64` строк, `2×2 vec8 Q` + `128`-WG `score_hist` + параллельный `compact` + ESIMD `dp4a`, `O(1)` ключей на строку) + **`~2 MiB` VRAM gather-буфер** при `HOST_KV=1` (убирает `[0..end_pos)` staging-DMA на `>= 16K`, `host_kv_stage_ <= 33 MiB` даже на `1M`!). **`0` spill, `EV4101=0`, `utf8=0`, `NIAH=True`:**
+    - **VRAM (`c122cv3_sprefill_240k.json`, `3/3 NIAH=True`):** `64K` **`32.456s` (`1,843 t/s`, `dec 86.51 t/s`)** | **`120K` `66.337s` (`1,701 t/s`, `1.29×` к dense `85.3s`)** | **`240K` `145.947s` (`1,552 t/s`, `1.93×` к dense `282.2s`!, `dec 44.04 t/s`)**.
+    - **`HOST_KV=1` на `--context 1048576` (`1M`!, `0.00 MiB` global KV VRAM, `host=3168+3696 MiB`, `33+2 MiB` stage/gather):**
+      - v3 (без gather, `c122cv3_hostkv_400k.json`): `240K` TTFT `246.921s` (`dec 46.74`, `NIAH=True`); `400K (378K)` `verify 88.34 ms` (`+4.28 ms` от `240K`!), коллизия гистограммы на `10,500` одинаковых предложениях (`[473]`, `NIAH=False`).
+      - **v4 (с `~2 MiB` gather, `c122cv4_hostkv_1m_240k.json`):** **`240K` TTFT `153.941s` (`1,471.6 t/s`, `1.96×` к `301.2s`, `+5.5%` к VRAM `145.9s`!)**, `verify` **`82.20 ms`**, **`dec 47.30 t/s` (`3.26×` к dense no-DF2 `14.51`!)**, **`NIAH=True`**, `pos_acc` совпал побитово с v3.
   - **`C12-2c` (`MuseGlimmerBnb4Backend.{hpp,cpp}`, `SessionMemory.hpp`, opt-in `AILA_MUSE_GLOBAL_KV_HOST=0`):** выгрузка 13 global INT8 KV в pinned Host RAM (`Tensor::allocate_host`, учёт `hostBytes`) + общий лениво-растущий per-GPU VRAM prefill-stage (`33 MiB @ 64K` → `132 MiB @ 256K` на все слои и сессии сразу!). `PpTests --real-pp` PASS. **`EV4101=0`, `utf8=0`, `NIAH=True` 3/3:**
     - `64K` без stage (v1): TTFT `99.711s`, `verify 76.91 ms`, `dec 72.78 t/s`.
     - **`64K` с `33 MiB` stage (`c122c_v2_hostkv_64k.json`):** TTFT **`33.202s` (`3.00×` к v1, `+1.27s / +4.0%` к VRAM)**, `verify` **`76.73 ms` (`+3.34 ms`)**, `dec` **`73.88 t/s` (`−3.9%`)**.
