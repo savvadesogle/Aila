@@ -1416,7 +1416,11 @@ public:
                       !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             return false;
         } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
-            const int curLen = cache->CurrentLength();
+            // Use PipelineTailLength() (Stage 1), NOT CurrentLength() (Stage 0):
+            // during SpecPingPong, Stage 0's rejected-row rewind is deferred until
+            // its next RunMuseSpecStage0 call, while Stage 1 stays strictly synced
+            // with dflash2State->prefix_len.
+            const int curLen = cache->PipelineTailLength();
             if (model->dflash2) {
                 const int cap = model->options.maxSequenceLength;
                 return dflash2State && dflash2Valid && dflash2State->prefix_len == curLen &&
@@ -1656,18 +1660,50 @@ public:
 
                 const bool runTailWorker = (tailMember != nullptr || !pdMembers.empty());
                 if (runTailWorker && s0Member) {
-                    ModelBackend().SubmitPipelineTailTask(runTailFn);
+                    static const bool s_pp_prof = aila::env::read_flag("AILA_MUSE_SPEC_PP_PROF", false);
+                    using PClk = std::chrono::steady_clock;
+                    static PClk::time_point s_prev_end{};
+                    static double s_gap = 0, s_s0 = 0, s_s1 = 0, s_skew = 0, s_tot = 0;
+                    static int s_bn = 0;
+                    const auto t_b0 = s_pp_prof ? PClk::now() : PClk::time_point{};
+                    PClk::time_point t_t0{}, t_t1{}, t_h0{}, t_h1{};
+                    auto wrappedTail = [&]() {
+                        if (s_pp_prof) t_t0 = PClk::now();
+                        runTailFn();
+                        if (s_pp_prof) t_t1 = PClk::now();
+                    };
+                    ModelBackend().SubmitPipelineTailTask(wrappedTail);
                     std::exception_ptr s0Err;
                     try {
                         auto& s0Ctx = pool->dfCtxs[s0Member];
+                        if (s_pp_prof) t_h0 = PClk::now();
                         df.RunMuseSpecStage0(
                             device.context, ModelBackend(), s0Ctx, s0Chunk, stage0Slot,
                             &pool->pendingDfRb[stage0Slot]);
+                        if (s_pp_prof) t_h1 = PClk::now();
                         pool->pendingDfRb[stage0Slot].valid = false;
                     } catch (...) {
                         s0Err = std::current_exception();
                     }
                     std::exception_ptr tailErr = ModelBackend().WaitPipelineTailTask();
+                    if (s_pp_prof) {
+                        const auto t_b1 = PClk::now();
+                        const auto ms = [](PClk::time_point a, PClk::time_point b) {
+                            return std::chrono::duration<double, std::milli>(b - a).count();
+                        };
+                        if (s_bn > 0) s_gap += ms(s_prev_end, t_b0);
+                        s_prev_end = t_b1;
+                        s_s0 += ms(t_h0, t_h1);
+                        s_s1 += ms(t_t0, t_t1);
+                        s_skew += ms(t_h0, t_t0);
+                        s_tot += ms(t_b0, t_b1);
+                        s_bn += 1;
+                        if (s_bn == 20 || s_bn % 60 == 0) {
+                            const double inv = 1.0 / s_bn;
+                            AILA_LOG_INFO("[MuseSpecPP Beat] n=%d s0=%.2f s1=%.2f skew=%.2f beat=%.2f ms",
+                                          s_bn, s_s0 * inv, s_s1 * inv, s_skew * inv, s_tot * inv);
+                        }
+                    }
                     if (s0Err) std::rethrow_exception(s0Err);
                     if (tailErr) std::rethrow_exception(tailErr);
                 } else if (s0Member) {

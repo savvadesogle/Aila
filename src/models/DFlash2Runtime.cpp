@@ -4277,9 +4277,20 @@ void DFlash2Runtime::RunMuseSpecStage0(
         st0.backend->dflash2_capture_ = {};
     }
 
+    const bool run_prof = aila::env::read_flag("AILA_MUSE_SPEC_PP_PROF", false);
+    const auto t_s0_a = run_prof ? Clock::now() : Clock::time_point{};
     head_target.ForwardVerifyStage0(
         head_ctx, *sctx.muse_session, head_ids_ptr, sctx.verify_ids.data(),
         chunk, slot, aux_src, aux_bytes);
+    if (run_prof) {
+        static double s_s0_sum = 0.0;
+        static int s_s0_cnt = 0;
+        s_s0_sum += elapsed_ms(t_s0_a, Clock::now());
+        s_s0_cnt += 1;
+        if (s_s0_cnt == 20 || s_s0_cnt % 60 == 0) {
+            AILA_LOG_INFO("[MuseSpecPP S0] n=%d avg_s0=%.2f ms", s_s0_cnt, s_s0_sum / s_s0_cnt);
+        }
+    }
 }
 
 DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
@@ -4319,6 +4330,8 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     void* tail_aux_dst = (local_taps > 0) ? st0.tail_aux_recv_buf.data() : nullptr;
     const size_t tail_aux_cap = (local_taps > 0) ? st0.tail_aux_recv_buf.size_bytes() : 0u;
 
+    const bool run_prof = aila::env::read_flag("AILA_MUSE_SPEC_PP_PROF", false);
+    const auto t_p0 = run_prof ? Clock::now() : Clock::time_point{};
     Tensor* verify_logits = nullptr;
     {
         struct TailGuard {
@@ -4334,6 +4347,7 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
         verify_logits = &head_target.ForwardVerifyStageTail(
             *sctx.muse_session, chunk, slot, tail_aux_dst, tail_aux_cap);
     }
+    const auto t_p1 = run_prof ? Clock::now() : Clock::time_point{};
 
     const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
     const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
@@ -4360,6 +4374,7 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
         GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, target_top1);
         evaluate_linear_block_verify(proposals, target_top1, chunk, max_emit_tokens, is_eos, res);
     }
+    const auto t_p2 = run_prof ? Clock::now() : Clock::time_point{};
 
     // Rewind Tail Stage locally; defer Stage 0 rewind to Stage 0's thread!
     if (res.commit_len < chunk) {
@@ -4410,6 +4425,7 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
             sctx.state->lookup_cooldown = 2;
         }
     }
+    const auto t_p3 = run_prof ? Clock::now() : Clock::time_point{};
 
     stats_.verify_steps += 1;
     stats_.total_emitted += static_cast<uint64_t>(res.emitted_tokens.size());
@@ -4424,6 +4440,22 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     if (draft_next_if_continuing && !res.stopped_eos && !res.stopped_budget && res.next_anchor >= 0) {
         DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
                               res.next_anchor, next_sampling, sctx);
+    }
+    if (run_prof) {
+        const auto t_p4 = Clock::now();
+        static double s_p[5]{};
+        static int s_pn = 0;
+        s_p[0] += elapsed_ms(t_p0, t_p1);
+        s_p[1] += elapsed_ms(t_p1, t_p2);
+        s_p[2] += elapsed_ms(t_p2, t_p3);
+        s_p[3] += elapsed_ms(t_p3, t_p4);
+        s_p[4] += elapsed_ms(t_p0, t_p4);
+        s_pn += 1;
+        if (s_pn == 20 || s_pn % 60 == 0) {
+            const double inv = 1.0 / s_pn;
+            AILA_LOG_INFO("[MuseSpecPP S1] n=%d avg_ms(verify=%.2f greedy=%.2f ctx=%.2f draft=%.2f tot=%.2f)",
+                          s_pn, s_p[0]*inv, s_p[1]*inv, s_p[2]*inv, s_p[3]*inv, s_p[4]*inv);
+        }
     }
     return res;
 }
