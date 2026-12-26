@@ -7,10 +7,11 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2d` поверх `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2e` поверх `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C12-2e` (`MuseKvqsa13Global.cpp` `PrefillKeys`):** `2×2 vec8` тайловый `proj_k` (`WG=8 SGs=128`, `0` spill, `EV4101=0`, `utf8=0`, `NIAH=True`, `c122e_v2_kvqsa_128k.json`): `64K` TTFT `33.528→` **`31.913s (−1.615s, +0.208s к dense 31.705s!)`**, `dec 74.05 t/s`; `120K` TTFT `88.302→` **`85.789s (−2.513s, +0.441s к dense 85.348s!)`**, `dec 48.09 t/s`. *(Убрано 85–89% оверхеда prefill; `4×4` давал `86` спиллов и откачен.)*
   - **`C12-2d` + `C11-5` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):** встроил `KVQSA-13Global` в `L0VerifyPlan` (`rows 1..16`, 5 новых многострочных L0-ядер + переиспользование `kvqsa_compact` / `append_muse_gi8_stage2_l0`, `0` spill/priv, `rollback` безопасен внутри `recent_pages=4`), расширил `L0VerifyPlan::kMaxSlots = 4 → 16`. `PpTests --real-pp` PASS. **A/B `DFlash-2 Q5 + INT4Sym lm_head` (`26,26`, `(0,1)`, `EV4101=0`, `utf8=0`, `NIAH=True`, `c122d_df2_{dense,kvqsa}_128k.json`):**
     - `64K (59,831t)`: dense `52.41 t/s` (`verify(16) 99.09 ms`) → **`KVQSA 71.67–73.45 t/s (+36.7..+40.1%)`** (`verify(16) 79.47 ms`, `−19.6 ms`, `−19.8%`, `L0Prof bb=35.854 ms`, `attn_ring=0.158 ms`).
     - `120K (112,859t)`: dense `22.57 t/s` (`verify(16) 118.36 ms`) → **`KVQSA 51.44 t/s (2.28×!)`** (`verify(16) 81.66 ms`, `−36.7 ms`, **`−31.0%`**; рост `64K→120K` всего **`+2.19 ms/step`** vs `+19.27 ms` у dense!).

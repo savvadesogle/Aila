@@ -380,21 +380,78 @@ void MuseKvqsa13Global::PrefillKeys(sycl::queue& q, SessionState& st, int gi,
     const float eps = eps_;
     const int max_b = st.max_blocks;
 
-    // 1. proj_k[r, d] = sum_h normed_x[r, h] * wk[d, h] -> FP32 (1 SG per (r, d))
-    q.parallel_for(
-        sycl::nd_range<1>(static_cast<size_t>(rows) * kDim * 16u, 16u),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int gid = static_cast<int>(it.get_group(0));
-            const int r = gid / kDim;
-            const int d = gid % kDim;
-            const int lane = static_cast<int>(it.get_local_id(0));
-            const bf16* xr = normed_x + static_cast<size_t>(r) * static_cast<size_t>(H);
-            const bf16* wd = wk + static_cast<size_t>(d) * static_cast<size_t>(H);
-            float acc = 0.0f;
-            for (int h = lane; h < H; h += 16) acc += float(xr[h]) * float(wd[h]);
-            acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
-            if (lane == 0) proj_k[static_cast<size_t>(r) * kDim + d] = acc;
-        });
+    // 1. C12-2e: Coalesced vec8 2x2-tiled proj_k[r, d] = sum_h normed_x[r, h] * wk[d, h] -> FP32.
+    //    WG = 8 SGs (128 threads), each SG computes 2 rows x 2 output channels (4 accs -> 0 spills)
+    //    so all 8 SGs share the same 2 normed_x rows in L1 cache.
+    if ((H & 7) == 0 && (kDim & 15) == 0) {
+        const int n8 = H >> 3;
+        const int n_row_tiles = (rows + 1) / 2;
+        const int n_col_tiles = kDim / 16;
+        q.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(n_row_tiles) * static_cast<size_t>(n_col_tiles) * 128u, 128u),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int wg = static_cast<int>(it.get_group(0));
+                const int sg_id = static_cast<int>(it.get_sub_group().get_group_linear_id()); // 0..7
+                const int lane = static_cast<int>(it.get_sub_group().get_local_linear_id());  // 0..15
+                const int ct = wg % n_col_tiles;
+                const int rt = wg / n_col_tiles;
+                const int r0 = rt * 2;
+                const int d0 = ct * 16 + sg_id * 2;
+                const bool has_r1 = (r0 + 1 < rows);
+
+                const bf16* x0 = normed_x + static_cast<size_t>(r0) * static_cast<size_t>(H);
+                const bf16* x1 = normed_x + static_cast<size_t>(r0 + (has_r1 ? 1 : 0)) * static_cast<size_t>(H);
+                const bf16* w0 = wk + static_cast<size_t>(d0) * static_cast<size_t>(H);
+                const bf16* w1 = wk + static_cast<size_t>(d0 + 1) * static_cast<size_t>(H);
+
+                float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+                using v8 = sycl::vec<bf16, 8>;
+                for (int i = lane; i < n8; i += 16) {
+                    const int off = i * 8;
+                    const v8 xv0 = *reinterpret_cast<const v8*>(x0 + off);
+                    const v8 xv1 = *reinterpret_cast<const v8*>(x1 + off);
+                    const v8 wv0 = *reinterpret_cast<const v8*>(w0 + off);
+                    const v8 wv1 = *reinterpret_cast<const v8*>(w1 + off);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const float xf0 = float(xv0[e]), xf1 = float(xv1[e]);
+                        const float wf0 = float(wv0[e]), wf1 = float(wv1[e]);
+                        a00 = sycl::fma(xf0, wf0, a00);
+                        a01 = sycl::fma(xf0, wf1, a01);
+                        a10 = sycl::fma(xf1, wf0, a10);
+                        a11 = sycl::fma(xf1, wf1, a11);
+                    }
+                }
+                const auto sg = it.get_sub_group();
+                a00 = sycl::reduce_over_group(sg, a00, sycl::plus<float>{});
+                a01 = sycl::reduce_over_group(sg, a01, sycl::plus<float>{});
+                a10 = sycl::reduce_over_group(sg, a10, sycl::plus<float>{});
+                a11 = sycl::reduce_over_group(sg, a11, sycl::plus<float>{});
+                if (lane == 0) {
+                    proj_k[static_cast<size_t>(r0) * kDim + d0 + 0] = a00;
+                    proj_k[static_cast<size_t>(r0) * kDim + d0 + 1] = a01;
+                    if (has_r1) {
+                        proj_k[static_cast<size_t>(r0 + 1) * kDim + d0 + 0] = a10;
+                        proj_k[static_cast<size_t>(r0 + 1) * kDim + d0 + 1] = a11;
+                    }
+                }
+            });
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(static_cast<size_t>(rows) * kDim * 16u, 16u),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int gid = static_cast<int>(it.get_group(0));
+                const int r = gid / kDim;
+                const int d = gid % kDim;
+                const int lane = static_cast<int>(it.get_local_id(0));
+                const bf16* xr = normed_x + static_cast<size_t>(r) * static_cast<size_t>(H);
+                const bf16* wd = wk + static_cast<size_t>(d) * static_cast<size_t>(H);
+                float acc = 0.0f;
+                for (int h = lane; h < H; h += 16) acc += float(xr[h]) * float(wd[h]);
+                acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
+                if (lane == 0) proj_k[static_cast<size_t>(r) * kDim + d] = acc;
+            });
+    }
 
     // 2. RMSNorm proj_k with k_norm (1 SG=16 per row)
     q.parallel_for(
