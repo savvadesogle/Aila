@@ -3,6 +3,7 @@
 #include "../utils/EnvUtils.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cmath>
@@ -19,7 +20,25 @@ namespace ops {
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace esimd_ex = sycl::ext::intel::experimental::esimd;
 constexpr auto kA16 = esimd::properties{esimd::alignment<16>};
+
+// C11-3b: LSC streaming hints for GlobalInt8PrefillXmxI8Dpas1BarKernel.
+// StreamMode: 0=default(ca,ca), 1=(st,ca) wins at all contexts, 2=(st,uc) for >=16K global KV.
+template <int StreamMode>
+inline esimd::simd<int8_t, 32> g8_load_kv32(const int8_t* p) {
+    if constexpr (StreamMode == 1) {
+        return esimd_ex::lsc_block_load<int8_t, 32, esimd_ex::lsc_data_size::default_size,
+                                        esimd_ex::cache_hint::streaming,
+                                        esimd_ex::cache_hint::cached>(p);
+    } else if constexpr (StreamMode == 2) {
+        return esimd_ex::lsc_block_load<int8_t, 32, esimd_ex::lsc_data_size::default_size,
+                                        esimd_ex::cache_hint::streaming,
+                                        esimd_ex::cache_hint::uncached>(p);
+    } else {
+        return esimd::block_load<int8_t, 32>(p, kA16);
+    }
+}
 constexpr int kD = 128;
 constexpr int kSplitK = kMuseAttnVerifySplitK; // 16
 constexpr float kLog2e = 1.4426950408889634f;
@@ -1954,7 +1973,8 @@ struct GlobalInt8PrefillXmxI8DpasG16Kernel {
 // C8-1 v6: Full-D128 per thread, 1-barrier double-buffered GQA-16 INT8 dpas<8,4>.
 // Each thread owns 1 row x 4 Q heads x ALL 128 dims -> zero kSBase SLM round-trip,
 // only 1 barrier per 32-key tile (vs 2 in v5, 3 in v4), 16.5 KB total SLM!
-template <bool HasGate, int RowsPerWg>
+// StreamMode (for RowsPerWg==8): 0=ca/ca, 1=st/ca, 2=st/uc.
+template <bool HasGate, int RowsPerWg, int StreamMode = 0>
 struct GlobalInt8PrefillXmxI8Dpas1BarKernel {
     static constexpr int kWg = RowsPerWg * 4; // r_loc=0..RowsPerWg-1, q_qtr=0..3
     static constexpr int kQT = 4;             // 4 Q heads/thread
@@ -2088,13 +2108,22 @@ struct GlobalInt8PrefillXmxI8Dpas1BarKernel {
                     const int ks = tid & 1;
                     const int kd_off = kdh * 64 + ks * 32;
                     esimd::simd<uint32_t, 8> kr[8];
+                    if (StreamMode != 0 && tile_valid == 32) {
+                        const int8_t* kp = k_head + static_cast<size_t>(t0 + sub * 16 + kth * 8) * kD + kd_off;
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int li = sub * 16 + kth * 8 + j;
-                        const int slot = (li < tile_valid) ? (t0 + li) : 0;
-                        esimd::simd<int8_t, 32> qk = esimd::block_load<int8_t, 32>(
-                            k_head + static_cast<size_t>(slot) * kD + kd_off, kA16);
-                        kr[j] = qk.template bit_cast_view<uint32_t>().read();
+                        for (int j = 0; j < 8; ++j) {
+                            esimd::simd<int8_t, 32> qk = g8_load_kv32<StreamMode>(kp + static_cast<size_t>(j) * kD);
+                            kr[j] = qk.template bit_cast_view<uint32_t>().read();
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int li = sub * 16 + kth * 8 + j;
+                            const int slot = (li < tile_valid) ? (t0 + li) : 0;
+                            esimd::simd<int8_t, 32> qk = g8_load_kv32<StreamMode>(
+                                k_head + static_cast<size_t>(slot) * kD + kd_off);
+                            kr[j] = qk.template bit_cast_view<uint32_t>().read();
+                        }
                     }
                     esimd::simd<uint32_t, 64> B_u32;
                     B_u32.template select<32, 1>(0) = g8_transpose_8x4_u32_reg(
@@ -2117,24 +2146,48 @@ struct GlobalInt8PrefillXmxI8Dpas1BarKernel {
                     const int n_half = vt & 1;
                     const int vd_off = v_dh * 64 + n_half * 32;
                     esimd::simd<int8_t, 64> bv[4];
-#pragma unroll
-                    for (int kp_i = 0; kp_i < 2; ++kp_i) {
-                        const int l0 = v_sub * 16 + (kh * 2 + kp_i) * 4;
-                        const int s0 = (l0 + 0 < tile_valid) ? (t0 + l0 + 0) : 0;
-                        const int s1 = (l0 + 1 < tile_valid) ? (t0 + l0 + 1) : 0;
-                        const int s2 = (l0 + 2 < tile_valid) ? (t0 + l0 + 2) : 0;
-                        const int s3 = (l0 + 3 < tile_valid) ? (t0 + l0 + 3) : 0;
-                        esimd::simd<int8_t, 32> q0 = esimd::block_load<int8_t, 32>(v_head + static_cast<size_t>(s0) * kD + vd_off, kA16);
-                        esimd::simd<int8_t, 32> q1 = esimd::block_load<int8_t, 32>(v_head + static_cast<size_t>(s1) * kD + vd_off, kA16);
-                        esimd::simd<int8_t, 32> q2 = esimd::block_load<int8_t, 32>(v_head + static_cast<size_t>(s2) * kD + vd_off, kA16);
-                        esimd::simd<int8_t, 32> q3 = esimd::block_load<int8_t, 32>(v_head + static_cast<size_t>(s3) * kD + vd_off, kA16);
+                    if (StreamMode != 0 && tile_valid == 32) {
+                        const int8_t* vp = v_head + static_cast<size_t>(t0 + v_sub * 16 + kh * 8) * kD + vd_off;
+                        esimd::simd<int8_t, 32> q0 = g8_load_kv32<StreamMode>(vp + 0 * kD);
+                        esimd::simd<int8_t, 32> q1 = g8_load_kv32<StreamMode>(vp + 1 * kD);
+                        esimd::simd<int8_t, 32> q2 = g8_load_kv32<StreamMode>(vp + 2 * kD);
+                        esimd::simd<int8_t, 32> q3 = g8_load_kv32<StreamMode>(vp + 3 * kD);
+                        esimd::simd<int8_t, 32> q4 = g8_load_kv32<StreamMode>(vp + 4 * kD);
+                        esimd::simd<int8_t, 32> q5 = g8_load_kv32<StreamMode>(vp + 5 * kD);
+                        esimd::simd<int8_t, 32> q6 = g8_load_kv32<StreamMode>(vp + 6 * kD);
+                        esimd::simd<int8_t, 32> q7 = g8_load_kv32<StreamMode>(vp + 7 * kD);
 #pragma unroll
                         for (int nt = 0; nt < 4; ++nt) {
                             const int c = nt * 8;
-                            bv[nt].template select<8, 4>(kp_i * 32 + 0) = q0.template select<8, 1>(c);
-                            bv[nt].template select<8, 4>(kp_i * 32 + 1) = q1.template select<8, 1>(c);
-                            bv[nt].template select<8, 4>(kp_i * 32 + 2) = q2.template select<8, 1>(c);
-                            bv[nt].template select<8, 4>(kp_i * 32 + 3) = q3.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(0)  = q0.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(1)  = q1.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(2)  = q2.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(3)  = q3.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(32) = q4.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(33) = q5.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(34) = q6.template select<8, 1>(c);
+                            bv[nt].template select<8, 4>(35) = q7.template select<8, 1>(c);
+                        }
+                    } else {
+#pragma unroll
+                        for (int kp_i = 0; kp_i < 2; ++kp_i) {
+                            const int l0 = v_sub * 16 + (kh * 2 + kp_i) * 4;
+                            const int s0 = (l0 + 0 < tile_valid) ? (t0 + l0 + 0) : 0;
+                            const int s1 = (l0 + 1 < tile_valid) ? (t0 + l0 + 1) : 0;
+                            const int s2 = (l0 + 2 < tile_valid) ? (t0 + l0 + 2) : 0;
+                            const int s3 = (l0 + 3 < tile_valid) ? (t0 + l0 + 3) : 0;
+                            esimd::simd<int8_t, 32> q0 = g8_load_kv32<StreamMode>(v_head + static_cast<size_t>(s0) * kD + vd_off);
+                            esimd::simd<int8_t, 32> q1 = g8_load_kv32<StreamMode>(v_head + static_cast<size_t>(s1) * kD + vd_off);
+                            esimd::simd<int8_t, 32> q2 = g8_load_kv32<StreamMode>(v_head + static_cast<size_t>(s2) * kD + vd_off);
+                            esimd::simd<int8_t, 32> q3 = g8_load_kv32<StreamMode>(v_head + static_cast<size_t>(s3) * kD + vd_off);
+#pragma unroll
+                            for (int nt = 0; nt < 4; ++nt) {
+                                const int c = nt * 8;
+                                bv[nt].template select<8, 4>(kp_i * 32 + 0) = q0.template select<8, 1>(c);
+                                bv[nt].template select<8, 4>(kp_i * 32 + 1) = q1.template select<8, 1>(c);
+                                bv[nt].template select<8, 4>(kp_i * 32 + 2) = q2.template select<8, 1>(c);
+                                bv[nt].template select<8, 4>(kp_i * 32 + 3) = q3.template select<8, 1>(c);
+                            }
                         }
                     }
 #pragma unroll
@@ -3373,20 +3426,29 @@ bool attention_prefill_global_int8_xmx_d128(
             return true;
         }
         if (s_1bar == 2 && rows >= 8) {
+            static const int s_stream_mode = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_STREAM", 2);
             const int rg8 = (rows + 7) / 8;
             const size_t wgs_1b = static_cast<size_t>(rg8) * static_cast<size_t>(num_kv_heads);
-            if (gate_ptr) {
+            const int sm = (s_stream_mode <= 0) ? 0
+                         : (s_stream_mode == 1) ? 1
+                         : (start_pos >= 16384 ? 2 : 1);
+            auto launch_g = [&](auto sm_tag, auto gate_tag) {
+                constexpr int SM = decltype(sm_tag)::value;
+                constexpr bool HG = decltype(gate_tag)::value;
                 q.parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
-                    GlobalInt8PrefillXmxI8Dpas1BarKernel<true, 8>{q_ptr, k_i8, v_i8, k_scale, v_scale,
-                                                                  gate_ptr, out_ptr, rows, start_pos,
-                                                                  num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
-            } else {
-                q.parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
-                    GlobalInt8PrefillXmxI8Dpas1BarKernel<false, 8>{q_ptr, k_i8, v_i8, k_scale, v_scale,
+                    GlobalInt8PrefillXmxI8Dpas1BarKernel<HG, 8, SM>{q_ptr, k_i8, v_i8, k_scale, v_scale,
                                                                    gate_ptr, out_ptr, rows, start_pos,
                                                                    num_heads, num_kv_heads, cache_rows, 0, scale_log2e});
+            };
+            if (gate_ptr) {
+                if (sm == 2) launch_g(std::integral_constant<int, 2>{}, std::true_type{});
+                else if (sm == 1) launch_g(std::integral_constant<int, 1>{}, std::true_type{});
+                else launch_g(std::integral_constant<int, 0>{}, std::true_type{});
+            } else {
+                if (sm == 2) launch_g(std::integral_constant<int, 2>{}, std::false_type{});
+                else if (sm == 1) launch_g(std::integral_constant<int, 1>{}, std::false_type{});
+                else launch_g(std::integral_constant<int, 0>{}, std::false_type{});
             }
             return true;
         }
@@ -3655,20 +3717,36 @@ bool attention_prefill_ring_int8_xmx_d128(
         return true;
     }
     if (s_1bar == 2 && rows >= 8) {
+        static const int s_stream_mode = aila::env::read_int_raw("AILA_MUSE_I8_DPAS_STREAM", 2);
         const int rg8 = (rows + 7) / 8;
         const size_t wgs_1b = static_cast<size_t>(rg8) * static_cast<size_t>(num_kv_heads);
+        const int sm = (s_stream_mode <= 0) ? 0 : 1; // Sliding window fits in L2 -> (st,ca)
         if (gate_ptr) {
-            q.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
-                GlobalInt8PrefillXmxI8Dpas1BarKernel<true, 8>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
-                                                              gate_ptr, out_ptr, rows, rel_start,
-                                                              num_heads, num_kv_heads, vis_len, window, scale_log2e});
+            if (sm == 1)
+                q.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
+                    GlobalInt8PrefillXmxI8Dpas1BarKernel<true, 8, 1>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                                     gate_ptr, out_ptr, rows, rel_start,
+                                                                     num_heads, num_kv_heads, vis_len, window, scale_log2e});
+            else
+                q.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
+                    GlobalInt8PrefillXmxI8Dpas1BarKernel<true, 8, 0>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                                     gate_ptr, out_ptr, rows, rel_start,
+                                                                     num_heads, num_kv_heads, vis_len, window, scale_log2e});
         } else {
-            q.parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
-                GlobalInt8PrefillXmxI8Dpas1BarKernel<false, 8>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
-                                                               gate_ptr, out_ptr, rows, rel_start,
-                                                               num_heads, num_kv_heads, vis_len, window, scale_log2e});
+            if (sm == 1)
+                q.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
+                    GlobalInt8PrefillXmxI8Dpas1BarKernel<false, 8, 1>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                                      gate_ptr, out_ptr, rows, rel_start,
+                                                                      num_heads, num_kv_heads, vis_len, window, scale_log2e});
+            else
+                q.parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs_1b * 32u), sycl::range<1>(32u)),
+                    GlobalInt8PrefillXmxI8Dpas1BarKernel<false, 8, 0>{q_ptr, sc.k_i8, sc.v_i8, sc.k_sc, sc.v_sc,
+                                                                      gate_ptr, out_ptr, rows, rel_start,
+                                                                      num_heads, num_kv_heads, vis_len, window, scale_log2e});
         }
         return true;
     }
