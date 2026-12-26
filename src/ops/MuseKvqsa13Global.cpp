@@ -351,7 +351,7 @@ std::unique_ptr<MuseKvqsa13Global::SessionState> MuseKvqsa13Global::CreateSessio
         q.memset(st->k_raw_ring[static_cast<size_t>(gi)], 0, static_cast<size_t>(kRawRing) * kDim * sizeof(float));
     }
     st->proj_f = sycl::malloc_device<float>(static_cast<size_t>(st->proj_rows_cap) * kProjQKDim, q);
-    st->q_h = sycl::malloc_device<sycl::half>(kHeads * kDim, q);
+    st->q_h = sycl::malloc_device<sycl::half>(16 * kHeads * kDim, q);
     st->scores = sycl::malloc_device<float>(static_cast<size_t>(st->max_blocks), q);
     st->hist = sycl::malloc_device<uint32_t>(kHistBins, q);
     q.memset(st->hist, 0, kHistBins * sizeof(uint32_t));
@@ -1326,6 +1326,468 @@ bool MuseKvqsa13Global::AppendDecodeL0(
         kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "k6 gs");
         ze_group_count_t g{static_cast<uint32_t>(num_kv_heads * kKvqsaSplitK), 1, 1};
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "k6 launch");
+    }
+    return true;
+}
+
+// =========================================================================
+// C12-2d: Multi-row verify (rows in [1..16]) L0 KVQSA-13Global kernels
+// =========================================================================
+namespace {
+
+struct KvqsaVerifyProjQkVec8CtrlKernel {
+    const bf16* normed_x; // [rows, H]
+    const bf16* wqk;      // [640, H]
+    float* proj;          // [rows, 640]
+    int H;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int gid = static_cast<int>(it.get_group(0));
+        const int r = gid / kProjQKDim;
+        const int o = gid % kProjQKDim;
+        const int lane = static_cast<int>(it.get_local_id(0));
+        const bf16* xr = normed_x + static_cast<size_t>(r) * static_cast<size_t>(H);
+        const bf16* wo = wqk + static_cast<size_t>(o) * static_cast<size_t>(H);
+        const int n8 = H >> 3;
+        float acc = 0.0f;
+        for (int i = lane; i < n8; i += 16) {
+            const auto xv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(xr + i * 8);
+            const auto wv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(wo + i * 8);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc = sycl::fma(float(xv[e]), float(wv[e]), acc);
+        }
+        acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>{});
+        if (lane == 0) proj[static_cast<size_t>(r) * kProjQKDim + o] = acc;
+    }
+};
+
+struct KvqsaVerifyNormRingCtrlKernel {
+    const float* proj;
+    const float* norms;
+    sycl::half* q_h; // [rows, 4, 128]
+    float* k_ring;
+    const aurex::GraphControl* d_ctrl;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int gid = static_cast<int>(it.get_group(0));
+        const int r = gid / 5;
+        const int h = gid % 5;
+        const int lane = static_cast<int>(it.get_local_id(0));
+        const int pos = d_ctrl->step + r;
+        const float* src = proj + static_cast<size_t>(r) * kProjQKDim + h * kKvqsaD;
+        float v[8], ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = src[lane + i * 16];
+            ss = sycl::fma(v[i], v[i], ss);
+        }
+        const float inv = sycl::rsqrt(
+            sycl::reduce_over_group(it.get_sub_group(), ss, sycl::plus<float>{}) * (1.0f / 128.0f) + eps);
+        if (h < 4) {
+            const float* qn = norms;
+            sycl::half* dst = q_h + (static_cast<size_t>(r) * 4 + h) * kKvqsaD;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 16;
+                dst[d] = static_cast<sycl::half>((v[i] * inv) * qn[d]);
+            }
+        } else {
+            const float* kn = norms + kKvqsaD;
+            float* rdst = k_ring + static_cast<size_t>(pos & (kRawRing - 1)) * kKvqsaD;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 16;
+                rdst[d] = (v[i] * inv) * kn[d];
+            }
+        }
+    }
+};
+
+struct KvqsaVerifyCloseBlocksCtrlKernel {
+    const float* norms;
+    const float* k_ring;
+    sycl::half* k_blk;
+    const aurex::GraphControl* d_ctrl;
+    int rows;
+    int max_b;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int pos0 = d_ctrl->step;
+        const int b_first = pos0 / kBlockSize;
+        const int b_last = (pos0 + rows) / kBlockSize; // exclusive
+        const int b = b_first + static_cast<int>(it.get_group(0));
+        if (b >= b_last || b < 0 || b >= max_b) return;
+        const int lane = static_cast<int>(it.get_local_id(0));
+        const float* bn = norms + 2 * kKvqsaD;
+        float m[8]{};
+#pragma unroll
+        for (int o = 0; o < kBlockSize; ++o) {
+            const int t = b * kBlockSize + o;
+            const float* src = k_ring + static_cast<size_t>(t & (kRawRing - 1)) * kKvqsaD;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m[i] += src[lane + i * 16];
+        }
+        float ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            m[i] *= 0.25f;
+            ss = sycl::fma(m[i], m[i], ss);
+        }
+        const float inv = sycl::rsqrt(
+            sycl::reduce_over_group(it.get_sub_group(), ss, sycl::plus<float>{}) * (1.0f / 128.0f) + eps);
+        sycl::half* dst = k_blk + static_cast<size_t>(b) * kKvqsaD;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = lane + i * 16;
+            dst[d] = static_cast<sycl::half>((m[i] * inv) * bn[d]);
+        }
+    }
+};
+
+// Scores max_{r in [0..rows-1]} score(q[r], k_blk[b]) into scores[b] + 1024-bin histogram.
+struct KvqsaVerifyScoreHistCtrlKernel {
+    const sycl::half* q_h;
+    const sycl::half* k_blk;
+    float* scores;
+    uint32_t* hist;
+    const aurex::GraphControl* d_ctrl;
+    int rows;
+    int max_b;
+    int min_sparse_pos;
+    int sink_pages;
+    int recent_pages;
+    int top_k;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int pos = d_ctrl->step;
+        if (pos < min_sparse_pos) return;
+        const int seam_page = (pos + 1) / kPageSize;
+        const int sk = (sink_pages < seam_page) ? sink_pages : seam_page;
+        const int rc = (seam_page - recent_pages > sk) ? (seam_page - recent_pages) : sk;
+        const int b_lo = sk * (kPageSize / kBlockSize);
+        const int b_hi_raw = rc * (kPageSize / kBlockSize);
+        const int b_hi = (b_hi_raw < max_b) ? b_hi_raw : max_b;
+        if (b_hi - b_lo <= top_k) return;
+
+        auto& wg_hist = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[kHistBins]>(it.get_group());
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int wg = static_cast<int>(it.get_group(0));
+        for (int i = lid; i < kHistBins; i += 256) wg_hist[i] = 0u;
+        sycl::group_barrier(it.get_group());
+
+        const int sg_id = wg * 16 + (lid >> 4);
+        const int tot_sg = 32 * 16;
+        const int lane = lid & 15;
+        auto sg = it.get_sub_group();
+        const int d0b = lane * 8;
+
+        for (int b = b_lo + sg_id; b < b_hi; b += tot_sg) {
+            const auto kv = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(
+                k_blk + static_cast<size_t>(b) * kKvqsaD + d0b);
+            float fv[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) fv[i] = float(kv[i]);
+
+            float best_sc = 0.0f;
+            for (int r = 0; r < rows; ++r) {
+                const sycl::half* qr = q_h + static_cast<size_t>(r) * 4 * kKvqsaD + d0b;
+                const auto h0 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 0 * kKvqsaD);
+                const auto h1 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 1 * kKvqsaD);
+                const auto h2 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 2 * kKvqsaD);
+                const auto h3 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 3 * kKvqsaD);
+                float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    d0 = sycl::fma(float(h0[i]), fv[i], d0);
+                    d1 = sycl::fma(float(h1[i]), fv[i], d1);
+                    d2 = sycl::fma(float(h2[i]), fv[i], d2);
+                    d3 = sycl::fma(float(h3[i]), fv[i], d3);
+                }
+                d0 = sycl::reduce_over_group(sg, d0, sycl::plus<float>{});
+                d1 = sycl::reduce_over_group(sg, d1, sycl::plus<float>{});
+                d2 = sycl::reduce_over_group(sg, d2, sycl::plus<float>{});
+                d3 = sycl::reduce_over_group(sg, d3, sycl::plus<float>{});
+                const float sc = sycl::fmax(0.0f, d0) + sycl::fmax(0.0f, d1) +
+                                 sycl::fmax(0.0f, d2) + sycl::fmax(0.0f, d3);
+                best_sc = sycl::fmax(best_sc, sc);
+            }
+            if (lane == 0) {
+                scores[b] = best_sc;
+                const uint32_t bin = qsa_score_bin(best_sc);
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                 sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>(wg_hist[bin]).fetch_add(1u);
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        for (int i = lid; i < kHistBins; i += 256) {
+            const uint32_t c = wg_hist[i];
+            if (c > 0u) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                                 sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(hist[i]).fetch_add(c);
+            }
+        }
+    }
+};
+
+// Multi-row Split-K=16 ESIMD dp4a sparse/dense verify Stage-1 INT8 attention.
+// Grid: rows * num_kv_heads * kKvqsaSplitK WGs of 16 threads (16 Q heads sharing 1 KV head).
+struct KvqsaVerifyStage1EsimdDp4aCtrlKernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    const int32_t* active_blocks;
+    const int32_t* active_count;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    const aurex::GraphControl* d_ctrl;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int split = gid % kKvqsaSplitK;
+        const int tmp = gid / kKvqsaSplitK;
+        const int kv_h = tmp % num_kv_heads;
+        const int r = tmp / num_kv_heads;
+        const int head = kv_h * 16 + tid;
+        const int pos0 = d_ctrl->step;
+        const int my_hi = pos0 + r;
+
+        const bf16* qp = q_ptr + (static_cast<size_t>(r) * static_cast<size_t>(num_heads) + head) * kKvqsaD;
+        esimd::simd<float, 128> qf = esimd::convert<float>(esimd::block_load<bf16, 128>(qp, kKvqsaA16));
+        const float amax = esimd::hmax<float>(esimd::abs<float>(qf));
+        const float q_sc = ((amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f) * scale_log2e;
+        const float q_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        esimd::simd<int8_t, 128> q_s8 = esimd::convert<int8_t>(
+            esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(qf * q_inv))));
+        const esimd::simd<int32_t, 32> q_i32 = q_s8.template bit_cast_view<int32_t>().read();
+        const esimd::simd<int32_t, 32> zero32(0);
+
+        const size_t kv_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows);
+        const int8_t* k_h = k_i8 + kv_base * kKvqsaD;
+        const int8_t* v_h = v_i8 + kv_base * kKvqsaD;
+        const float* ks_h = k_scale + kv_base;
+        const float* vs_h = v_scale + kv_base;
+
+        esimd::simd<float, 128> acc(0.0f);
+        float m = -1.0e30f;
+        float l = 0.0f;
+
+        auto visit_tok = [&](int t) SYCL_ESIMD_FUNCTION {
+            const esimd::simd<int32_t, 32> ki = esimd::block_load<int32_t, 32>(
+                reinterpret_cast<const int32_t*>(k_h + static_cast<size_t>(t) * kKvqsaD), kKvqsaA16);
+            const esimd::simd<int32_t, 32> dp = esimd::dp4a<int32_t>(zero32, q_i32, ki);
+            const float s = static_cast<float>(esimd::reduce<int32_t>(dp, std::plus<>{})) * ks_h[t] * q_sc;
+            const float nm = (l == 0.0f) ? s : ((s > m) ? s : m);
+            const float alpha = (l == 0.0f) ? 0.0f : esimd::exp2(m - nm);
+            const float p = esimd::exp2(esimd::max<float>(s - nm, -126.0f));
+            l = l * alpha + p;
+            m = nm;
+            const float pv = p * vs_h[t];
+            esimd::simd<int32_t, 32> vi = esimd::block_load<int32_t, 32>(
+                reinterpret_cast<const int32_t*>(v_h + static_cast<size_t>(t) * kKvqsaD), kKvqsaA16);
+            const esimd::simd<int8_t, 128> vq = vi.template bit_cast_view<int8_t>().read();
+            acc = acc * alpha + pv * esimd::convert<float>(vq);
+        };
+
+        const int nb = *active_count;
+        if (nb >= 0) {
+            const int per = (nb + kKvqsaSplitK - 1) / kKvqsaSplitK;
+            const int b0 = split * per;
+            const int b1 = (b0 + per < nb) ? (b0 + per) : nb;
+            for (int i = b0; i < b1; ++i) {
+                const int tok0 = active_blocks[i] * kBlockSize;
+                visit_tok(tok0 + 0);
+                visit_tok(tok0 + 1);
+                visit_tok(tok0 + 2);
+                visit_tok(tok0 + 3);
+            }
+            if (split == kKvqsaSplitK - 1) {
+                const int tail_start = ((pos0 + 1) / kBlockSize) * kBlockSize;
+                for (int t = tail_start; t <= my_hi; ++t) visit_tok(t);
+            }
+        } else {
+            const int total_keys = my_hi + 1;
+            const int per = (total_keys + kKvqsaSplitK - 1) / kKvqsaSplitK;
+            const int t0 = split * per;
+            const int t1 = (t0 + per < total_keys) ? (t0 + per) : total_keys;
+            for (int t = t0; t < t1; ++t) visit_tok(t);
+        }
+
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kKvqsaSplitK;
+        const size_t ml_idx = static_cast<size_t>(r) * ml_stride +
+                              static_cast<size_t>(head) * kKvqsaSplitK + split;
+        partial_m[ml_idx] = m;
+        partial_l[ml_idx] = l;
+        esimd::block_store<float, 64>(partial_o + ml_idx * kKvqsaD, acc.template select<64, 1>(0).read(), kKvqsaA16);
+        esimd::block_store<float, 64>(partial_o + ml_idx * kKvqsaD + 64, acc.template select<64, 1>(64).read(), kKvqsaA16);
+    }
+};
+
+} // namespace
+
+bool MuseKvqsa13Global::AppendVerifyL0(
+    aurex::Context& actx,
+    ze_command_list_handle_t cl,
+    SessionState& st,
+    int gi,
+    const bf16* normed_x,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    float* partials,
+    const aurex::GraphControl* d_ctrl,
+    int rows,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows) const {
+    if (gi < 0 || gi >= n_global_ || rows < 1 || rows > 16 || num_heads != num_kv_heads * 16) return false;
+    if (false) {
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyProjQkVec8CtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyNormRingCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyCloseBlocksCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaVerifyScoreHistCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaCompactCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyStage1EsimdDp4aCtrlKernel{});
+    }
+
+    const bf16* wqk = w_qk_[static_cast<size_t>(gi)];
+    const float* norms = norms_[static_cast<size_t>(gi)];
+    float* proj = st.proj_f;
+    sycl::half* q_h = st.q_h;
+    float* k_ring = st.k_raw_ring[static_cast<size_t>(gi)];
+    sycl::half* k_blk = st.k_blk[static_cast<size_t>(gi)];
+    float* scores = st.scores;
+    uint32_t* hist = st.hist;
+    int32_t* active_blocks = st.active_blocks;
+    int32_t* active_count = st.active_count;
+    const int H = hidden_;
+    const float eps = eps_;
+    const int max_b = st.max_blocks;
+    const int min_pos = min_sparse_pos_;
+    const int sink_p = sink_pages_;
+    const int rec_p = recent_pages_;
+    const int top_k = top_k_blocks_;
+    const int active_cap = st.active_cap;
+
+    auto bar = [&]() { kvqsa_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "vbar"); };
+
+    {
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyProjQkVec8CtrlKernel>(actx, "kvqsa_v_proj_qk", 4);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(normed_x), &normed_x), "vk1 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(wqk), &wqk), "vk1 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(proj), &proj), "vk1 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(H), &H), "vk1 a3");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk1 gs");
+        ze_group_count_t g{static_cast<uint32_t>(rows * kProjQKDim), 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk1 launch");
+    }
+    bar();
+    {
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyNormRingCtrlKernel>(actx, "kvqsa_v_norm_ring", 6);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(proj), &proj), "vk2 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(norms), &norms), "vk2 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(q_h), &q_h), "vk2 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(k_ring), &k_ring), "vk2 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(d_ctrl), &d_ctrl), "vk2 a4");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(eps), &eps), "vk2 a5");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk2 gs");
+        ze_group_count_t g{static_cast<uint32_t>(rows * 5), 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk2 launch");
+    }
+    bar();
+    {
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyCloseBlocksCtrlKernel>(actx, "kvqsa_v_close_blk", 7);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(norms), &norms), "vk3 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_ring), &k_ring), "vk3 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(k_blk), &k_blk), "vk3 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(d_ctrl), &d_ctrl), "vk3 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(rows), &rows), "vk3 a4");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(max_b), &max_b), "vk3 a5");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(eps), &eps), "vk3 a6");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk3 gs");
+        ze_group_count_t g{static_cast<uint32_t>((rows + kBlockSize - 1) / kBlockSize + 1), 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk3 launch");
+    }
+    bar();
+    {
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyScoreHistCtrlKernel>(actx, "kvqsa_v_score_hist", 11);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_h), &q_h), "vk4 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_blk), &k_blk), "vk4 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(scores), &scores), "vk4 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(hist), &hist), "vk4 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(d_ctrl), &d_ctrl), "vk4 a4");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(rows), &rows), "vk4 a5");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(max_b), &max_b), "vk4 a6");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(min_pos), &min_pos), "vk4 a7");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(sink_p), &sink_p), "vk4 a8");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(rec_p), &rec_p), "vk4 a9");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(top_k), &top_k), "vk4 a10");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "vk4 gs");
+        ze_group_count_t g{32, 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk4 launch");
+    }
+    bar();
+    {
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaCompactCtrlKernel>(actx, "kvqsa_compact", 11);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(scores), &scores), "vk5 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(hist), &hist), "vk5 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(active_blocks), &active_blocks), "vk5 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(active_count), &active_count), "vk5 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(d_ctrl), &d_ctrl), "vk5 a4");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(max_b), &max_b), "vk5 a5");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(min_pos), &min_pos), "vk5 a6");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(sink_p), &sink_p), "vk5 a7");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(rec_p), &rec_p), "vk5 a8");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(top_k), &top_k), "vk5 a9");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(active_cap), &active_cap), "vk5 a10");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "vk5 gs");
+        ze_group_count_t g{1, 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk5 launch");
+    }
+    bar();
+    {
+        const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
+        float* partial_o = partials;
+        float* partial_m = partials + total_qh * kKvqsaSplitK * kKvqsaD;
+        float* partial_l = partial_m + total_qh * kKvqsaSplitK;
+        const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyStage1EsimdDp4aCtrlKernel>(actx, "kvqsa_v_s1_dp4a", 15);
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_ptr), &q_ptr), "vk6 a0");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_i8), &k_i8), "vk6 a1");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_i8), &v_i8), "vk6 a2");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(k_scale), &k_scale), "vk6 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(v_scale), &v_scale), "vk6 a4");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(active_blocks), &active_blocks), "vk6 a5");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(active_count), &active_count), "vk6 a6");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(partial_o), &partial_o), "vk6 a7");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(partial_m), &partial_m), "vk6 a8");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(partial_l), &partial_l), "vk6 a9");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(d_ctrl), &d_ctrl), "vk6 a10");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(num_heads), &num_heads), "vk6 a11");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_kv_heads), &num_kv_heads), "vk6 a12");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(cache_rows), &cache_rows), "vk6 a13");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 14, sizeof(scale_log2e), &scale_log2e), "vk6 a14");
+        kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk6 gs");
+        ze_group_count_t g{static_cast<uint32_t>(rows * num_kv_heads * kKvqsaSplitK), 1, 1};
+        kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk6 launch");
     }
     return true;
 }

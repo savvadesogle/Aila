@@ -3,14 +3,18 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2b `KVQSA-13Global` L0 `dp4a` (`240K 20.26 t/s`, `+39.6%` к dense, `5/5 NIAH=True`!)**, **C11-3b (`1.83 GiB` KV!)**, **C10-2 (`+24.0%` verbatim)**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2d `KVQSA-13Global` в `L0VerifyPlan` (`DFlash-2 Q5`: `64K 71.67–73.45 t/s`, `120K 51.44 t/s / 2.28×!`, `verify(16) −31%`)**, **C11-5 `kMaxSlots=16`**, **C12-2b (`240K 20.26 t/s`, `+39.6%`)**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2b` поверх `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2d` поверх `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C12-2d` + `C11-5` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):** встроил `KVQSA-13Global` в `L0VerifyPlan` (`rows 1..16`, 5 новых многострочных L0-ядер + переиспользование `kvqsa_compact` / `append_muse_gi8_stage2_l0`, `0` spill/priv, `rollback` безопасен внутри `recent_pages=4`), расширил `L0VerifyPlan::kMaxSlots = 4 → 16`. `PpTests --real-pp` PASS. **A/B `DFlash-2 Q5 + INT4Sym lm_head` (`26,26`, `(0,1)`, `EV4101=0`, `utf8=0`, `NIAH=True`, `c122d_df2_{dense,kvqsa}_128k.json`):**
+    - `64K (59,831t)`: dense `52.41 t/s` (`verify(16) 99.09 ms`) → **`KVQSA 71.67–73.45 t/s (+36.7..+40.1%)`** (`verify(16) 79.47 ms`, `−19.6 ms`, `−19.8%`, `L0Prof bb=35.854 ms`, `attn_ring=0.158 ms`).
+    - `120K (112,859t)`: dense `22.57 t/s` (`verify(16) 118.36 ms`) → **`KVQSA 51.44 t/s (2.28×!)`** (`verify(16) 81.66 ms`, `−36.7 ms`, **`−31.0%`**; рост `64K→120K` всего **`+2.19 ms/step`** vs `+19.27 ms` у dense!).
+    - *Находка для `C12-2e`:* в `PrefillKeys` шаг `proj_k` идёт скалярным strided-by-16 циклом (`+1.8s` на `64K`, `+3.0s` на `120K`).
   - **`C12-2b` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlobalKvInt8.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`, opt-in `AILA_MUSE_KVQSA_MODEL`):** встроил `KVQSA-13Global` (`48.8+56.9=105.7 MiB`) внутрь `L0DecodePlan` (6 граф-безопасных L0-ядер, `0` spill, Split-K=16 ESIMD `dp4a` без барьеров/SLM, параллельный compact + авто-сброс `hist`). `PpTests --real-pp` PASS. **`c122b_kvqsa_{128k,240k}.json` (`26,26`, `(0,1)`, `EV4101=0`, `utf8=0`, `5/5 NIAH=True`):**
     - `16K`: **`22.15 t/s`** (`2.02×` к v1) · `32K`: **`22.10 t/s`** (`2.15×`) · `64K`: **`21.82 t/s`** (`2.37×`, `> dense 21.66`) · **`120K`: `21.12 t/s` (`+15.5%` к dense `18.29`)** · **`240K`: `20.26 t/s` (`+39.6%` к dense `14.51`!!)** (`+4.3 ms/tok` на `+212K` контекста!).
   - **`C11-3` + `C11-3b` (`125b755`, плотный `INT8` global KV `32K–240K` + `st/uc` unroll):**

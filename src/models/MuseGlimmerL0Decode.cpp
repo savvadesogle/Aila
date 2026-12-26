@@ -727,7 +727,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
 // Eliminates ~1000+ eager SYCL submissions per verify step across 52 layers.
 // =========================================================================
 struct MuseGlimmerBnb4Backend::L0VerifyPlan {
-    static constexpr size_t kMaxSlots = 4;
+    static constexpr size_t kMaxSlots = 16;
     struct Entry {
         ze_command_list_handle_t cl = nullptr;
         int rows = 0;
@@ -1059,7 +1059,24 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     l0_barrier(cl);
                     if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
 
-                    if (!ops::append_muse_attention_verify_global_int8_d128_ctrl_l0(
+                    const int gi = kvqsa_ ? kvqsa_->GlobalIndex(i) : -1;
+                    if (gi >= 0) {
+                        if (!session.kvqsa_state_) {
+                            session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                        }
+                        if (!kvqsa_->AppendVerifyL0(
+                                actx, cl, *session.kvqsa_state_, gi,
+                                normed_ptr, q_ptr,
+                                kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                                plan.attn_partials, plan.d_ctrl,
+                                rows, nHeads, nKv, kvLayer.rows)) {
+                            throw std::runtime_error("MuseKvqsa13Global::AppendVerifyL0 returned false");
+                        }
+                        l0_barrier(cl);
+                        ops::append_muse_gi8_stage2_l0(
+                            actx, cl, plan.attn_partials, attn_gate_ptr, attn_out_ptr, rows, nHeads);
+                    } else if (!ops::append_muse_attention_verify_global_int8_d128_ctrl_l0(
                             actx, cl, q_ptr,
                             kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
                             kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
