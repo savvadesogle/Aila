@@ -299,6 +299,7 @@ set(CORE_OPS_SOURCES
     src/ops/MuseGlimmerL0Ops.cpp
     src/ops/MusePrefillAttnXmx.cpp
     src/ops/MuseGlobalKvInt8.cpp
+    src/ops/MuseKvqsa13Global.cpp
     src/models/DFlash2DraftModel.cpp
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp

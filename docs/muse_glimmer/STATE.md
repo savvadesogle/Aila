@@ -3,15 +3,17 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C11-3 `120K NIAH=True` (`1.01 GiB` KV!) + C11-3b (`st/uc+unroll`, `+2.3..4.7%`)**, **C10-2 (`+24.0%` verbatim)**, **разбор Zero Engine / basalt / inferzero / b70-lab**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C11-3b `240K NIAH=True` (`1.83 GiB` KV!)**, **C12-2 `KVQSA-13Global` v1 (`16K/32K/64K NIAH=True`, `105.7 MiB`!)**, **C10-2 (`+24.0%` verbatim)**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C11-3b` поверх `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `b9e1f75` (`C12-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2 v1` поверх `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `b9e1f75` (`C12-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
-  - **`C11-3` + `C11-3b` (плотный `INT8` global KV `32K/64K/120K` + `st/uc` unroll):**
+  - **`C12-2` v1 (`MuseKvqsa13Global.{hpp,cpp}`, opt-in `AILA_MUSE_KVQSA_MODEL`):** Apache-2.0 clean-room адаптер для 13 global NoPE-слоёв (`block_size=4`, `4×128`, `rope_theta=0`, `1024-bin` гистограмма, `sink=2p / recent=4p`, `top_k=512`). Загружает `48.8 MiB` (S0, 6L) + `56.9 MiB` (S1, 7L) = **`105.7 MiB`**. `PpTests --real-pp` PASS. **`c122_kvqsa_64k.json` (`26,26`, `(0,1)`, `EV4101=0`): `16K / 32K / 64K` `NIAH=True` 3/3, `utf8=0`** (eager fallback: `10.94 / 10.29 / 9.21 t/s` — следующий шаг `C12-2b`: встроить в `L0DecodePlan` + Split-K `dp4a`!).
+  - **`C11-3` + `C11-3b` (`125b755`, плотный `INT8` global KV `32K–240K` + `st/uc` unroll):**
+    - **`240K` (`226,547t`, `c113b_256k.json`, `26,26`, `(0,1)`, `EV4101=0`):** TTFT **`282.204s (802.8 t/s)`**, decode **`14.51 t/s`**, **`NIAH=True`**, `utf8=0`! KV-пул `256K`: **`872 + 1000 MiB = 1.83 GiB`**! `120K (112,859t)`: TTFT `85.342→` **`84.436s (1,336.6 t/s)`**, decode **`18.29 t/s`**, **`NIAH=True`**.
     - Без правок кода (`c113_128k.json`, `26,26`, `(0,1)`, `EV4101=0`): `32K (29,677t)` **`11.600s (2,558 t/s) / dec 22.44 t/s / NIAH=True`**, `64K (59,831t)` **`31.051s (1,927 t/s) / dec 20.62 t/s / NIAH=True`**, **`120K (112,859t)` `85.342s (1,322 t/s) / dec 18.06 t/s / NIAH=True`**, `utf8=0`. KV-пул `128K`: **`476 + 538 MiB = 1.01 GiB`** суммарно (влезут даже `256K` и `512K`).
     - `C11-3b` (`MuseGlobalKvInt8.cpp`, `AILA_MUSE_I8_DPAS_STREAM=2` default: `st/ca` на `<16K` и 39 sliding-слоях, `st/uc` на `>=16K` global, развёрнутый `tile_valid==32`): `VerifyProf 64K attn_sdpa 243.15→` **`239.03 ms`** (`pos=58368: 237.02 ms`, `sum 365.53→360.68 ms`); чистый A/B (`c113b_nolazy_sm2.json` vs `c113b_sm0.json`, `EV4101=0`): `7K 2.422→` **`2.351s (+3.0%)`**, `14K 4.752→` **`4.617s (+2.9%)`**, `32K 11.783→` **`11.519s (+2.3%)`**, `64K 32.458→` **`31.008s (+4.7%)`**. *(NO-GO: `kWg=64`+`grf_size<256>` ловит TDR; `if (beat)` в `1BAR` дал `+18.5 ms` регресс из-за слома SWSB.)*
   - **Исследование `Zero Engine` + `basalt` + `inferzero` + `b70-optimization-lab` (Gemini Notebook `2b57d6e3-fe8d-4eaa-baf6-80ca53d4032b`):**

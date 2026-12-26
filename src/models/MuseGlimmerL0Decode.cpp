@@ -606,6 +606,9 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
                                                      const int* host_token_ids,
                                                      const L0DecodeRelay* relay) {
     if (!CanUseL0DecodeStage(input_is_hidden, emit_logits)) return false;
+    // C12-2: when KVQSA-13Global is active, fall back to eager decode so global layers
+    // update block keys and run sparse attention when pos >= min_sparse_pos.
+    if (kvqsa_) return false;
 
     void* const want_relay_in_host = (relay && relay->in_hidden_dev && relay->slot_host && relay->bytes > 0)
         ? relay->slot_host : nullptr;

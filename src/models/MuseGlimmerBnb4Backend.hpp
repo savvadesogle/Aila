@@ -6,6 +6,7 @@
 #include "../core/Tensor.hpp"
 #include "../memory/KVCache.hpp"
 #include "../ops/Ops.hpp"
+#include "../ops/MuseKvqsa13Global.hpp"
 #include "../ops/Projection.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "engine/Types.hpp"
@@ -201,6 +202,7 @@ public:
         std::vector<KvLayer> kvLayers_;
         std::unique_ptr<L0DecodePlan, L0DecodePlanDeleter> l0_plan_;
         std::unique_ptr<L0VerifyPlan, L0VerifyPlanDeleter> l0_verify_plan_;
+        std::unique_ptr<ops::MuseKvqsa13Global::SessionState> kvqsa_state_;
         uint64_t l0PlanCompileCount_ = 0;
         int capacity_ = 0;
         int currentLen_ = 0;
@@ -555,6 +557,7 @@ private:
     Tensor verifyLogitsView_;
     Tensor verify_attn_partials_;
     int verify_attn_partials_rows_ = 0;
+    std::unique_ptr<ops::MuseKvqsa13Global> kvqsa_;
 
     int runtime_seq_capacity_ = 0;
     int runtime_hidden_capacity_ = 0;
