@@ -1,6 +1,6 @@
 # Aila — Сборка и запуск (Muse Glimmer 1.5-30B, Intel Arc A770, Windows)
 
-Актуально для связки **`Aila@c2ab495` (`feat/muse-glimmer-15`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)**.
+Актуально для связки **`Aila@3b289cd` (`feat/muse-glimmer-15`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)**.
 
 ---
 
@@ -14,7 +14,7 @@
 | Level Zero SDK | **1.34.0** (`C:/Program Files/LevelZeroSDK/1.34.0`) |
 | Драйвер GPU | `32.0.101.9263` |
 | CPU для сборки | `2× Intel Xeon E5-2699 v3` (36C / 72T, 128 GB RAM) → **`-j 32`** |
-| Модели | `T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym` (target), `Muse-Glimmer-1.5-30B-assistant` (DFlash-2) |
+| Модели | `T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym` (target), `Muse-Glimmer-1.5-30B-assistant` (DFlash-2 Q5), `Muse-Glimmer-1.5-30B-KVQSA-13Global` (sparse 13-global адаптер, `105.7 MiB` VRAM) |
 
 ### ⚠️ Критично: соответствие Level Zero и монитора
 Нумерация **Windows Task Manager не совпадает** с Level Zero (`sycl-ls`).
@@ -175,7 +175,15 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_LM_HEAD_INT4SYM` | `0` | `INT4Sym` g64 `lm_head` (`681.3 MiB`, быстрее NF4/Q8) |
 | `AILA_MUSE_LM_HEAD_NF4` | `0` | `NF4` `lm_head` (`~714 MiB`) |
 | `AILA_PP_SHARED_CTX` | `0` | Общий SYCL-контекст между PP-стадиями (включает L0 relay/argmax) |
-| `AILA_MUSE_VERIFY_GRAPH` | `0` | L0 Command Lists для verify `M=2..16` |
+| `AILA_MUSE_VERIFY_SLIDING_XMX` | `1` | **C13-1:** `xmx::dpas<8,8,float>` BF16 4-row `SplitK=16` для 39 sliding-слоёв `verify(16)` (`64K attn 0.158→0.120 ms`, `o 0.140→0.100 ms`, чат **`+14.4..+19.2%`**, `6/6 PASS`) |
+| `AILA_MUSE_LOOKUP_SPEC_S0` | `1` | **C10-2:** `SpecStage0` предрасчёт на уверенных `Prompt Lookup` стриках (`32,20`: `verbatim +24.0%`, `ru_free +1.3%`, exact) |
+| `AILA_MUSE_RING_MULT` | `2` | **C11-4:** множитель sliding ring (`2/4/8`); `4` даёт rewind до `6,000+` ток. (`+80/+76 MiB/sess`, `0.48s` вместо re-prefill) |
+| `AILA_MUSE_WIRE_I8` | `0` | **C12-4:** INT8 сжатие меж-GPU activation relay (вдвое меньше трафика PP=2, `+0.6..+1.0%` prefill, но `5/6` на `math_exact` → держать `0`) |
+| `AILA_MUSE_KVQSA_MODEL` | — | **C12-2/2b/2d/2e/C13-2:** путь к `Muse-Glimmer-1.5-30B-KVQSA-13Global` (`105.7 MiB` VRAM; `64K verify 73.39 ms`, `120K 75.06 ms`, `240K 79.95 ms / 40.19 t/s`) |
+| `AILA_MUSE_KVQSA_PREFILL` | `0` | **C12-2c v3/v4:** sparse `KVQSA` prefill (`O(T)` вместо `O(T²)`; `120K 85.3→66.3s`, **`240K 282.2→145.9s` (`1.93×`)**, `NIAH=True`) |
+| `AILA_MUSE_KVQSA_PREFILL_MIN_POS` | `16384` | Порог `start_pos` включения sparse `KVQSA` prefill (ниже идёт плотный `1BAR`) |
+| `AILA_MUSE_GLOBAL_KV_HOST` | `0` | **C12-2c:** выгрузка 13 global INT8 KV в pinned Host RAM (`0.00 MiB` global KV VRAM; с `KVQSA_PREFILL=1` использует `~2 MiB` gather-буфер, **`1M ctx`, `240K 153.9s / 47.30 t/s`**) |
+| `AILA_MUSE_VERIFY_GRAPH` | `1` *(реком.)* | L0 Command Lists для verify `M=2..16` (`C11-5`: `kMaxSlots=16`) |
 | `AILA_MUSE_ADAPTIVE_VERIFY` | `0` | Адаптивное обрезание verify-строк (оставлять `0` — после `C1m` `M=8` vs `M=16` разница всего `1.3 ms`) |
 | `AILA_DFLASH2_MODEL` | — | Путь к драфтеру `DFlash-2` |
 | `AILA_DFLASH2_QUANT` | `nf4` | `int4sym` или **`int4sym-all`** (`Q5`, `1352.6 MB`, самый быстрый и лёгкий) |
@@ -233,35 +241,61 @@ C:\aila\Aila\build-server\AilaServer.exe `
   --pp-devices 0,1 --pp-split 26,26 --pp-prefill-micro-chunk 768
 ```
 
-### 5.2 Максимальный Single-Stream Decode (`DFlash-2 Q5`, до `156 tok/s`)
+### 5.2 Максимальный Single-Stream Decode (`DFlash-2 Q5` + `C13-1 XMX` + `SpecStage0`, чат **`+14..19%`**, до `156 tok/s` на шаблонах)
 
 ```powershell
 $env:AILA_DFLASH2_MODEL='T:\models\meta-models\Muse-Glimmer-1.5-30B-assistant'
 $env:AILA_DFLASH2_QUANT='int4sym-all'
 $env:AILA_MUSE_VERIFY_GRAPH='1'
+$env:AILA_MUSE_VERIFY_SLIDING_XMX='1'  # C13-1 (уже default=1)
+$env:AILA_MUSE_LOOKUP_SPEC_S0='1'      # C10-2 (уже default=1)
 $env:AILA_PP_SHARED_CTX='1'
 $env:AILA_MUSE_LM_HEAD_INT4SYM='1'
-$env:AILA_MUSE_ONEDNN_PREFILL='1'
-$env:AILA_MUSE_ONEDNN_S4_INPLACE='1'
-$env:AILA_MUSE_ONEDNN_W4A8='3'          # hybrid (ближе к BF16×s4 по качеству)
-$env:AILA_MUSE_FUSED_SWIGLU_QUANT='1'
-$env:AILA_MUSE_GLOBAL_KV_INT8='1'       # быстрее BF16 KV и −35.2% VRAM при DP4A=1
-$env:AILA_MUSE_RING_PREFILL_INT8='1'
-$env:AILA_MUSE_I8_DPAS_G16='1'
-$env:AILA_MUSE_I8_DPAS_1BAR='2'
-$env:AILA_MUSE_GI8_DECODE_DP4A='1'
+$env:AILA_MUSE_ONEDNN_W4A8='1'         # или '3' (hybrid, ближе к BF16×s4)
 
 C:\aila\Aila\build-server\AilaServer.exe `
   --model T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym `
   --worker C:\aila\Aila\build-aot\AilaWorker.exe `
-  --backend muse_glimmer_nf4 `
+  --backend auto `
   --model-id muse-glimmer `
   --host 127.0.0.1 --port 8080 `
   --context 8192 --sessions 1 --decode-batch-size 1 `
-  --pp-devices 0,1 --pp-split 30,22 --pp-prefill-micro-chunk 768
+  --pp-devices 0,1 --pp-split 32,20 --pp-prefill-micro-chunk 768
 ```
 
-*(Для длинных контекстов `16K–32K` с `DFlash-2` можно использовать `--pp-split 26,26` — проверено, работает чисто без ошибок.)*
+*(**Почему `32,20` vs `26,26`:** для одиночного `DFlash-2` и **`C=2` `PipelineSpecPingPong`** (`--sessions 2`, **`1.78–1.90×`** суммарно) идеален **`32,20`** — Stage 1 несёт `lm_head + DFlash-2 draft`; для **чистого prefill, `B=32` PingPong и длинного контекста** лучше **`26,26`**.)*
+
+### 5.2b Длинный контекст **`64K–240K` (VRAM)** — `KVQSA-13Global` + `KVQSA_PREFILL=1` (`240K`: TTFT `145.9s`, `verify 79.95 ms`, `dec 44.04 t/s`)
+
+```powershell
+$env:AILA_DFLASH2_MODEL='T:\models\meta-models\Muse-Glimmer-1.5-30B-assistant'
+$env:AILA_DFLASH2_QUANT='int4sym-all'
+$env:AILA_MUSE_KVQSA_MODEL='T:\models\meta-models\Muse-Glimmer-1.5-30B-KVQSA-13Global'
+$env:AILA_MUSE_KVQSA_PREFILL='1'
+$env:AILA_MUSE_VERIFY_GRAPH='1'
+$env:AILA_PP_SHARED_CTX='1'
+$env:AILA_MUSE_LM_HEAD_INT4SYM='1'
+
+C:\aila\Aila\build-server\AilaServer.exe `
+  --model T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym `
+  --worker C:\aila\Aila\build-aot\AilaWorker.exe `
+  --backend auto `
+  --model-id muse-glimmer `
+  --host 127.0.0.1 --port 8080 `
+  --context 262144 --sessions 1 --decode-batch-size 1 `
+  --pp-devices 0,1 --pp-split 26,26
+```
+
+### 5.2c Сверхдлинный контекст **`256K–1M` / много `256K` сессий (`HOST_KV=1`)** — `0.00 MiB` global KV VRAM (`240K`: TTFT `153.9s`, `dec 47.30 t/s`)
+
+Тот же пресет, что в 5.2b, плюс одна переменная:
+
+```powershell
+$env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7 GiB на 1M), +33 MiB stage / +2 MiB gather
+# --context 1048576                    # 1M токенов на 2× A770 (ring в VRAM всего 80+76 MiB!)
+```
+
+*(Полезно для агентских правок с откатом >2048 токенов: `$env:AILA_MUSE_RING_MULT='4'` даёт rewind на `6,000+` ток. за `~0.48s` вместо полного re-prefill.)*
 
 ### 5.3 Максимальная многопоточная пропускная способность (`PP=2 PingPong B=32` → `411.75 tok/s` на `2× A770`, `2× PP=2` → `450 tok/s`)
 
