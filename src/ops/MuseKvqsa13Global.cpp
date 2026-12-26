@@ -1392,29 +1392,56 @@ bool MuseKvqsa13Global::AppendDecodeL0(
 // =========================================================================
 namespace {
 
+// C13-2: 4-row x 1-channel vec8 projection (cuts wqk reads 4x vs 1x1, 4 accs -> 0 spills).
 struct KvqsaVerifyProjQkVec8CtrlKernel {
     const bf16* normed_x; // [rows, H]
     const bf16* wqk;      // [640, H]
     float* proj;          // [rows, 640]
+    int rows;
     int H;
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         const int gid = static_cast<int>(it.get_group(0));
-        const int r = gid / kProjQKDim;
+        const int rt = gid / kProjQKDim;
         const int o = gid % kProjQKDim;
+        const int r0 = rt * 4;
+        const int r_valid = (rows - r0 < 4) ? (rows - r0) : 4;
         const int lane = static_cast<int>(it.get_local_id(0));
-        const bf16* xr = normed_x + static_cast<size_t>(r) * static_cast<size_t>(H);
+        const bf16* x0 = normed_x + static_cast<size_t>(r0 + 0) * static_cast<size_t>(H);
+        const bf16* x1 = normed_x + static_cast<size_t>(r0 + (r_valid > 1 ? 1 : 0)) * static_cast<size_t>(H);
+        const bf16* x2 = normed_x + static_cast<size_t>(r0 + (r_valid > 2 ? 2 : 0)) * static_cast<size_t>(H);
+        const bf16* x3 = normed_x + static_cast<size_t>(r0 + (r_valid > 3 ? 3 : 0)) * static_cast<size_t>(H);
         const bf16* wo = wqk + static_cast<size_t>(o) * static_cast<size_t>(H);
         const int n8 = H >> 3;
-        float acc = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        using v8 = sycl::vec<bf16, 8>;
         for (int i = lane; i < n8; i += 16) {
-            const auto xv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(xr + i * 8);
-            const auto wv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(wo + i * 8);
+            const int off = i * 8;
+            const v8 wv = *reinterpret_cast<const v8*>(wo + off);
+            const v8 xv0 = *reinterpret_cast<const v8*>(x0 + off);
+            const v8 xv1 = *reinterpret_cast<const v8*>(x1 + off);
+            const v8 xv2 = *reinterpret_cast<const v8*>(x2 + off);
+            const v8 xv3 = *reinterpret_cast<const v8*>(x3 + off);
 #pragma unroll
-            for (int e = 0; e < 8; ++e) acc = sycl::fma(float(xv[e]), float(wv[e]), acc);
+            for (int e = 0; e < 8; ++e) {
+                const float wf = float(wv[e]);
+                a0 = sycl::fma(float(xv0[e]), wf, a0);
+                a1 = sycl::fma(float(xv1[e]), wf, a1);
+                a2 = sycl::fma(float(xv2[e]), wf, a2);
+                a3 = sycl::fma(float(xv3[e]), wf, a3);
+            }
         }
-        acc = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>{});
-        if (lane == 0) proj[static_cast<size_t>(r) * kProjQKDim + o] = acc;
+        const auto sg = it.get_sub_group();
+        a0 = sycl::reduce_over_group(sg, a0, sycl::plus<float>{});
+        a1 = sycl::reduce_over_group(sg, a1, sycl::plus<float>{});
+        a2 = sycl::reduce_over_group(sg, a2, sycl::plus<float>{});
+        a3 = sycl::reduce_over_group(sg, a3, sycl::plus<float>{});
+        if (lane == 0) {
+            proj[static_cast<size_t>(r0 + 0) * kProjQKDim + o] = a0;
+            if (r_valid > 1) proj[static_cast<size_t>(r0 + 1) * kProjQKDim + o] = a1;
+            if (r_valid > 2) proj[static_cast<size_t>(r0 + 2) * kProjQKDim + o] = a2;
+            if (r_valid > 3) proj[static_cast<size_t>(r0 + 3) * kProjQKDim + o] = a3;
+        }
     }
 };
 
@@ -1529,13 +1556,17 @@ struct KvqsaVerifyScoreHistCtrlKernel {
         if (b_hi - b_lo <= top_k) return;
 
         auto& wg_hist = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[kHistBins]>(it.get_group());
+        // C13-2: Cache q_h[rows, 4, 128] (<= 16 KB) in SLM + run 128 WGs (4 WGs/Xe-core = 64/64 threads).
+        auto& s_q = *sycl::ext::oneapi::group_local_memory_for_overwrite<sycl::half[16 * 4 * kKvqsaD]>(it.get_group());
         const int lid = static_cast<int>(it.get_local_id(0));
         const int wg = static_cast<int>(it.get_group(0));
         for (int i = lid; i < kHistBins; i += 256) wg_hist[i] = 0u;
+        const int q_elems = rows * 4 * kKvqsaD;
+        for (int i = lid; i < q_elems; i += 256) s_q[i] = q_h[i];
         sycl::group_barrier(it.get_group());
 
         const int sg_id = wg * 16 + (lid >> 4);
-        const int tot_sg = 32 * 16;
+        const int tot_sg = 128 * 16;
         const int lane = lid & 15;
         auto sg = it.get_sub_group();
         const int d0b = lane * 8;
@@ -1549,7 +1580,7 @@ struct KvqsaVerifyScoreHistCtrlKernel {
 
             float best_sc = 0.0f;
             for (int r = 0; r < rows; ++r) {
-                const sycl::half* qr = q_h + static_cast<size_t>(r) * 4 * kKvqsaD + d0b;
+                const sycl::half* qr = &s_q[r * 4 * kKvqsaD + d0b];
                 const auto h0 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 0 * kKvqsaD);
                 const auto h1 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 1 * kKvqsaD);
                 const auto h2 = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(qr + 2 * kKvqsaD);
@@ -1747,13 +1778,14 @@ bool MuseKvqsa13Global::AppendVerifyL0(
     auto bar = [&]() { kvqsa_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "vbar"); };
 
     {
-        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyProjQkVec8CtrlKernel>(actx, "kvqsa_v_proj_qk", 4);
+        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyProjQkVec8CtrlKernel>(actx, "kvqsa_v_proj_qk_4x1", 5);
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(normed_x), &normed_x), "vk1 a0");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(wqk), &wqk), "vk1 a1");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(proj), &proj), "vk1 a2");
-        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(H), &H), "vk1 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(rows), &rows), "vk1 a3");
+        kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(H), &H), "vk1 a4");
         kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk1 gs");
-        ze_group_count_t g{static_cast<uint32_t>(rows * kProjQKDim), 1, 1};
+        ze_group_count_t g{static_cast<uint32_t>(((rows + 3) / 4) * kProjQKDim), 1, 1};
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk1 launch");
     }
     bar();
@@ -1798,7 +1830,7 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(rec_p), &rec_p), "vk4 a9");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(top_k), &top_k), "vk4 a10");
         kvqsa_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "vk4 gs");
-        ze_group_count_t g{32, 1, 1};
+        ze_group_count_t g{128, 1, 1};
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk4 launch");
     }
     bar();
