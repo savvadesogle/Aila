@@ -183,6 +183,8 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_KVQSA_PREFILL` | `0` | **C12-2c v3/v4:** sparse `KVQSA` prefill (`O(T)` вместо `O(T²)`; `120K 85.3→66.3s`, **`240K 282.2→145.9s` (`1.93×`)**, `NIAH=True`) |
 | `AILA_MUSE_KVQSA_PREFILL_MIN_POS` | `16384` | Порог `start_pos` включения sparse `KVQSA` prefill (ниже идёт плотный `1BAR`) |
 | `AILA_MUSE_GLOBAL_KV_HOST` | `0` | **C12-2c:** выгрузка 13 global INT8 KV в pinned Host RAM (`0.00 MiB` global KV VRAM; с `KVQSA_PREFILL=1` использует `~2 MiB` gather-буфер, **`1M ctx`, `240K 153.9s / 47.30 t/s`**) |
+| `AILA_MUSE_PREFIX_CACHE` | `0` | **C11-2:** Host-RAM цепочечный `64t`-блочный Radix Prefix Cache (`0.00 MiB` VRAM; `30K` **`11.75→0.83s (14.1×)`**, `64K` **`32.77→0.95s (34.6×)`** repeat / `3.02s` diff-q, работает с `KVQSA` и `--reuse-sessions 0`) |
+| `AILA_MUSE_PREFIX_CACHE_MB` | `4096` | Бюджет Host RAM (MiB) для `AILA_MUSE_PREFIX_CACHE` (LRU-вытеснение листьев) |
 | `AILA_MUSE_VERIFY_GRAPH` | `1` *(реком.)* | L0 Command Lists для verify `M=2..16` (`C11-5`: `kMaxSlots=16`) |
 | `AILA_MUSE_ADAPTIVE_VERIFY` | `0` | Адаптивное обрезание verify-строк (оставлять `0` — после `C1m` `M=8` vs `M=16` разница всего `1.3 ms`) |
 | `AILA_DFLASH2_MODEL` | — | Путь к драфтеру `DFlash-2` |

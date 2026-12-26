@@ -7,6 +7,7 @@
 #include "../memory/KVCache.hpp"
 #include "../ops/Ops.hpp"
 #include "../ops/MuseKvqsa13Global.hpp"
+#include "MusePrefixCache.hpp"
 #include "../ops/Projection.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "engine/Types.hpp"
@@ -209,6 +210,7 @@ public:
         int currentLen_ = 0;
         int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
+        std::vector<int> token_history_;
         // Follower-stage sessions created by the pipeline head (one per peer).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
@@ -291,7 +293,8 @@ public:
                     const int* tokenIdsDevice, int count,
                     const int* host_token_ids = nullptr,
                     bool skip_logits_d2d_if_l0_argmax = false,
-                    bool keep_logits_on_tail_stage = false);
+                    bool keep_logits_on_tail_stage = false,
+                    bool save_prefix_checkpoint = true);
     bool ConsumeLastL0Argmax(int* out_token_id) noexcept {
         if (last_l0_argmax_rows_ != 1) return false;
         if (out_token_id) *out_token_id = last_l0_argmax_[0].index;
@@ -304,6 +307,9 @@ public:
         last_l0_argmax_rows_ = 0;
         return true;
     }
+    bool PrefixCacheEnabled() const noexcept { return prefix_cache_ && prefix_cache_->Enabled(); }
+    int TryRestorePrefixCache(Context& ctx, Session& session, const int* incoming_tokens, int max_skip);
+
     // Default session for the legacy single-session API (EngineGeneration
     // DFlash 2 path and diagnostics); created lazily and owned by the backend.
     Session& DefaultSession(Context& ctx);
@@ -565,6 +571,8 @@ private:
     Tensor host_kv_stage_vs_;
     int host_kv_stage_rows_ = 0;
     std::unique_ptr<ops::MuseKvqsa13Global> kvqsa_;
+    std::unique_ptr<aila::muse::MusePrefixCache> prefix_cache_;
+    std::vector<aila::muse::MusePrefixCache::StageKvView> BuildPrefixCacheViews(Session& session) const;
 
     int runtime_seq_capacity_ = 0;
     int runtime_hidden_capacity_ = 0;

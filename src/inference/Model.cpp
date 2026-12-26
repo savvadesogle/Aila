@@ -1185,18 +1185,43 @@ private:
         try {
             EnsureGpuResidentAndEvictIdlePeersLocked();
             LogSessionBoundary(context, "pre", static_cast<int>(tokenIds.size()), prefillRemaining, -1);
-            slot.Ensure(context, tokenIds.size());
+            // C11-2: Host-RAM chained 64-token-block Radix Prefix Cache for Muse Glimmer 1.5.
+            int prefixSkipped = 0;
+            if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                if (ModelBackend().PrefixCacheEnabled() && tokenIds.size() >= 64 &&
+                    !captureLogits && !(sampling && sampling->legacyPrefillLogits)) {
+                    const int maxSkip = (prefillRemaining > 0 && !sampling)
+                        ? static_cast<int>(tokenIds.size())
+                        : static_cast<int>(tokenIds.size()) - 1;
+                    if (maxSkip >= 64) {
+                        prefixSkipped = ModelBackend().TryRestorePrefixCache(
+                            context, *cache, tokenIds.data(), maxSkip);
+                        if (prefixSkipped > 0) {
+                            dflash2Valid = false;
+                        }
+                        if (prefixSkipped == static_cast<int>(tokenIds.size()) &&
+                            prefillRemaining > 0 && !sampling) {
+                            stage.Complete();
+                            device.CheckUsable();
+                            return ExecutionResult{};
+                        }
+                    }
+                }
+            }
+            const int* activeTokenData = tokenIds.data() + prefixSkipped;
+            const size_t activeTokenCount = tokenIds.size() - static_cast<size_t>(prefixSkipped);
+            slot.Ensure(context, activeTokenCount);
             bool skippedTokenIdH2D = false;
             if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                 const bool legacyPrefill = sampling && sampling->legacyPrefillLogits;
-                if (!legacyPrefill && tokenIds.size() == 1 &&
+                if (!legacyPrefill && activeTokenCount == 1 &&
                     ModelBackend().PrepareDecodeGraph(context, *cache)) {
                     skippedTokenIdH2D = true;
                 }
             }
             if (!skippedTokenIdH2D) {
-                context.memcpy_h2d_async(slot.tokenIds.data(), tokenIds.data(),
-                                         tokenIds.size() * sizeof(int));
+                context.memcpy_h2d_async(slot.tokenIds.data(), activeTokenData,
+                                         activeTokenCount * sizeof(int));
             }
             Tensor* forwardedLogits = nullptr;
             const auto backendStart = workSummary ? WorkClock::now() : WorkClock::time_point{};
@@ -1306,12 +1331,14 @@ private:
                     } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                         const bool hasBannedTokens = sampling && sampling->bannedTokenIds && !sampling->bannedTokenIds->empty();
                         const bool skipD2D =
-                            (tokenIds.size() == 1 && sampling != nullptr &&
+                            (activeTokenCount == 1 && sampling != nullptr &&
                              !sampling->config.do_sample && !hasBannedTokens && !captureLogits);
+                        const bool savePrefixCkpt = (tokenIds.size() >= 2 || prefixSkipped > 0);
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),
-                            static_cast<int>(tokenIds.size()),
-                            tokenIds.data(), skipD2D, /*keep_logits_on_tail_stage=*/false);
+                            static_cast<int>(activeTokenCount),
+                            activeTokenData, skipD2D, /*keep_logits_on_tail_stage=*/false,
+                            savePrefixCkpt);
                     } else {
                         forwardedLogits = &ModelBackend().Forward(
                             context, *cache, slot.tokenIds.data_as<int>(),

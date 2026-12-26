@@ -3,14 +3,18 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2c v3/v4 sparse `KVQSA` prefill + `~2 MiB` VRAM gather (`1M` ctx, `240K` TTFT `282→145.9s` VRAM / `301→153.9s` `HOST_KV=1`, `dec 47.30 t/s`, `3.26×`!)**, **C13-2**, **C13-1**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C11-2 Host-RAM 64t-block Radix Prefix Cache (`64K` TTFT `32.77s → 0.95s` / `34.6×` repeat, `3.02s` / `10.8×` diff-q, `30K` `11.75s → 0.83–0.92s` / `12.8–14.1×`, `0.00 MiB` VRAM, `EV4101=0`)**, **C12-2c v3/v4**, **C13-2**, **C13-1**!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2c v3/v4` поверх `8c82961` (`C12-2c v2`), `0c6a803` (`C13-2`), `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C11-2` поверх `7eff37a`, `3b289cd` (`C12-2c v3/v4`), `8c82961` (`C12-2c v2`), `0c6a803` (`C13-2`), `c1a5f61` (`C13-1`), `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C11-2` (`MusePrefixCache.{hpp,cpp}`, `MuseGlimmerBnb4Backend.{hpp,cpp}`, `Model.cpp`, `CMakeLists.txt`, opt-in `AILA_MUSE_PREFIX_CACHE=0`, `AILA_MUSE_PREFIX_CACHE_MB=4096`):** цепочечный `64t`-блочный Host-RAM Radix Prefix Cache (`0.00 MiB` доп. VRAM, глобальные INT8 KV дельты + sliding ring `2048t` + `KVQSA` `k_blk`/`k_raw_ring`, сохранение на каждом чанке префилла `8192t` + финале, LRU-вытеснение листьев, `dflash2Valid=false` на частичном HIT, thread-safe `VerifyChain` под `mu_`). **`c112_v2_kvqsa_df2.json` (`26,26`, `(0,1)`, `--reuse-sessions 0`, `KVQSA + DFlash-2 Q5`, `6/6 NIAH=True`, `utf8=0`, `EV4101=0`):**
+    - **`30K (27,834t)`:** cold `11.747s` → warm diff-q (`COBALT-4800`) **`0.921s (12.8×)`**, warm repeat **`0.832s (14.1×)`** (`517.6 MiB` Host RAM, 4 ноды).
+    - **`64K (59,843t)`:** cold `32.769s` → warm diff-q (7/8 чанков HIT за `313 ms` + `2,499t` хвост) **`3.022s (10.8×)`**, warm repeat (8/8 чанков HIT за `469 ms` + `3t` хвост) **`0.946s (34.6×)`** (`1,066.7 MiB` Host RAM, общая база `0..57344` переиспользуется — `q2` добавил лишь `96.7 MiB`).
+    - *Следующий шаг (`C11-2b`):* сохранять хвост `DFlash-2` `ctx_kv` (`sw=2048`, `<=80 MiB`) внутри `MusePrefixCache`, чтобы на warm HIT сохранялся полный `DFlash-2` decode `45–86 t/s` вместо fallback `22.6 t/s`.
   - **`C12-2c v3/v4` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlimmerBnb4Backend.cpp`, opt-in `AILA_MUSE_KVQSA_PREFILL=0`, `MIN_POS=16384`):** sparse `KVQSA` prefill (`sub=64` строк, `2×2 vec8 Q` + `128`-WG `score_hist` + параллельный `compact` + ESIMD `dp4a`, `O(1)` ключей на строку) + **`~2 MiB` VRAM gather-буфер** при `HOST_KV=1` (убирает `[0..end_pos)` staging-DMA на `>= 16K`, `host_kv_stage_ <= 33 MiB` даже на `1M`!). **`0` spill, `EV4101=0`, `utf8=0`, `NIAH=True`:**
     - **VRAM (`c122cv3_sprefill_240k.json`, `3/3 NIAH=True`):** `64K` **`32.456s` (`1,843 t/s`, `dec 86.51 t/s`)** | **`120K` `66.337s` (`1,701 t/s`, `1.29×` к dense `85.3s`)** | **`240K` `145.947s` (`1,552 t/s`, `1.93×` к dense `282.2s`!, `dec 44.04 t/s`)**.
     - **`HOST_KV=1` на `--context 1048576` (`1M`!, `0.00 MiB` global KV VRAM, `host=3168+3696 MiB`, `33+2 MiB` stage/gather):**

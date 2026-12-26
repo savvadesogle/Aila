@@ -1271,6 +1271,15 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             ctx.queue(), kvqsa_path, cfg.hidden_size, stage_l_begin, stage_l_end,
             topk, min_pos, sink_p, rec_p);
     }
+    // C11-2: Optional Host-RAM 64-token-block Radix Prefix Cache (0.00 MiB VRAM).
+    if (stage_cfg_.is_first_stage() && aila::env::read_flag("AILA_MUSE_PREFIX_CACHE", false)) {
+        const int mb = std::max(64, aila::env::read_int_raw("AILA_MUSE_PREFIX_CACHE_MB", 4096));
+        prefix_cache_ = std::make_unique<aila::muse::MusePrefixCache>(
+            static_cast<size_t>(mb) * 1024ull * 1024ull);
+        AILA_LOG_INFO("[MuseGlimmer] C11-2 PrefixCache enabled: budget=%d MiB Host RAM (64t chained blocks)", mb);
+    } else {
+        prefix_cache_.reset();
+    }
     sessionOwner_ = std::make_shared<const SessionOwner>();
     AILA_LOG_INFO("[MuseGlimmer] Model fully loaded and initialized (%s)",
                   is_int4sym_ ? "int4sym" : "nf4");
@@ -2256,7 +2265,8 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
                                         const int* token_ids_device, int seq_len,
                                         const int* host_token_ids,
                                         bool skip_logits_d2d_if_l0_argmax,
-                                        bool keep_logits_on_tail_stage) {
+                                        bool keep_logits_on_tail_stage,
+                                        bool save_prefix_checkpoint) {
     ValidateSession(session);
     if (&ctx != context_) {
         throw std::invalid_argument(
@@ -2268,18 +2278,31 @@ Tensor& MuseGlimmerBnb4Backend::Forward(Context& ctx, Session& session,
     if (!token_ids_device) {
         throw std::invalid_argument("MuseGlimmerBnb4Backend::Forward: token IDs must be non-null");
     }
+    const int start_pos_hist = session.CurrentLength();
+    Tensor* out_logits = nullptr;
     if (is_pipeline_head()) {
-        return ForwardPipelineHead(ctx, session, token_ids_device, seq_len,
-                                   host_token_ids, skip_logits_d2d_if_l0_argmax,
-                                   keep_logits_on_tail_stage);
+        out_logits = &ForwardPipelineHead(ctx, session, token_ids_device, seq_len,
+                                          host_token_ids, skip_logits_d2d_if_l0_argmax,
+                                          keep_logits_on_tail_stage);
+    } else {
+        ForwardStage(ctx, session, token_ids_device, seq_len, /*input_is_hidden=*/false,
+                     /*emit_logits=*/stage_cfg_.is_last_stage(),
+                     /*emit_all_rows_logits=*/false, /*advance_session=*/true,
+                     /*explicit_start_pos=*/-1, host_token_ids, nullptr, nullptr);
+        logitsView_ = Tensor::view(ctx, buf_.logits.data(),
+                                   {1, static_cast<int64_t>(cfg_.vocab_size)});
+        out_logits = &logitsView_;
     }
-    ForwardStage(ctx, session, token_ids_device, seq_len, /*input_is_hidden=*/false,
-                 /*emit_logits=*/stage_cfg_.is_last_stage(),
-                 /*emit_all_rows_logits=*/false, /*advance_session=*/true,
-                 /*explicit_start_pos=*/-1, host_token_ids, nullptr, nullptr);
-    logitsView_ = Tensor::view(ctx, buf_.logits.data(),
-                               {1, static_cast<int64_t>(cfg_.vocab_size)});
-    return logitsView_;
+    if (host_token_ids && static_cast<int>(session.token_history_.size()) == start_pos_hist) {
+        session.token_history_.insert(session.token_history_.end(), host_token_ids, host_token_ids + seq_len);
+    }
+    if (prefix_cache_ && prefix_cache_->Enabled() && save_prefix_checkpoint && host_token_ids &&
+        session.CurrentLength() >= aila::muse::MusePrefixCache::kMinSaveTokens &&
+        static_cast<int>(session.token_history_.size()) == session.CurrentLength()) {
+        const auto views = BuildPrefixCacheViews(session);
+        prefix_cache_->SaveCheckpoint(session.token_history_, session.CurrentLength(), views);
+    }
+    return *out_logits;
 }
 
 // Executes this stage's owned decoder layers for `rows` tokens. The first
@@ -3589,6 +3612,7 @@ void MuseGlimmerBnb4Backend::Reset(Session& session) {
     // through their own recursive Reset below.
     if (context_) context_->synchronize();
     session.reset();
+    session.token_history_.clear();
     // Keep every follower stage's KV cache length in lockstep with the head.
     for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
         if (session.peer_sessions_[p]) {
@@ -3625,6 +3649,74 @@ void MuseGlimmerBnb4Backend::validate_truncate(const Session& session, int newLe
 
 void MuseGlimmerBnb4Backend::truncate_local(Session& session, int newLength) {
     session.truncate(newLength);
+    if (newLength < static_cast<int>(session.token_history_.size())) {
+        session.token_history_.resize(static_cast<size_t>(std::max(0, newLength)));
+    }
+}
+
+std::vector<aila::muse::MusePrefixCache::StageKvView>
+MuseGlimmerBnb4Backend::BuildPrefixCacheViews(Session& session) const {
+    std::vector<aila::muse::MusePrefixCache::StageKvView> views;
+    auto push_stage = [&](const MuseGlimmerBnb4Backend* b, Session& s) {
+        aila::muse::MusePrefixCache::StageKvView sv;
+        sv.ctx = s.context_;
+        sv.kvqsa = b->kvqsa_.get();
+        if (b->kvqsa_ && !s.kvqsa_state_ && s.context_) {
+            s.kvqsa_state_ = b->kvqsa_->CreateSessionState(s.context_->queue(), s.capacity_);
+        }
+        sv.kvqsa_state = s.kvqsa_state_.get();
+        sv.layers.reserve(s.kvLayers_.size());
+        for (auto& kv : s.kvLayers_) {
+            aila::muse::MusePrefixCache::KvSlice sl;
+            sl.k = kv.k.data();
+            sl.v = kv.v.data();
+            sl.k_scale = kv.int8_kv ? kv.k_scale.data_as<float>() : nullptr;
+            sl.v_scale = kv.int8_kv ? kv.v_scale.data_as<float>() : nullptr;
+            sl.kv_heads = b->cfg_.num_key_value_heads;
+            sl.rows = kv.rows;
+            sl.head_dim = b->cfg_.head_dim;
+            sl.window = kv.window;
+            sl.ring = kv.ring;
+            sl.int8_kv = kv.int8_kv;
+            sl.on_host = kv.on_host;
+            sv.layers.push_back(sl);
+        }
+        views.push_back(std::move(sv));
+    };
+    push_stage(this, session);
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            push_stage(pp_peers_[p].backend.get(), *session.peer_sessions_[p]);
+        }
+    }
+    return views;
+}
+
+int MuseGlimmerBnb4Backend::TryRestorePrefixCache(Context& ctx, Session& session,
+                                                   const int* incoming_tokens, int max_skip) {
+    if (!prefix_cache_ || !prefix_cache_->Enabled() || !incoming_tokens || max_skip < 64) return 0;
+    ValidateSession(session);
+    const int start_pos = session.CurrentLength();
+    if (static_cast<int>(session.token_history_.size()) != start_pos) return 0;
+    const auto views = BuildPrefixCacheViews(session);
+    const int skipped = prefix_cache_->TryRestore(session.token_history_, start_pos, incoming_tokens, max_skip, views);
+    if (skipped <= 0) return 0;
+    session.advance(skipped);
+    session.token_history_.insert(session.token_history_.end(), incoming_tokens, incoming_tokens + skipped);
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            session.peer_sessions_[p]->advance(skipped);
+        }
+    }
+    const auto st = prefix_cache_->GetStats();
+    AILA_LOG_INFO("[MuseGlimmer PrefixCache] HIT start=%d skipped=%d -> pos=%d (hits=%llu/%llu used=%.1f MiB nodes=%zu)",
+                  start_pos, skipped, session.CurrentLength(),
+                  static_cast<unsigned long long>(st.hits),
+                  static_cast<unsigned long long>(st.lookups),
+                  static_cast<double>(st.total_bytes) / (1024.0 * 1024.0),
+                  st.node_count);
+    (void)ctx;
+    return skipped;
 }
 
 int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {

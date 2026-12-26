@@ -319,6 +319,7 @@ set(MODEL_DENSE_SOURCES
     src/models/MuseGlimmerBnb4Backend.cpp
     src/models/MuseGlimmerL0Decode.cpp
     src/models/MuseGlimmerOneDnnPrefill.cpp
+    src/models/MusePrefixCache.cpp
 )
 
 set(MODEL_QWEN35_SOURCES
