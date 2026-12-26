@@ -217,6 +217,16 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
     int rows, int num_heads, int num_kv_heads, int head_dim,
     int cache_rows, int window, bool is_ring);
 
+// C13-1: XMX dpas<8,8> BF16 SplitK=16 4-row Stage-1 kernel for sliding/full verify attention.
+// Writes partial_o/m/l in exact MuseAttnVerifyGqa16Stage2Kernel layout.
+bool append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    const bf16* q_ptr, const bf16* k_cache, const bf16* v_cache,
+    float* partial_o, float* partial_m, float* partial_l,
+    const aurex::GraphControl* d_ctrl,
+    int rows, int num_heads, int num_kv_heads,
+    int cache_rows, int window, bool is_ring, float scale_log2e);
+
 // L0 command-list DFlash-2 tap scatter: [rows, H] -> [rows, num_taps * H] at tap_idx.
 void append_muse_dflash2_scatter_tap_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,

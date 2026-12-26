@@ -3,14 +3,18 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
-## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C12-2d `KVQSA-13Global` в `L0VerifyPlan` (`DFlash-2 Q5`: `64K 71.67–73.45 t/s`, `120K 51.44 t/s / 2.28×!`, `verify(16) −31%`)**, **C11-5 `kMaxSlots=16`**, **C12-2b (`240K 20.26 t/s`, `+39.6%`)**, `0 UTF-8`, `0 Event 4101`!)
+## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C13-1 `XMX dpas<8,8>` sliding verify (`64K 80.79 t/s`, чат `+14–19%`, `6/6 PASS`)**, **C12-2d/e `KVQSA-13Global` (`120K 51.44 t/s / 2.28×!`, prefill `−1.6..−2.5s`)**, **C11-5 `kMaxSlots=16`**, `0 UTF-8`, `0 Event 4101`!)
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C12-2e` поверх `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
+| `C:\aila\Aila` | `feat/muse-glimmer-15` | `C13-1` поверх `355e0b1` (`C12-2e`), `0804a7d` (`C12-2d`), `9cdf616` (`C12-2b`), `7390946` (`C12-2 v1`), `125b755` (`C11-3b`), `3b633b0` (`C10-2`), `3a6dbb9` (`C11-4`), `d35a4e5` (`C10-1b`) | origin `savvadesogle/Aila` — запушено |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b` `SK_MIN_K=16384`, поверх `e9a40f4`, `f8f07aa`) | origin `savvadesogle/Aurex` — запушено |
 
 - **Сессия 26.12:**
+  - **`C13-1` (`MusePrefillAttnXmx.cpp`, `MuseGlimmerL0Ops.{hpp,cpp}`, default `AILA_MUSE_VERIFY_SLIDING_XMX=1`):** `MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel` (`xmx::dpas<8,8,float>` BF16, `4` строки × `8` Q-голов на WG, `12 KB` SLM, `SplitK=16`, `grf_size<256>`, `0` spill/priv, `EV4101=0`). **A/B (`26,26`, `(0,1)`):**
+    - **`64K KVQSA + DFlash-2 Q5`** (`c131_xmx{0,1}_64k.json`, `c131_xmx1_prof200`): `L0:attn` `0.158→` **`0.120 ms (−24.1%)`**, `L0:o` `0.140→` **`0.100 ms (−28.6%, L2-бонус!)`**, `Stage 0 bb` `35.822→` **`34.255 ms (−1.57 ms)`**, `Stage 1 bb+head` `34.937+2.231=37.169 ms`; `verify(16)` `77.69→` **`74.54 ms/step (−3.15 ms)`**, `dec` `73.84→` **`80.79 t/s (+9.4%)`**, `NIAH=True`.
+    - **Живой чат** (`live_c131_chat_xmx{0,1}.json`): `math` `60.43→` **`70.21 (+16.2%)`**, `code` `41.89→` **`47.92 (+14.4%)`**, `ru_free` `32.08→` **`36.96 (+15.2%)`**, `tmpl_r1` `63.94→` **`74.17 (+16.0%)`**, `tmpl_r2` `69.20→` **`82.47 (+19.2%)`**; `verify(16)` `66.13→` **`63.88 ms/step (−2.25 ms)`**, `EAL` `3.798→4.188`.
+    - **Качество `eval_quality_suite.py --configs all_i8_g16 --max-tokens 1536`** (`quality_c131_xmx1.json`): **6/6 PASS**, `UTF8=0`, `EV4101=0`, Jaccard vs `C6-3 v6`: `needle_en 0.990`, `needle_ru 0.932`, `json_strict 0.911`, `summary_en 0.787`, `math_exact 0.694`, `code_unit 0.604 (6/6 stop)`.
   - **`C12-2e` (`MuseKvqsa13Global.cpp` `PrefillKeys`):** `2×2 vec8` тайловый `proj_k` (`WG=8 SGs=128`, `0` spill, `EV4101=0`, `utf8=0`, `NIAH=True`, `c122e_v2_kvqsa_128k.json`): `64K` TTFT `33.528→` **`31.913s (−1.615s, +0.208s к dense 31.705s!)`**, `dec 74.05 t/s`; `120K` TTFT `88.302→` **`85.789s (−2.513s, +0.441s к dense 85.348s!)`**, `dec 48.09 t/s`. *(Убрано 85–89% оверхеда prefill; `4×4` давал `86` спиллов и откачен.)*
   - **`C12-2d` + `C11-5` (`MuseKvqsa13Global.{hpp,cpp}`, `MuseGlimmerL0Decode.cpp`):** встроил `KVQSA-13Global` в `L0VerifyPlan` (`rows 1..16`, 5 новых многострочных L0-ядер + переиспользование `kvqsa_compact` / `append_muse_gi8_stage2_l0`, `0` spill/priv, `rollback` безопасен внутри `recent_pages=4`), расширил `L0VerifyPlan::kMaxSlots = 4 → 16`. `PpTests --real-pp` PASS. **A/B `DFlash-2 Q5 + INT4Sym lm_head` (`26,26`, `(0,1)`, `EV4101=0`, `utf8=0`, `NIAH=True`, `c122d_df2_{dense,kvqsa}_128k.json`):**
     - `64K (59,831t)`: dense `52.41 t/s` (`verify(16) 99.09 ms`) → **`KVQSA 71.67–73.45 t/s (+36.7..+40.1%)`** (`verify(16) 79.47 ms`, `−19.6 ms`, `−19.8%`, `L0Prof bb=35.854 ms`, `attn_ring=0.158 ms`).

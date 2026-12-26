@@ -3105,20 +3105,28 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
     const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);
 
-    if (is_ring) {
-        if (pow2) {
-            append_verify_attn_stage1_ctrl_impl<true, true>(
-                actx, cl, "muse_va1_ring_pow2", q_ptr, k_cache, v_cache,
-                partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+    static const bool s_xmx_verify = aila::env::read_flag("AILA_MUSE_VERIFY_SLIDING_XMX", true);
+    const bool used_xmx = s_xmx_verify && (rows >= 4) &&
+        append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
+            actx, cl, q_ptr, k_cache, v_cache,
+            partial_o, partial_m, partial_l, d_ctrl,
+            rows, num_heads, num_kv_heads, cache_rows, window, is_ring, scale_log2e);
+    if (!used_xmx) {
+        if (is_ring) {
+            if (pow2) {
+                append_verify_attn_stage1_ctrl_impl<true, true>(
+                    actx, cl, "muse_va1_ring_pow2", q_ptr, k_cache, v_cache,
+                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+            } else {
+                append_verify_attn_stage1_ctrl_impl<false, true>(
+                    actx, cl, "muse_va1_ring_gen", q_ptr, k_cache, v_cache,
+                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+            }
         } else {
-            append_verify_attn_stage1_ctrl_impl<false, true>(
-                actx, cl, "muse_va1_ring_gen", q_ptr, k_cache, v_cache,
+            append_verify_attn_stage1_ctrl_impl<false, false>(
+                actx, cl, "muse_va1_lin", q_ptr, k_cache, v_cache,
                 partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
         }
-    } else {
-        append_verify_attn_stage1_ctrl_impl<false, false>(
-            actx, cl, "muse_va1_lin", q_ptr, k_cache, v_cache,
-            partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
     }
     l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "muse_va barrier");
 
