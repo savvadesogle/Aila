@@ -122,6 +122,12 @@ bool append_muse_attention_decode_global_int8_d128_ctrl_l0(
     const aurex::GraphControl* d_ctrl,
     int num_heads, int num_kv_heads, int cache_rows);
 
+// Reused by KVQSA-13Global L0 sparse decode attention (Stage 2 Split-K=16 reduction + sigmoid gate).
+void append_muse_gi8_stage2_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    float* partials, const bf16* gate_ptr, bf16* out_ptr,
+    int rows, int num_heads);
+
 bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* q_ptr,

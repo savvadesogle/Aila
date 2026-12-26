@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <aurex/aurex.hpp>
+#include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
 
 namespace ops {
@@ -102,6 +104,26 @@ public:
         const bf16* gate_ptr,
         bf16* out_ptr,
         int pos,
+        int num_heads,
+        int num_kv_heads,
+        int cache_rows) const;
+
+    // L0 graph-safe decode: appends KVQSA [Q|K] proj + norm + block-close + score/hist +
+    // deterministic compact + Split-K=16 ESIMD dp4a Stage-1 sparse/dense INT8 attention.
+    // Caller must append ops::append_muse_gi8_stage2_l0 afterwards (after a barrier).
+    bool AppendDecodeL0(
+        aurex::Context& actx,
+        ze_command_list_handle_t cl,
+        SessionState& st,
+        int gi,
+        const bf16* normed_x,
+        const bf16* q_ptr,
+        const int8_t* k_i8,
+        const int8_t* v_i8,
+        const float* k_scale,
+        const float* v_scale,
+        float* partials,
+        const aurex::GraphControl* d_ctrl,
         int num_heads,
         int num_kv_heads,
         int cache_rows) const;

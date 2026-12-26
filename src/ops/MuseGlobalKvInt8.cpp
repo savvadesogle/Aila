@@ -3989,6 +3989,37 @@ bool append_muse_attention_decode_global_int8_d128_ctrl_l0(
         d_ctrl, 1, num_heads, num_kv_heads, cache_rows);
 }
 
+void append_muse_gi8_stage2_l0(
+    aurex::Context& actx, ze_command_list_handle_t cl,
+    float* partials, const bf16* gate_ptr, bf16* out_ptr,
+    int rows, int num_heads) {
+    if (false) {
+        actx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            GlobalInt8Stage2Kernel{});
+    }
+    const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kSplitK * kD;
+    const size_t pm_elems = total_qh * kSplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+    const int total_qh_i = static_cast<int>(total_qh);
+    ze_kernel_handle_t z2 = get_or_load_g8<GlobalInt8Stage2Kernel>(
+        actx, "muse_attn_gi8_s2", 6);
+    l0_check_g8(zeKernelSetArgumentValue(z2, 0, sizeof(partial_o), &partial_o), "gi8_s2 a0");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 1, sizeof(partial_m), &partial_m), "gi8_s2 a1");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 2, sizeof(partial_l), &partial_l), "gi8_s2 a2");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 3, sizeof(gate_ptr), &gate_ptr), "gi8_s2 a3");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 4, sizeof(out_ptr), &out_ptr), "gi8_s2 a4");
+    l0_check_g8(zeKernelSetArgumentValue(z2, 5, sizeof(total_qh_i), &total_qh_i), "gi8_s2 a5");
+    l0_check_g8(zeKernelSetGroupSize(z2, GlobalInt8Stage2Kernel::kWg, 1, 1), "gi8_s2 gs");
+    const uint32_t wgs2 = static_cast<uint32_t>(
+        (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) / GlobalInt8Stage2Kernel::kSgsPerWg);
+    ze_group_count_t d2{wgs2, 1, 1};
+    l0_check_g8(zeCommandListAppendLaunchKernel(cl, z2, &d2, nullptr, 0, nullptr), "gi8_s2 launch");
+}
+
 void append_muse_decode_prepare_qkv_global_int8_batch_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     bf16* qkv, int qkv_stride,

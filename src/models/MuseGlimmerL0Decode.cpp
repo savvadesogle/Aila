@@ -445,7 +445,24 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
                 plan->d_ctrl, nHeads, nKv, ring_rows, cfg_.rms_norm_eps);
             l0_barrier(cl);
 
-            if (!ops::append_muse_attention_decode_global_int8_d128_ctrl_l0(
+            const int gi = kvqsa_ ? kvqsa_->GlobalIndex(i) : -1;
+            if (gi >= 0) {
+                if (!session.kvqsa_state_) {
+                    session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                }
+                if (!kvqsa_->AppendDecodeL0(
+                        actx, cl, *session.kvqsa_state_, gi,
+                        normed_ptr, q_ptr,
+                        kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        plan->attn_partials, plan->d_ctrl,
+                        nHeads, nKv, ring_rows)) {
+                    throw std::runtime_error("MuseKvqsa13Global::AppendDecodeL0 returned false");
+                }
+                l0_barrier(cl);
+                ops::append_muse_gi8_stage2_l0(
+                    actx, cl, plan->attn_partials, attn_gate_ptr, attn_out_ptr, 1, nHeads);
+            } else if (!ops::append_muse_attention_decode_global_int8_d128_ctrl_l0(
                     actx, cl, q_ptr,
                     kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
                     kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
@@ -606,9 +623,6 @@ bool MuseGlimmerBnb4Backend::TryForwardL0DecodeStage(Context& ctx, Session& sess
                                                      const int* host_token_ids,
                                                      const L0DecodeRelay* relay) {
     if (!CanUseL0DecodeStage(input_is_hidden, emit_logits)) return false;
-    // C12-2: when KVQSA-13Global is active, fall back to eager decode so global layers
-    // update block keys and run sparse attention when pos >= min_sparse_pos.
-    if (kvqsa_) return false;
 
     void* const want_relay_in_host = (relay && relay->in_hidden_dev && relay->slot_host && relay->bytes > 0)
         ? relay->slot_host : nullptr;
