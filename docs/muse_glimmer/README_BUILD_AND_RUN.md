@@ -2,8 +2,8 @@
 
 > **English version:** [README_BUILD_AND_RUN.en.md](README_BUILD_AND_RUN.en.md)
 
-Актуально для связки **`Aila@9d7591d` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (референс предыдущей ветки: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
-Ветка `feat/muse-glimmer-15-pp3200` = 3 коммита поверх `361388d`: `87e1b3d`, `34cc14b`, `9d7591d` (см. §7 и `reports/pp3200-branch.md`).
+Актуально для связки **`Aila@ba97229` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (референс предыдущей ветки: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
+Ветка `feat/muse-glimmer-15-pp3200` = код `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + доки `46c02f8`, `0963ee0`, `29bcc4d` поверх `361388d` (см. §7 и `reports/pp3200-branch.md`).
 
 ---
 
@@ -360,7 +360,7 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
 
 ## 7. PP3200: prefill-пайплайн (`feat/muse-glimmer-15-pp3200`)
 
-Ветка `feat/muse-glimmer-15-pp3200` = `87e1b3d`, `34cc14b`, `9d7591d` поверх `361388d` (`feat/muse-glimmer-15`).
+Ветка `feat/muse-glimmer-15-pp3200` = код `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + доки `46c02f8`, `0963ee0`, `29bcc4d` поверх `361388d` (`feat/muse-glimmer-15`).
 Полные отчёты: [`reports/pp3200-branch.md`](reports/pp3200-branch.md), [`reports/antigravity-a770-review.md`](reports/antigravity-a770-review.md).
 
 ### 7.1 Prefill pipeline proof in the log
@@ -411,3 +411,23 @@ global-, и ring/sliding-диспетчеры — переструктуриро
 
 - **Численность бит-в-бит:** greedy-вывод `96` токенов на реальной `INT4Sym` 30B модели побитово совпал до/после.
 - Профиль: `attn_sdpa 0.0749 → 0.0704 ms/row` (chunk `768`, pos `3072`); benchy `pp8192 3254 → 3260`, `pp16384 3223 → 3242 t/s`.
+
+### 7.4 `reasoning_effort` по умолчанию — `low` (`ba97229`)
+
+ATEM-шаблон Muse Glimmer не знает `enable_thinking` (0 вхождений в `chat_template.jinja`): он всегда пишет в системный
+промпт `Reasoning strength: N.` из `reasoning_effort` (карта `{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}`) и по
+умолчанию берёт `xhigh` (512). Запрос без `reasoning_effort` и с небольшим `max_tokens` тратил весь бюджет на
+размышления (`finish_reason=length`, пустой `content`); `reasoning_effort=off` давал то же самое, потому что уровень
+просто отбрасывался.
+
+- `src/server/ChatCodec.cpp`: для `ModelFamily::MuseGlimmer` сервер сам передаёт уровень в шаблон — из запроса; для
+  `off`/`none` минимальный тир `low` (выключить размышления шаблон не умеет); иначе `AILA_DEFAULT_REASONING_EFFORT`
+  (дефолт `low`). `minimal`/`max` по-прежнему сводятся к ближайшему тиру шаблона (`low`/`xhigh`).
+- `src/chat/ChatFormatter.cpp`: уровень больше не сбрасывается при `enable_thinking=false`, если у шаблона нет гейта
+  `enable_thinking` (у Qwen4/Qwen3.8 гейт есть — поведение прежнее).
+- Тесты: `AilaServerChatTests` — новый `Muse Glimmer reasoning_effort default and tier routing` (дефолт→8, `low`/
+  `medium`/`high`/`xhigh`→8/32/256/512, `minimal`→8, `max`→512, `off`/`none`→8, `enable_thinking=false`+`high`→256);
+  `AilaChatTests` — кейс на реальном Muse-шаблоне.
+- Смоук (`2× A770`, `INT4Sym`, вопрос «17 * 23», `max_tokens 64`): без `reasoning_effort` — `35` токенов / `stop` /
+  `1.58 s` (до фикса `64` / `length` / пустой `content`); `low` — `35` / `2.0 s`; `xhigh` — `97` / `3.9 s`
+  (`max_tokens 128`).

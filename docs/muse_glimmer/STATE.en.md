@@ -9,13 +9,15 @@ Rules: work only inside `C:\aila`; code and commits in English, answers in Russi
 
 | repo | branch | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15-pp3200` | `9d7591d` on top of `34cc14b`, `87e1b3d` (base `feat/muse-glimmer-15` @ `361388d`) | origin `savvadesogle/Aila` — branch commits pushed; the docs commit — local (the orchestrator pushes it) |
+| `C:\aila\Aila` | `feat/muse-glimmer-15-pp3200` | code `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + docs on top (base `feat/muse-glimmer-15` @ `361388d`) | origin `savvadesogle/Aila` — pushed; the branch head is the docs commit on top of \a97229\ |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b`) | origin — pushed |
 
 - **Commits on branch `feat/muse-glimmer-15-pp3200`:**
   - **`87e1b3d`** `perf(muse): PP prefill pipeline for sub-micro-chunk steps, long-prompt tiers, 16K single-step`
   - **`34cc14b`** `perf(muse): only balance micro-chunks when the uniform tail is tiny`
   - **`9d7591d`** `perf(muse): software-pipeline the INT8 prefill attention tile feed (issue -> compute -> commit)`
+  - **`7f9ff30`** `perf(muse): size the DFlash-2 context scratch to the sliding window` (one 2064-row draft context commit instead of 9x256, `TTFT` with the drafter `1.490 -> 1.469 s`)
+  - **`ba97229`** `fix(server): name a reasoning_effort level for Muse Glimmer (xhigh default spent small budgets on thinking)`
 - **What changed (code):**
   - `MuseGlimmerBnb4Backend.cpp`: the scheduler step `<= micro_chunk` (`count >= 512`) is pipelined too — `micro_chunk = ((count+1)/2 + 63) & ~63`; auto tiers `count < 1024 → 0; <= 3072 → 512; < 6144 → 768; else 1024`; even-chunk balancing only when the uniform tail is `< 128` rows (`34cc14b`); optional tail chunk `AILA_MUSE_PP_TAIL_CHUNK` (default `0` — disabled); the pipeline evidence line at INFO: `[MuseGlimmer PP] Prefill pipeline: count=… micro_chunk=… chunks=… tail=… wire_i8=…`.
   - `InferenceProtocol.hpp` + `ServerConfig.cpp`: `kExtendedMaxPrefillChunkSize` `8192 → 16384`, `--prefill-chunk-size` `1..16384`, Muse+PP default `16384` (`qwen4exp_nf4` stays `8192`, non-PP Muse `512`).

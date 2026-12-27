@@ -50,8 +50,8 @@ C:\aila\Aila\build-server\AilaServer.exe `
 ## Documentation
 
 Branch tree: **https://github.com/savvadesogle/Aila/tree/feat/muse-glimmer-15-pp3200** (code commits `87e1b3d`,
-`34cc14b`, `9d7591d`; docs commit `46c02f8` plus the English translations on the same branch). Links below follow the
-branch head, so they resolve as soon as the translations are on it.
+`34cc14b`, `9d7591d`, `7f9ff30`, `ba97229`; docs commits `46c02f8`, `0963ee0`, `29bcc4d`). Links below follow the
+branch head.
 
 | Document | Language | In repo | On GitHub |
 |---|---|---|---|
@@ -70,8 +70,10 @@ Russian originals of the translated documents (the two English-only docs above h
 
 Commits on the performance branch, on top of `feat/muse-glimmer-15`: `87e1b3d` (pipelined PP prefill, auto
 micro-chunk tiers, 16K `--prefill-chunk-size`), `34cc14b` (micro-chunk balancing for a tiny uniform tail),
-`9d7591d` (software-pipelined INT8 prefill attention tile feed), `46c02f8` (docs head cited by the HF cards).
-The `.en.md` translations were added after `46c02f8`; if a pinned link does not resolve yet, use the branch tree.
+`9d7591d` (software-pipelined INT8 prefill attention tile feed), `7f9ff30` (DFlash-2 draft-context scratch
+sized to the sliding window: one 2064-row commit instead of nine 256-row passes), `ba97229` (the server names
+a `reasoning_effort` level for Muse Glimmer: `low` by default, see section 7.4 of the build guide), plus docs
+commits `46c02f8`, `0963ee0`, `29bcc4d`.
 
 ## Performance — 2× Intel Arc A770
 

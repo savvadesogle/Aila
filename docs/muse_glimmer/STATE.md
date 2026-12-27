@@ -9,13 +9,15 @@
 
 | репо | ветка | HEAD | push |
 |---|---|---|---|
-| `C:\aila\Aila` | `feat/muse-glimmer-15-pp3200` | `9d7591d` поверх `34cc14b`, `87e1b3d` (база `feat/muse-glimmer-15` @ `361388d`) | origin `savvadesogle/Aila` — коммиты ветки запушены; docs-коммит — локально (пушит оркестратор) |
+| `C:\aila\Aila` | `feat/muse-glimmer-15-pp3200` | код `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + доки поверх (база `feat/muse-glimmer-15` @ `361388d`) | origin `savvadesogle/Aila` — запушено; голова ветки = docs-коммит поверх `ba97229` |
 | `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b`) | origin — запушено |
 
 - **Коммиты ветки `feat/muse-glimmer-15-pp3200`:**
   - **`87e1b3d`** `perf(muse): PP prefill pipeline for sub-micro-chunk steps, long-prompt tiers, 16K single-step`
   - **`34cc14b`** `perf(muse): only balance micro-chunks when the uniform tail is tiny`
   - **`9d7591d`** `perf(muse): software-pipeline the INT8 prefill attention tile feed (issue -> compute -> commit)`
+  - **`7f9ff30`** `perf(muse): size the DFlash-2 context scratch to the sliding window` (коммит контекста драфтера одним проходом 2064 строки вместо 9×256, `TTFT` с драфтером `1.490 → 1.469 s`)
+  - **`ba97229`** `fix(server): name a reasoning_effort level for Muse Glimmer (xhigh default spent small budgets on thinking)`
 - **Что изменилось (код):**
   - `MuseGlimmerBnb4Backend.cpp`: шаг планировщика `<= micro_chunk` (`count >= 512`) тоже пайплинится — `micro_chunk = ((count+1)/2 + 63) & ~63`; авто-тиры `count < 1024 → 0; <= 3072 → 512; < 6144 → 768; else 1024`; even-chunk балансировка только при равномерном хвосте `< 128` строк (`34cc14b`); опциональный хвостовой чанк `AILA_MUSE_PP_TAIL_CHUNK` (дефолт `0` — выключен); строка-доказательство пайплайна на INFO: `[MuseGlimmer PP] Prefill pipeline: count=… micro_chunk=… chunks=… tail=… wire_i8=…`.
   - `InferenceProtocol.hpp` + `ServerConfig.cpp`: `kExtendedMaxPrefillChunkSize` `8192 → 16384`, `--prefill-chunk-size` `1..16384`, дефолт Muse+PP `16384` (`qwen4exp_nf4` остаётся `8192`, non-PP Muse `512`).

@@ -2,8 +2,8 @@
 
 > **English translation** of [README_BUILD_AND_RUN.md](README_BUILD_AND_RUN.md) — the Russian original is the source of truth for this branch.
 
-Valid for the pairing **`Aila@9d7591d` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (reference point of the previous branch: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
-The `feat/muse-glimmer-15-pp3200` branch = 3 commits on top of `361388d`: `87e1b3d`, `34cc14b`, `9d7591d` (see §7 and `reports/pp3200-branch.md`).
+Valid for the pairing **`Aila@ba97229` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (reference point of the previous branch: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
+The `feat/muse-glimmer-15-pp3200` branch = code `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + docs `46c02f8`, `0963ee0`, `29bcc4d` on top of `361388d` (see §7 and `reports/pp3200-branch.md`).
 
 ---
 
@@ -360,7 +360,7 @@ Benchmark: `C:\aila\_research\mg15_pp\bench_4gpu_b32.py`.
 
 ## 7. PP3200: the prefill pipeline (`feat/muse-glimmer-15-pp3200`)
 
-The `feat/muse-glimmer-15-pp3200` branch = `87e1b3d`, `34cc14b`, `9d7591d` on top of `361388d` (`feat/muse-glimmer-15`).
+The `feat/muse-glimmer-15-pp3200` branch = code `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + docs `46c02f8`, `0963ee0`, `29bcc4d` on top of `361388d` (`feat/muse-glimmer-15`).
 Full reports: [`reports/pp3200-branch.md`](reports/pp3200-branch.md), [`reports/antigravity-a770-review.md`](reports/antigravity-a770-review.md).
 
 ### 7.1 Prefill pipeline proof in the log
@@ -411,3 +411,24 @@ because the `oneAPI 2026.1` ESIMD front end forbids calls to `sycl_explicit_simd
 
 - **Bit-exactness:** the greedy output of `96` tokens on the real `INT4Sym` 30B model matched bit for bit before/after.
 - Profile: `attn_sdpa 0.0749 → 0.0704 ms/row` (chunk `768`, pos `3072`); benchy `pp8192 3254 → 3260`, `pp16384 3223 → 3242 t/s`.
+
+### 7.4 `reasoning_effort` defaults to `low` (`ba97229`)
+
+The Muse Glimmer ATEM template has no `enable_thinking` at all (0 occurrences in `chat_template.jinja`): it always writes
+`Reasoning strength: N.` into the system prompt from `reasoning_effort` (map `{'low': 8, 'medium': 32, 'high': 256,
+'xhigh': 512}`) and falls back to `xhigh` (512). A request without `reasoning_effort` and a small `max_tokens` spent the
+whole budget on reasoning (`finish_reason=length`, empty `content`); `reasoning_effort=off` behaved the same, because the
+level was simply dropped.
+
+- `src/server/ChatCodec.cpp`: for `ModelFamily::MuseGlimmer` the server names the template level itself — the caller's
+  own; the lowest tier `low` for `off`/`none` (this template cannot switch thinking off); otherwise
+  `AILA_DEFAULT_REASONING_EFFORT` (default `low`). `minimal`/`max` still resolve to the nearest template tier
+  (`low`/`xhigh`).
+- `src/chat/ChatFormatter.cpp`: the level is no longer dropped when `enable_thinking=false` and the template has no
+  `enable_thinking` gate (Qwen4/Qwen3.8 do have the gate — their behaviour is unchanged).
+- Tests: `AilaServerChatTests` — new `Muse Glimmer reasoning_effort default and tier routing` (default->8, `low`/
+  `medium`/`high`/`xhigh`->8/32/256/512, `minimal`->8, `max`->512, `off`/`none`->8, `enable_thinking=false`+`high`->256);
+  `AilaChatTests` — a case on the real Muse template.
+- Smoke (`2x A770`, `INT4Sym`, question "17 * 23", `max_tokens 64`): no `reasoning_effort` — `35` tokens / `stop` /
+  `1.58 s` (before the fix `64` / `length` / empty `content`); `low` — `35` / `2.0 s`; `xhigh` — `97` / `3.9 s`
+  (`max_tokens 128`).
