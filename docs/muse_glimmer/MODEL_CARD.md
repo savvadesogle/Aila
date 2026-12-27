@@ -61,12 +61,14 @@ branch head.
 | Project state, measurements log | English | [`STATE.en.md`](STATE.en.md) | [blob](https://github.com/savvadesogle/Aila/blob/feat/muse-glimmer-15-pp3200/docs/muse_glimmer/STATE.en.md) |
 | Open backlog and open questions | English | [`BACKLOG.en.md`](BACKLOG.en.md) | [blob](https://github.com/savvadesogle/Aila/blob/feat/muse-glimmer-15-pp3200/docs/muse_glimmer/BACKLOG.en.md) |
 | `feat/muse-glimmer-15-pp3200` branch report | English | [`reports/pp3200-branch.en.md`](reports/pp3200-branch.en.md) | [blob](https://github.com/savvadesogle/Aila/blob/feat/muse-glimmer-15-pp3200/docs/muse_glimmer/reports/pp3200-branch.en.md) |
+| Prefill/decode by context length (512–256K) and KV memory (32K–1M) | English | [`CONTEXT_BENCHMARKS.en.md`](CONTEXT_BENCHMARKS.en.md) | [blob](https://github.com/savvadesogle/Aila/blob/feat/muse-glimmer-15-pp3200/docs/muse_glimmer/CONTEXT_BENCHMARKS.en.md) |
 
 Russian originals of the translated documents (the two English-only docs above have none):
 [`README_BUILD_AND_RUN.md`](README_BUILD_AND_RUN.md) **ru**,
 [`STATE.md`](STATE.md) **ru**,
 [`BACKLOG.md`](BACKLOG.md) **ru**,
-[`reports/pp3200-branch.md`](reports/pp3200-branch.md) **ru**.
+[`reports/pp3200-branch.md`](reports/pp3200-branch.md) **ru**,
+[`CONTEXT_BENCHMARKS.md`](CONTEXT_BENCHMARKS.md) **ru**.
 
 Commits on the performance branch, on top of `feat/muse-glimmer-15`: `87e1b3d` (pipelined PP prefill, auto
 micro-chunk tiers, 16K `--prefill-chunk-size`), `34cc14b` (micro-chunk balancing for a tiny uniform tail),
@@ -98,6 +100,40 @@ commits `46c02f8`, `0963ee0`, `29bcc4d`.
   prefill (`AppendTargetContext`) plus the aux-tap transfer, not the prefill itself.
 - These are the author's measurements on 2× Intel Arc A770 with the flags above; this is **not** a third-party
   benchmark, and no other engine's numbers are compared here.
+
+### Prefill/decode by context length and KV memory
+
+Own measurements on the same pair, `--sessions 1`, `--context 270336`, llama-benchy 2 runs + 1 warmup
+(full tables, method and caveats: [`CONTEXT_BENCHMARKS.en.md`](CONTEXT_BENCHMARKS.en.md), log
+`logs/glimmer-20261227-195957.log`; `coherence PASSED`, `Event 4101` = 0):
+
+| Prompt | `pp` t/s | `est_ppt` | | Context | `tg128` t/s |
+|---|---:|---:|---|---|---:|
+| `pp512` | 1 105.28 ± 5.20 | 0.33 s | | 512 | 40.63 ± 2.91 |
+| `pp4096` | 3 005.73 ± 4.52 | 1.36 s | | 4 096 | 29.28 ± 1.60 |
+| `pp8192` | **3 296.53 ± 8.43** | 2.49 s | | 8 192 | 30.17 ± 2.66 |
+| `pp16384` | 3 276.58 ± 4.29 | 5.00 s | | | |
+| `pp32768` | 2 702.38 ± 5.00 | 12.13 s | | | |
+| `pp65536` | 1 989.77 ± 0.24 | 32.94 s | | | |
+| `pp131072` | 1 309.10 ± 1.57 | 100.12 s | | | |
+| `pp262144` | 776.71 ± 0.01 | 337.51 s | | | |
+
+KV pool per session (`--context C`, two stages summed; **pool is per session**, `--sessions N` multiplies it):
+
+| `--context` | KV total (VRAM) | of that global INT8 | ring (sliding, window 2048) |
+|---|---:|---:|---:|
+| 32 768 | 370.5 MiB | 214.5 MiB | 156.0 MiB |
+| 65 536 | 585.0 MiB | 429.0 MiB | 156.0 MiB |
+| 131 072 | 1 014.0 MiB | 858.0 MiB | 156.0 MiB |
+| 262 144 | 1 872.0 MiB | 1 716.0 MiB | 156.0 MiB |
+| 524 288 | 3 588.0 MiB | 3 432.0 MiB | 156.0 MiB |
+| 1 048 576 (max) | 7 020.0 MiB | 6 864.0 MiB | 156.0 MiB |
+
+- `KV(C) ≈ 156 MiB + 6.70 KiB × C` (6 864 B per token, global INT8); the sliding ring is constant.
+- `--context 1048576` loads in VRAM with `host = 0.00 MiB` (one session); fixed items: `lm_head` 681.3 MiB,
+  DFlash-2 `draft_vram 1 352.6 MB`, `runtime_scratch 77.7 MB`, `embed_tokens` on host mmap.
+- Prefill peaks at 8K–16K (≈3.3 K t/s); 32K −18 %, 64K −40 %, 128K −60 %, 256K −76 % (dense attention, KVQSA off).
+- Decode settles at ~29–30 t/s once the context holds 4K–8K tokens (40.6 t/s on a 512-token prompt).
 
 Long-context adapter measurements on the same pair (from the KVQSA card, not re-run here): verify step 73.39 /
 75.06 / 79.95 ms at 64K / 120K / 240K, sparse prefill TTFT 282.2 → 145.9 s at 240K, decode 40.19 t/s at 240K

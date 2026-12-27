@@ -44,6 +44,7 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | [muse_glimmer/BACKLOG.en.md](muse_glimmer/BACKLOG.en.md) | English task backlog and open questions for Muse Glimmer 1.5. Russian original: [BACKLOG.md](muse_glimmer/BACKLOG.md) |
 | [muse_glimmer/HANDOFF_TO_ANTIGRAVITY.en.md](muse_glimmer/HANDOFF_TO_ANTIGRAVITY.en.md) | English handoff brief for the Antigravity agents (Muse Glimmer 1.5). Russian original: [HANDOFF_TO_ANTIGRAVITY.md](muse_glimmer/HANDOFF_TO_ANTIGRAVITY.md) |
 | [muse_glimmer/reports/pp3200-branch.en.md](muse_glimmer/reports/pp3200-branch.en.md) | English report: `feat/muse-glimmer-15-pp3200` (pipelined PP prefill, measurements, rejected variants). Russian original: [pp3200-branch.md](muse_glimmer/reports/pp3200-branch.md) |
+| [muse_glimmer/CONTEXT_BENCHMARKS.en.md](muse_glimmer/CONTEXT_BENCHMARKS.en.md) | Muse Glimmer 1.5 on 2× Arc A770: prefill/decode by context length (512–256K) and KV memory per context (32K–1M). Russian original: [CONTEXT_BENCHMARKS.md](muse_glimmer/CONTEXT_BENCHMARKS.md) |
 | [YOLO26.md](YOLO26.md) | YOLO26 weight conversion, detection CLI/API, and COCO validation |
 | [MULTIGPU_PROBE_README.md](../tools/diagnostics/MULTIGPU_PROBE_README.md) | Standalone Level Zero multi-GPU topology & P2P diagnostic probe |
 
