@@ -112,6 +112,10 @@ class SessionBackend {
 public:
     virtual ~SessionBackend() = default;
     virtual int ContextLength() const = 0;
+    // Head (stage 0) KV cache length. A 2-stage Muse pipeline session reports
+    // the tail stage from ContextLength(); PP ping-pong advances the stages on
+    // alternate beats, so its stage0 check needs the stage-0 length instead.
+    virtual int Stage0ContextLength() const { return ContextLength(); }
     virtual int Capacity() const = 0;
     virtual int VocabSize() const = 0;
     virtual size_t CacheBytes() const = 0;

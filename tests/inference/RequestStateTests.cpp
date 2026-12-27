@@ -84,6 +84,12 @@ struct FakeState {
     int windowExtraBonusCount = 0;
     int windows = 0;
     bool invalidLogitsSize = false;
+    // Muse-like PP ping-pong: ContextLength() reports the tail (stage 1) stage,
+    // Stage0ContextLength() the head stage.
+    bool pingPong = false;
+    bool pingPongStallStage0 = false;
+    std::vector<int> headContext;
+    size_t pingPongSteps = 0;
     std::function<void()> duringForward;
 };
 
@@ -105,6 +111,36 @@ public:
         return model->batchEnabled ? model.get() : nullptr;
     }
     bool SupportsDecodeWindow() const noexcept override { return state->windowEnabled; }
+    bool SupportsPipelinePingPong() const noexcept override { return state->pingPong; }
+    int Stage0ContextLength() const override {
+        return state->pingPong ? static_cast<int>(state->headContext.size()) : ContextLength();
+    }
+    void ExecutePipelinePingPongStep(const std::vector<BackendDecodeInput>& stage0Rows, uint32_t,
+                                     const std::vector<BackendDecodeInput>& tailRows, uint32_t,
+                                     std::vector<ExecutionResult>& tailResults) override {
+        ++state->pingPongSteps;
+        tailResults.clear();
+        for (const auto& row : stage0Rows) {
+            auto* peer = dynamic_cast<FakeBackend*>(row.backend);
+            Expect(peer && peer->model == model, "Fake ping-pong mixed model identities");
+            Expect(peer->state->pingPong, "Fake ping-pong step on a non-ping-pong session");
+            if (!peer->state->pingPongStallStage0) peer->state->headContext.push_back(row.tokenId);
+        }
+        tailResults.reserve(tailRows.size());
+        for (const auto& row : tailRows) {
+            auto* peer = dynamic_cast<FakeBackend*>(row.backend);
+            Expect(peer && peer->model == model, "Fake ping-pong mixed model identities");
+            peer->state->context.push_back(row.tokenId);
+            ExecutionResult result;
+            if (row.sampling) {
+                result.tokenId = peer->state->samplesTaken < peer->state->samples.size()
+                                     ? peer->state->samples[peer->state->samplesTaken]
+                                     : 0;
+                ++peer->state->samplesTaken;
+            }
+            tailResults.push_back(result);
+        }
+    }
     std::optional<DecodeWindowResult> ForwardWindow(int pending, const DecodeWindowSelector& selector,
                                                     int /*maxWidth*/ = 0,
                                                     const SamplingInput* sampling = nullptr) override {
@@ -149,12 +185,14 @@ public:
     void Reset() override {
         if (state->failReset) throw std::runtime_error("fake reset failed");
         state->context.clear();
+        state->headContext.clear();
         ++state->resets;
     }
     int Truncate(int length) override {
         if (state->failTruncate) throw std::runtime_error("fake truncate failed");
         const int actual = length / state->truncateGranularity * state->truncateGranularity;
         state->context.resize(static_cast<size_t>(actual));
+        if (state->pingPong) state->headContext.resize(static_cast<size_t>(actual));
         return state->truncateResultOverride.value_or(actual);
     }
     ExecutionResult Forward(const std::vector<int>& tokenIds,
@@ -164,6 +202,9 @@ public:
         state->inputs.push_back(tokenIds);
         if (!state->incompleteConsume) {
             state->context.insert(state->context.end(), tokenIds.begin(), tokenIds.end());
+            if (state->pingPong) {
+                state->headContext.insert(state->headContext.end(), tokenIds.begin(), tokenIds.end());
+            }
         }
         if (state->duringForward) state->duringForward();
         if (state->failAfterForward) throw std::runtime_error("fake forward failed after consume");
@@ -1609,6 +1650,65 @@ void TestDecodeBatchRejectsPendingDecodeWindow() {
            "Peer request context diverged after batching with drained window request");
 }
 
+void TestPingPongStage0CheckUsesHeadStageLength() {
+    auto model = std::make_shared<FakeModel>();
+    model->batchEnabled = true;
+    auto a = MakeFixture(128, 64, model);
+    auto b = MakeFixture(128, 64, model);
+    a.state->pingPong = true;
+    b.state->pingPong = true;
+    a.state->samples = {9, 10, 11, 12};
+    b.state->samples = {20, 21, 22, 23};
+    auto reqA = RequestState::Create(a.session, {1, 2}, Options(4, 2));
+    auto reqB = RequestState::Create(b.session, {3, 4}, Options(4, 2));
+    const auto pA = reqA->Step();
+    const auto pB = reqB->Step();
+    Expect(pA.tokenId == 9 && pB.tokenId == 20 && reqA->DecodeBatchReady() && reqB->DecodeBatchReady(),
+           "Ping-pong fixtures failed to prefill into decode-batch-ready requests");
+
+    // Prelude: stage 0 only for A. A Muse pipeline session reports the tail
+    // stage from ContextLength(), so the tail length stays at 2 while the head
+    // stage moves to 3.
+    RequestState::PingPongBatchState stateA;
+    (void)RequestState::StepPipelinePingPongBeat({reqA}, 0, stateA, nullptr, 0);
+    Expect(a.state->context.size() == 2 && a.state->headContext.size() == 3 &&
+               reqA->Snapshot().generatedIds == std::vector<int>({9}),
+           "Stage0-only ping-pong beat advanced the tail stage or published a token");
+
+    // Steady state: tail of A overlaps stage 0 of B.
+    RequestState::PingPongBatchState stateB;
+    const auto steps = RequestState::StepPipelinePingPongBeat({reqB}, 1, stateB, &stateA, 0);
+    Expect(steps.size() == 1 && steps.front().tokenId == 10 && a.state->context.size() == 3 &&
+               b.state->headContext.size() == 3 && b.state->context.size() == 2,
+           "Ping-pong steady beat published the wrong token or advanced the wrong stage");
+
+    // Epilogue: drain the tail stage of B.
+    RequestState::PingPongBatchState dummy;
+    const auto tail = RequestState::StepPipelinePingPongBeat({}, 0, dummy, &stateB, 1);
+    Expect(tail.size() == 1 && tail.front().tokenId == 21 && b.state->context.size() == 3,
+           "Ping-pong epilogue did not drain the tail stage");
+    Complete(reqA);
+    Complete(reqB);
+    Expect(a.state->context == std::vector<int>({1, 2, 9, 10, 11, 12}) &&
+               b.state->context == std::vector<int>({3, 4, 20, 21, 22, 23}) &&
+               a.state->headContext == a.state->context && b.state->headContext == b.state->context,
+           "Ping-pong request context diverged after completing both requests");
+
+    // A backend whose stage 0 fails to advance is still a runtime fault.
+    auto c = MakeFixture(128, 64, model);
+    c.state->pingPong = true;
+    c.state->pingPongStallStage0 = true;
+    c.state->samples = {30, 31};
+    auto reqC = RequestState::Create(c.session, {5}, Options(4, 2));
+    Expect(reqC->Step().tokenId == 30 && reqC->DecodeBatchReady(), "Stalled stage0 fixture prefill failed");
+    RequestState::PingPongBatchState stalled;
+    ExpectError(ErrorCode::RuntimeFault, [&] {
+        (void)RequestState::StepPipelinePingPongBeat({reqC}, 0, stalled, nullptr, 0);
+    });
+    Expect(reqC->Snapshot().status == RequestStatus::Failed,
+           "Stalled stage0 ping-pong beat did not retire the request");
+}
+
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"prefill chunk remaining phase metadata", TestPrefillChunkPhaseRemaining},
@@ -1644,6 +1744,8 @@ int main() {
         {"deferred batch callbacks retain all rows and guards", TestDecodeBatchDeferredCallbacksRetainEveryRow},
         {"batch logits row order and transactional admission", TestSessionBatchLogitsAndAdmission},
         {"decode batches reject pending decode windows until drained", TestDecodeBatchRejectsPendingDecodeWindow},
+        {"ping-pong stage0 beat advances the head stage under a tail-reporting ContextLength",
+         TestPingPongStage0CheckUsesHeadStageLength},
     };
     int failures = 0;
     for (const auto& test : tests) {

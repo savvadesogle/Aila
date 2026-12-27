@@ -406,6 +406,16 @@ public:
             return cache->CurrentLength();
         }
     }
+    int Stage0ContextLength() const override {
+        // PP ping-pong advances stage 0 and its tail on alternate beats; the
+        // stage0 rows are checked against the stage-0 cache, which Muse's
+        // ContextLength() (tail stage) does not report.
+        if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            return cache->CurrentLength();
+        } else {
+            return ContextLength();
+        }
+    }
     int Capacity() const override { return model->options.maxSequenceLength; }
     int VocabSize() const override { return model->vocabSize; }
     size_t CacheBytes() const override {

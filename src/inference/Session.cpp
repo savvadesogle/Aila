@@ -17,6 +17,14 @@ int CheckedContextLength(const SessionBackend& backend, int capacity) {
     }
     return length;
 }
+int CheckedStage0ContextLength(const SessionBackend& backend, int capacity) {
+    const int length = backend.Stage0ContextLength();
+    if (length < 0 || length > capacity) {
+        throw Error(ErrorCode::RuntimeFault,
+                    "Session backend reported an invalid stage0 context length");
+    }
+    return length;
+}
 
 void ValidateTokens(const std::vector<int>& tokenIds, int vocabSize) {
     if (tokenIds.empty()) {
@@ -396,7 +404,7 @@ std::vector<ExecutionResult> SessionState::ExecutePipelinePingPongStep(
         if (row.tokenId < 0 || row.tokenId >= session.vocabSize) {
             throw Error(ErrorCode::InvalidArgument, "PP ping-pong stage0 token ID out of range");
         }
-        const int position = CheckedContextLength(*session.backend, session.capacity);
+        const int position = CheckedStage0ContextLength(*session.backend, session.capacity);
         if (position == session.capacity) {
             throw Error(ErrorCode::ContextOverflow, "PP ping-pong stage0 token exceeds context capacity");
         }
@@ -417,7 +425,7 @@ std::vector<ExecutionResult> SessionState::ExecutePipelinePingPongStep(
 
     for (size_t i = 0; i < stage0Rows.size(); ++i) {
         const auto& session = *stage0Rows[i].session;
-        if (CheckedContextLength(*session.backend, session.capacity) != stage0Positions[i] + 1) {
+        if (CheckedStage0ContextLength(*session.backend, session.capacity) != stage0Positions[i] + 1) {
             throw Error(ErrorCode::RuntimeFault, "PP ping-pong stage0 did not advance session length by 1");
         }
     }
