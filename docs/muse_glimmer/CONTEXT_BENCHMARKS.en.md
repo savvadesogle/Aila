@@ -126,6 +126,10 @@ requests go through batched decode. `coherence PASSED`, `Event 4101` = 0, no HTT
   (`runtime_fault: PP ping-pong stage0 did not advance session length by 1`). The stage0 beat is now validated with
   the head stage length (`SessionBackend::Stage0ContextLength()`), and `run_glimmer.ps1` passes
   `AILA_PP_SHARED_CTX=1` even without the drafter.
+- **Cross-check against the older table** (short ~512-token prompt, `tg128`, c16, no drafter): **243.5 t/s** total
+  and 15.28 t/s per stream (peak 248) — matches the previous 234–249 t/s. The gap to the 166 t/s above is prompt
+  length (4K) plus the ramp: at `pp4096`/`tg128` the 16 prefills take ~21 s and the benchy aggregate drops to
+  56.7 t/s; at `pp2048`/`tg128` it is 221.4 t/s; at `pp128`/`tg128` 195.9 t/s (noisy).
 - `--exact-tg` in the patched llama-benchy degrades to plain `max_tokens` (AilaServer has no `ignore_eos`), so some
   requests stop on the stop token before 1024 (802 / 887 / 879 tokens observed); t/s is computed over the tokens
   actually generated.
