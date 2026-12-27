@@ -2614,11 +2614,19 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         // at 768 vs 3257 t/s at 1024, and 15922 tokens 2936 vs 3006 t/s. At 4K
         // (4099 tokens) 768/704 stays the optimum.
         // Balanced uniform micro-chunks (xe-serve PR #493): avoid a tiny tail wave in oneDNN.
+        // Balance only when the uniform schedule would leave a tail too small to
+        // cover its own fixed per-chunk cost (attention KV read + per-layer
+        // launches). A few-hundred-row tail is cheaper than shrinking every chunk:
+        // at 4099 tokens 768 (tail 259) measures ~3050 t/s vs ~2960 t/s at 704
+        // (tail 579), and at 7K/14K/30K the balance never fired anyway.
         static const bool s_even_chunk = aila::env::read_flag("AILA_MUSE_PP_EVEN_CHUNK", true);
         if (s_even_chunk && micro_chunk > 0 && count > micro_chunk) {
             const int n_chunks = (count + micro_chunk - 1) / micro_chunk;
-            const int even = (((count + n_chunks - 1) / n_chunks) + 63) & ~63;
-            micro_chunk = std::min(micro_chunk, std::max(64, even));
+            const int tail = count - (n_chunks - 1) * micro_chunk;
+            if (tail < 128) {
+                const int even = (((count + n_chunks - 1) / n_chunks) + 63) & ~63;
+                micro_chunk = std::min(micro_chunk, std::max(64, even));
+            }
         }
     }
     // Head only: there is no follower to overlap with.
