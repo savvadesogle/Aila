@@ -805,8 +805,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (config.context < 32 || config.context > 1048576) {
         InvalidParam("restart_required.context", "context must be in 32..1048576");
     }
-    if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
-        InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
+    if (config.prefillChunkSize < 1 || config.prefillChunkSize > 16384) {
+        InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..16384");
     }
     if (config.sessions < 1 || config.sessions > 8) {
         InvalidParam("restart_required.sessions", "sessions must be in 1..8");
@@ -1084,7 +1084,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("prefill_chunk_size")) {
             target.restartRequired.prefillChunkSize = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["prefill_chunk_size"], "restart_required.prefill_chunk_size", 1, 8192));
+                RequireUnsignedRange(rr["prefill_chunk_size"], "restart_required.prefill_chunk_size", 1, 16384));
             if (presence) presence->prefillChunkSize = true;
         }
         if (rr.isMember("sessions")) {
@@ -1580,7 +1580,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--context", {}, CliArgKind::Required, "--context N",
      "Session context capacity, 32..1048576 (4096)"},
     {"--prefill-chunk-size", {}, CliArgKind::Required, "--prefill-chunk-size N",
-     "Prefill tokens per scheduler step, 1..8192 (8192 for qwen4exp_nf4, 512 otherwise)"},
+     "Prefill tokens per scheduler step, 1..16384 (16384 for Muse+PP, 8192 for qwen4exp_nf4, 512 otherwise)"},
     {"--mtp", "--no-mtp", CliArgKind::None, "--mtp / --no-mtp",
      "Enable or disable speculative MTP decoding (or --mtp=auto|on|off) (auto)"},
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
@@ -2029,7 +2029,7 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 1048576, name));
             result.cliProvided.context = true;
         } else if (name == "--prefill-chunk-size") {
-            options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
+            options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16384, name));
             result.cliProvided.prefillChunkSize = true;
         } else if (name == "--mtp-max-context") {
             options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 1048576, name));
@@ -2375,8 +2375,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.contextTokens < 32 || options.contextTokens > 1048576) {
         throw std::invalid_argument("--context must be in 32..1048576");
     }
-    if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
-        throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
+    if (options.prefillChunkSize < 1 || options.prefillChunkSize > 16384) {
+        throw std::invalid_argument("--prefill-chunk-size must be in 1..16384");
     }
     if (options.maxSessions < 1 || options.maxSessions > 32) {
         throw std::invalid_argument("--sessions must be in 1..32");
@@ -2488,8 +2488,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         (options.backend == "qwen4exp_nf4" || musePpPipeline)) {
         // Muse Glimmer with PP: the head feeds the whole prompt to the micro-chunk
         // prefill pipeline in one call (the 512-token default never reaches it).
-        // Non-PP Muse keeps the 512 default for session scheduling fairness.
-        options.prefillChunkSize = 8192;
+        // 16384 keeps a 16K prompt in a single pipelined prefill: splitting it
+        // into two scheduler steps adds a full pipeline drain (~370 ms, -7% at
+        // 15922 tokens). Non-PP Muse keeps the 512 default for scheduling fairness.
+        options.prefillChunkSize = musePpPipeline ? 16384u : 8192u;
     }
     {
         // Propagate --prefill-chunk-size / aila-server.json prefill_chunk_size to

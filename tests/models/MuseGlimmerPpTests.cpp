@@ -633,6 +633,53 @@ void run_b3_prefill_pipeline_checks(const std::string& modelDir, const Golden& g
         std::cout << "[PPTest] B3 failure KV consistency (count>window Reset, count<=window keep) OK\n";
     }
 
+    // 5. Short tail chunk (AILA_MUSE_PP_TAIL_CHUNK): the schedule must cover the
+    //    prompt exactly and produce the same KV state and logits as the
+    //    serialized path, for the default tail, an explicit tail and tail off.
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        ScopedEnvVar envTail("AILA_MUSE_PP_TAIL_CHUNK");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "0");
+        set_env("AILA_MUSE_PP_TAIL_CHUNK", "");
+        session->Reset();
+        const auto serTailBase = session->ForwardLogits(prompt1024);
+        require(session->ContextLength() == 1024, "B3 tail baseline 1024 length mismatch");
+
+        for (const char* tail : {"", "0", "64", "192"}) {
+            set_env("AILA_PP_PREFILL_MICRO_CHUNK", "");
+            set_env("AILA_MUSE_PP_TAIL_CHUNK", tail);
+            session->Reset();
+            const auto pipe = session->ForwardLogits(prompt1024);
+            require(session->ContextLength() == 1024,
+                    std::string("B3 tail=") + tail + " length mismatch");
+            const float d = max_abs_diff(pipe, serTailBase);
+            std::cout << "[PPTest] B3 tail=" << (tail[0] ? tail : "default")
+                      << " (1024, auto) max_abs_diff=" << std::fixed << std::setprecision(6) << d
+                      << "\n";
+            require(d <= 0.05f, std::string("B3 tail=") + tail + " diverged from serialized > 0.05");
+            require(argmax_logits(pipe) == argmax_logits(serTailBase),
+                    std::string("B3 tail=") + tail + " argmax mismatch");
+        }
+    }
+
+    // 6. A scheduler step no larger than micro_chunk must still overlap the
+    //    stages: count=1024 with micro=1024 halves to 512 and pipelines.
+    {
+        ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");
+        ScopedEnvVar envTail("AILA_MUSE_PP_TAIL_CHUNK");
+        set_env("AILA_MUSE_PP_TAIL_CHUNK", "0");
+        set_env("AILA_PP_PREFILL_MICRO_CHUNK", "1024");
+        session->Reset();
+        const auto pipe = session->ForwardLogits(prompt1024);
+        require(session->ContextLength() == 1024, "B3 count<=micro 1024 length mismatch");
+        const float d = max_abs_diff(pipe, auto1024);
+        std::cout << "[PPTest] B3 count<=micro (1024, micro=1024 -> 512+512) max_abs_diff="
+                  << std::fixed << std::setprecision(6) << d << "\n";
+        require(d <= 0.05f, "B3 count<=micro diverged from serialized > 0.05");
+        require(argmax_logits(pipe) == argmax_logits(auto1024),
+                "B3 count<=micro argmax mismatch");
+    }
+
     // 4. Debug hidden capture forces serialized path on caller thread.
     {
         ScopedEnvVar envChunk("AILA_PP_PREFILL_MICRO_CHUNK");

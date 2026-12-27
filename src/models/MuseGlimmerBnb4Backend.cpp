@@ -15,6 +15,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -48,6 +49,43 @@ int prefill_row_chunk_cap() noexcept {
         return aila::muse::onednn_int4sym_prefill_enabled() ? 2048 : kMaxPrefillRowsPerChunk;
     }();
     return s_cap;
+}
+
+// Explicit PP prefill chunk schedule. Empty means "uniform micro_chunk with the
+// remainder as the last chunk" (the historical behaviour). A non-empty schedule
+// carries the same total `count` with a short final chunk, so the drain phase of
+// the two-stage pipeline (stage 1 running the last chunk while stage 0 has no
+// work left) costs a small chunk instead of a full one.
+int pp_prefill_chunk_offset(const std::vector<int>& lens, int micro_chunk, int c) {
+    if (lens.empty()) return c * micro_chunk;
+    int off = 0;
+    for (int i = 0; i < c; ++i) off += lens[static_cast<std::size_t>(i)];
+    return off;
+}
+
+int pp_prefill_chunk_len(const std::vector<int>& lens, int micro_chunk, int count, int c) {
+    if (lens.empty()) return std::min(micro_chunk, count - c * micro_chunk);
+    return lens[static_cast<std::size_t>(c)];
+}
+
+std::vector<int> build_pp_prefill_chunk_lens(int count, int micro_chunk, int tail_chunk) {
+    std::vector<int> lens;
+    if (tail_chunk <= 0 || count <= 0) return lens;
+    lens.reserve(static_cast<std::size_t>((count + micro_chunk - 1) / micro_chunk) + 1);
+    int off = 0;
+    while (off < count) {
+        const int remaining = count - off;
+        if (remaining > tail_chunk && remaining <= micro_chunk + tail_chunk &&
+            remaining - tail_chunk >= 128) {
+            lens.push_back(remaining - tail_chunk);
+            off += remaining - tail_chunk;
+            continue;
+        }
+        const int len = std::min(micro_chunk, remaining);
+        lens.push_back(len);
+        off += len;
+    }
+    return lens;
 }
 
 // Copies cache rows [slice_start, slice_start + slice_len) into a dense
@@ -2570,7 +2608,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         // and stay on the fast direct-ring XMX prefill attention path.
         if (count < 1024) micro_chunk = 0;
         else if (count <= 3072) micro_chunk = 512;
-        else micro_chunk = 768;
+        else if (count < 6144) micro_chunk = 768;
+        else micro_chunk = 1024;
+        // Long prompts favour fewer, larger chunks: measured 8042 tokens 3216 t/s
+        // at 768 vs 3257 t/s at 1024, and 15922 tokens 2936 vs 3006 t/s. At 4K
+        // (4099 tokens) 768/704 stays the optimum.
         // Balanced uniform micro-chunks (xe-serve PR #493): avoid a tiny tail wave in oneDNN.
         static const bool s_even_chunk = aila::env::read_flag("AILA_MUSE_PP_EVEN_CHUNK", true);
         if (s_even_chunk && micro_chunk > 0 && count > micro_chunk) {
@@ -2584,6 +2626,14 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
     // The debug hidden capture uses a process-global callback; keep stages
     // serialized on the caller thread while it is installed.
     if (g_debug_hidden_callback) micro_chunk = 0;
+    // A scheduler step no larger than micro_chunk (--prefill-chunk-size 768 with
+    // micro_chunk 768) would never enter the pipeline: count > micro_chunk is
+    // false and both stages run back to back. Halve the chunk instead so the
+    // step still overlaps stage 0 with stage 1.
+    if (micro_chunk > 0 && count <= micro_chunk && count >= 512) {
+        micro_chunk = ((count + 1) / 2 + 63) & ~63;
+        if (micro_chunk < 64 || micro_chunk >= count) micro_chunk = 0;
+    }
     if (micro_chunk > 0 && count > micro_chunk) {
         return ForwardPrefillPipelinedHead(ctx, session, tokenIdsDevice, count, micro_chunk);
     }
@@ -2817,11 +2867,36 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     if (session.peer_sessions_.size() != pp_peers_.size()) {
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
-    const int num_chunks = (count + micro_chunk - 1) / micro_chunk;
+    const int num_chunks_uniform = (count + micro_chunk - 1) / micro_chunk;
+    // Short tail chunk: the drain phase of the two-stage pipeline costs one
+    // follower chunk, so shrinking the last chunk removes ~a chunk of wall time
+    // at 4K prompts (where the tail is the largest share of the whole prefill).
+    // Tails are only split for prompts with at least two full chunks; smaller
+    // prompts keep the historical uniform schedule.
+    // Short tail chunk is opt-in (AILA_MUSE_PP_TAIL_CHUNK=0 by default): measured
+    // at 4101 tokens it loses 2-4% — the extra chunk's GEMM inefficiency at
+    // M=451/128 and its unchanged attention KV reads outweigh the smaller drain.
+    int tail_chunk = aila::env::read_int_raw("AILA_MUSE_PP_TAIL_CHUNK", 0);
+    if (tail_chunk < 64 || count < 1024) tail_chunk = 0;
+    std::vector<int> chunk_lens = build_pp_prefill_chunk_lens(count, micro_chunk, tail_chunk);
+    if (!chunk_lens.empty()) {
+        int total = 0;
+        for (const int len : chunk_lens) {
+            if (len <= 0 || len > micro_chunk) {
+                throw std::runtime_error("MuseGlimmer PP: invalid chunk length in schedule");
+            }
+            total += len;
+        }
+        if (total != count) {
+            throw std::runtime_error("MuseGlimmer PP: chunk schedule does not cover the prompt");
+        }
+    }
+    const int num_chunks = chunk_lens.empty() ? num_chunks_uniform
+                                              : static_cast<int>(chunk_lens.size());
     static const bool s_wire_i8 = aila::env::read_flag("AILA_MUSE_WIRE_I8", false);
     const bool use_wire_i8 = s_wire_i8 && (hidden_size_ % 8 == 0);
-    AILA_LOG_INFO("[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d wire_i8=%d",
-                  count, micro_chunk, num_chunks, use_wire_i8 ? 1 : 0);
+    AILA_LOG_INFO("[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d tail=%d wire_i8=%d",
+                  count, micro_chunk, num_chunks, tail_chunk, use_wire_i8 ? 1 : 0);
     const int base_start = session.CurrentLength();
     const int H = hidden_size_;
     // `micro_chunk` rows must fit the boundary buffers, while the per-row layer
@@ -2848,12 +2923,12 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
         auto* peer_sess = session.peer_sessions_[p].get();
         pp_peers_[p].worker->Submit([this, p, peer_sess, num_chunks, count, micro_chunk,
-                                     base_start, H, use_wire_i8]() {
+                                     base_start, H, use_wire_i8, chunk_lens]() {
             auto& st = pp_peers_[p];
             try {
                 for (int c = 0; c < num_chunks; ++c) {
-                    const int offset = c * micro_chunk;
-                    const int chunk_len = std::min(micro_chunk, count - offset);
+                    const int offset = pp_prefill_chunk_offset(chunk_lens, micro_chunk, c);
+                    const int chunk_len = pp_prefill_chunk_len(chunk_lens, micro_chunk, count, c);
                     const uint32_t slot = static_cast<uint32_t>(c & 1);
                     const std::size_t hidden_bytes =
                         static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
@@ -2931,8 +3006,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
     std::exception_ptr first_error;
     try {
         for (int c = 0; c < num_chunks; ++c) {
-            const int offset = c * micro_chunk;
-            const int chunk_len = std::min(micro_chunk, count - offset);
+            const int offset = pp_prefill_chunk_offset(chunk_lens, micro_chunk, c);
+            const int chunk_len = pp_prefill_chunk_len(chunk_lens, micro_chunk, count, c);
             const uint32_t slot = static_cast<uint32_t>(c & 1);
             const std::size_t hidden_bytes =
                 static_cast<std::size_t>(chunk_len) * H * sizeof(bf16);
