@@ -1,5 +1,7 @@
 # Aila — Сборка и запуск (Muse Glimmer 1.5-30B, Intel Arc A770, Windows)
 
+> **English version:** [README_BUILD_AND_RUN.en.md](README_BUILD_AND_RUN.en.md)
+
 Актуально для связки **`Aila@9d7591d` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (референс предыдущей ветки: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
 Ветка `feat/muse-glimmer-15-pp3200` = 3 коммита поверх `361388d`: `87e1b3d`, `34cc14b`, `9d7591d` (см. §7 и `reports/pp3200-branch.md`).
 
@@ -345,6 +347,11 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
   $env:GH_TOKEN = $null
   git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15
   ```
+
+### Нюансы (важно)
+
+- **`--reuse-sessions 0` обязателен** — дефолтный prefix-cache в этой ветке вешает повторные запросы (0 токенов до таймаута). Стоит кинуть Филиппу багрепорт.
+- **Дефолтный `reasoning_effort=xhigh` думает бесконечно** — для обычных ответов передавай `reasoning_effort: "low"`.
 
 ---
 

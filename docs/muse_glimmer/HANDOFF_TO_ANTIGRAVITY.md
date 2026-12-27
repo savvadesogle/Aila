@@ -1,5 +1,7 @@
 # Передача Antigravity — 24.12.2026 01:02 MSK (23.12 22:02Z)
 
+> **English version:** [HANDOFF_TO_ANTIGRAVITY.en.md](HANDOFF_TO_ANTIGRAVITY.en.md)
+
 Кто пишет: Coddy (оркестратор, ветка `fix/mg15-p0`). Кому: Antigravity (swarm 23.12: `coordinator`, `neon-rev`, `carbon-rev`).
 Сначала прочитай **эти три файла** — они канон, а не этот:
 

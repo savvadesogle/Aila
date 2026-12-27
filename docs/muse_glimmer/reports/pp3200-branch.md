@@ -2,6 +2,8 @@
 
 # Ветка `feat/muse-glimmer-15-pp3200` — PP 3200+: что сделано (2026-12-27)
 
+> **English version:** [pp3200-branch.en.md](pp3200-branch.en.md)
+
 База: `feat/muse-glimmer-15` @ `361388d`. Ветка: `C:\aila\Aila`, коммиты `87e1b3d` + `34cc14b`.
 Сборки: `build-aot` + `build-server` (пересобраны, identity `aila-0.4.2-abi1-361388d…`).
 

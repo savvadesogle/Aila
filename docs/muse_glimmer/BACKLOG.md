@@ -1,5 +1,7 @@
 # Muse Glimmer 1.5 — BACKLOG
 
+> **English version:** [BACKLOG.en.md](BACKLOG.en.md)
+
 Очередь задач для агентов (Coddy и Antigravity). Канон состояния — [STATE.md](STATE.md).
 
 ## Правила ведения

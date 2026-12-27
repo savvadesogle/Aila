@@ -38,6 +38,12 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | [Qwen4Exp_A770.md](Qwen4Exp_A770.md) | Qwen4-35B-A3B / Qwen3.8-Flash-Next MoE Hybrid architecture, residency, and tuning |
 | [DiffusionGemma_A770.md](DiffusionGemma_A770.md) | DiffusionGemma-26B-A4B NF4 build, run, env vars, and A770 performance |
 | [MuseGlimmer_A770.md](MuseGlimmer_A770.md) | Muse Glimmer 1.5-30B text-only NF4 backend: architecture, VRAM math, limits, tiny-fixture test |
+| [muse_glimmer/MODEL_CARD.md](muse_glimmer/MODEL_CARD.md) | Muse Glimmer 1.5-30B published artifacts (INT4Sym, DBlaze-P8, KVQSA-13Global): HF links, 2× Arc A770 quick start, measurements, provenance |
+| [muse_glimmer/README_BUILD_AND_RUN.en.md](muse_glimmer/README_BUILD_AND_RUN.en.md) | English build & run guide for Muse Glimmer 1.5-30B on 2× Arc A770 (presets, env table, log proof). Russian original: [README_BUILD_AND_RUN.md](muse_glimmer/README_BUILD_AND_RUN.md) |
+| [muse_glimmer/STATE.en.md](muse_glimmer/STATE.en.md) | English project-state canon for Muse Glimmer 1.5 (branches, measurements, verified facts). Russian original: [STATE.md](muse_glimmer/STATE.md) |
+| [muse_glimmer/BACKLOG.en.md](muse_glimmer/BACKLOG.en.md) | English task backlog and open questions for Muse Glimmer 1.5. Russian original: [BACKLOG.md](muse_glimmer/BACKLOG.md) |
+| [muse_glimmer/HANDOFF_TO_ANTIGRAVITY.en.md](muse_glimmer/HANDOFF_TO_ANTIGRAVITY.en.md) | English handoff brief for the Antigravity agents (Muse Glimmer 1.5). Russian original: [HANDOFF_TO_ANTIGRAVITY.md](muse_glimmer/HANDOFF_TO_ANTIGRAVITY.md) |
+| [muse_glimmer/reports/pp3200-branch.en.md](muse_glimmer/reports/pp3200-branch.en.md) | English report: `feat/muse-glimmer-15-pp3200` (pipelined PP prefill, measurements, rejected variants). Russian original: [pp3200-branch.md](muse_glimmer/reports/pp3200-branch.md) |
 | [YOLO26.md](YOLO26.md) | YOLO26 weight conversion, detection CLI/API, and COCO validation |
 | [MULTIGPU_PROBE_README.md](../tools/diagnostics/MULTIGPU_PROBE_README.md) | Standalone Level Zero multi-GPU topology & P2P diagnostic probe |
 
