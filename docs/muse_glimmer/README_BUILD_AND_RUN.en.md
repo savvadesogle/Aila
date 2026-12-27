@@ -345,7 +345,7 @@ Benchmark: `C:\aila\_research\mg15_pp\bench_4gpu_b32.py`.
 - **Push to GitHub (if `GH_TOKEN` has expired):**
   ```powershell
   $env:GH_TOKEN = $null
-  git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15
+  git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15-pp3200
   ```
 
 ### Gotchas (important)

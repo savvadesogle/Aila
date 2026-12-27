@@ -345,7 +345,7 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
 - **Пуш в GitHub (если протух `GH_TOKEN`):**
   ```powershell
   $env:GH_TOKEN = $null
-  git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15
+  git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15-pp3200
   ```
 
 ### Нюансы (важно)
