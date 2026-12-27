@@ -3,6 +3,36 @@
 Канон «где мы». Обновляет **оркестратор** после каждого коммита/мержа. Задачи — в [BACKLOG.md](BACKLOG.md).
 Правила: работать только внутри `C:\aila`; код и коммиты — по-английски, ответы — по-русски.
 
+## Где мы (обновлено 2026-12-27, ветка `feat/muse-glimmer-15-pp3200` — **PP `3200+` взят на `pp8192` (`3260`) и `pp16384` (`3242`), `pp4096` `3036` = ~95 % (не заявляется)**, `EV4101=0`, `coherence PASSED`)
+
+| репо | ветка | HEAD | push |
+|---|---|---|---|
+| `C:\aila\Aila` | `feat/muse-glimmer-15-pp3200` | `9d7591d` поверх `34cc14b`, `87e1b3d` (база `feat/muse-glimmer-15` @ `361388d`) | origin `savvadesogle/Aila` — коммиты ветки запушены; docs-коммит — локально (пушит оркестратор) |
+| `C:\aila\Aurex` | `feat/int4sym-kernels` | `c7ab242` (`C9-4b`) | origin — запушено |
+
+- **Коммиты ветки `feat/muse-glimmer-15-pp3200`:**
+  - **`87e1b3d`** `perf(muse): PP prefill pipeline for sub-micro-chunk steps, long-prompt tiers, 16K single-step`
+  - **`34cc14b`** `perf(muse): only balance micro-chunks when the uniform tail is tiny`
+  - **`9d7591d`** `perf(muse): software-pipeline the INT8 prefill attention tile feed (issue -> compute -> commit)`
+- **Что изменилось (код):**
+  - `MuseGlimmerBnb4Backend.cpp`: шаг планировщика `<= micro_chunk` (`count >= 512`) тоже пайплинится — `micro_chunk = ((count+1)/2 + 63) & ~63`; авто-тиры `count < 1024 → 0; <= 3072 → 512; < 6144 → 768; else 1024`; even-chunk балансировка только при равномерном хвосте `< 128` строк (`34cc14b`); опциональный хвостовой чанк `AILA_MUSE_PP_TAIL_CHUNK` (дефолт `0` — выключен); строка-доказательство пайплайна на INFO: `[MuseGlimmer PP] Prefill pipeline: count=… micro_chunk=… chunks=… tail=… wire_i8=…`.
+  - `InferenceProtocol.hpp` + `ServerConfig.cpp`: `kExtendedMaxPrefillChunkSize` `8192 → 16384`, `--prefill-chunk-size` `1..16384`, дефолт Muse+PP `16384` (`qwen4exp_nf4` остаётся `8192`, non-PP Muse `512`).
+  - `MuseGlobalKvInt8.cpp` (`9d7591d`): `GlobalInt8PrefillXmxI8Dpas1BarKernel` (`RowsPerWg==8`) — software pipeline `issue → compute → commit`, 1 барьер/тайл без изменений, **numerics бит-в-бит** (greedy `96` токенов до/после), `attn_sdpa 0.0749 → 0.0704 ms/row`.
+  - `tests/models/MuseGlimmerPpTests.cpp`: паритет хвостового чанка (`default`/`0`/`64`/`192`) vs serialized + паритет `count <= micro_chunk` (`1024` при `micro=1024` → `512+512`).
+- **Замеры (llama-benchy, `2× Arc A770`, `INT4Sym` + `DFlash-2 assistant`, `run-bench.ps1`, 2 warmup / 1 run):**
+
+| конфигурация | `pp4096` | `pp8192` | `pp16384` | `tg128` |
+|---|---:|---:|---:|---|
+| было: флаги harness `768` / `32,20` | 1828.68 | 1795.16 | 1614.71 | — |
+| после код-фикса, те же старые флаги | 1862.04 | 1842.50 | 1710.40 | — |
+| канон: `--prefill-chunk-size 16384 --pp-split 26,26`, micro auto | 3038.88 | 3254.63 | 3222.80 | 34.67 / 36.57 / 35.51 |
+| + attention prefetch (`9d7591d`) | **3036.40 ± 4.29** | **3260.09 ± 2.80** | **3241.68 ± 7.42** | 36.16 / 35.72 / 45.82 |
+
+  - **`pp4096` ≈ `3036 t/s` = ~95 % от `3200` — цель НЕ заявляется достигнутой**; `>= 3200` взято на `pp8192` / `pp16384` (и на «родной» точке `566104f`, 7K zero-override `3229–3252`).
+  - `benchy`: `coherence PASSED`, `Event 4101` (TDR) = `0`, строк `400`/`error` нет; `DFlash-2` драфтер на TTFT не влияет (A/B 4K stream: с драфтером `1.625/1.593 s` vs `1.750/1.656 s`).
+- **Тесты:** `AilaMuseGlimmerPpTests.exe` — **ALL CHECKS PASSED** (включая `--real-pp`); `AilaServerV4Tests.exe` — exit `0`; `AilaMuseGlimmerSessionTests.exe` — **exit `1`** с `Truncate accepted a rewind deeper than the retained sliding ring` — **pre-existing**: воспроизведено на чистом worktree базового коммита `361388d`, не от этой ветки.
+- **Отчёты:** [`reports/pp3200-branch.md`](reports/pp3200-branch.md) (что сделано, замеры, свипы, отвергнутые направления, честный итог по цели `3200+`) и [`reports/antigravity-a770-review.md`](reports/antigravity-a770-review.md) (сверка работы Antigravity и навыка `/A770-Kernel-Optimization`).
+
 ## Где мы (обновлено 2026-12-26, оркестратор Antigravity — **C11-2b `DFlash-2` `ctx_kv` tail в `MusePrefixCache` (`64K` repeat TTFT `32.74s → 0.78s` / `41.9×`, decode `22.6 → 52.9–66.6 t/s` / `2.34–2.90×`!, `0.00 MiB` VRAM, `EV4101=0`)**, **C11-2**, **C12-2c v3/v4**, **C13-2**, **C13-1**!)
 
 | репо | ветка | HEAD | push |

@@ -1,6 +1,7 @@
 # Aila — Сборка и запуск (Muse Glimmer 1.5-30B, Intel Arc A770, Windows)
 
-Актуально для связки **`Aila@3b289cd` (`feat/muse-glimmer-15`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)**.
+Актуально для связки **`Aila@9d7591d` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (референс предыдущей ветки: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
+Ветка `feat/muse-glimmer-15-pp3200` = 3 коммита поверх `361388d`: `87e1b3d`, `34cc14b`, `9d7591d` (см. §7 и `reports/pp3200-branch.md`).
 
 ---
 
@@ -110,7 +111,7 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 |---|---|---|
 | `--pp-devices IDS` | — | Список GPU для pipeline parallelism, например `0,1` *(НЕ задавайте `ONEAPI_DEVICE_SELECTOR` вместе с ним!)* |
 | `--pp-split LAYERS` | авто | Распределение 52 слоёв по стадиям, например `30,22` (под `DFlash-2` и `lm_head` на Stage 1) или `26,26` |
-| `--pp-prefill-micro-chunk N` | `auto` | Размер micro-chunk для PP prefill (`0`=выкл; `auto` после `C9-1`: `<=3072→512`, `>3072→768`) |
+| `--pp-prefill-micro-chunk N` | `auto` | Размер micro-chunk для PP prefill (`0`=выкл). Авто-тиры после `87e1b3d`: `<1024→0`, `<=3072→512`, `<6144→768`, иначе `1024`. Шаг планировщика `<= micro_chunk` (при `count >= 512`) тоже пайплинится: чанк делится пополам с округлением вверх до 64 (`((count+1)/2 + 63) & ~63`), напр. `count=1024` при `micro=1024` → `512+512` |
 | `--dp-devices SPEC` | — | Data-parallel (по одному воркеру на запись) |
 | `--pd-prefill-devices` / `--pd-decode-devices` | — | PD disaggregation |
 | `--llm-device-selector VAL` | inherit | `ONEAPI_DEVICE_SELECTOR` только для LLM-воркера (single-GPU) |
@@ -119,7 +120,7 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `--context N` | `4096` | Макс. контекст сессии (`32..1048576`) |
-| `--prefill-chunk-size N` | `512` | Токенов prefill за шаг планировщика (`1..8192`) |
+| `--prefill-chunk-size N` | `512` (`16384` для Muse+PP) | Токенов prefill за шаг планировщика, **`1..16384`** (`kExtendedMaxPrefillChunkSize = 16384` после `87e1b3d`). Дефолт для Muse+PP — **`16384`**, чтобы 16K-промпт шёл одним пайплинированным prefill (два шага по 8192 добавляли полный дренаж); `qwen4exp_nf4` остаётся `8192`, non-PP Muse — `512` |
 | `--sessions N` | `4` | Конкурентные слоты (`1..32` на multi-GPU PP=2 после `C9-3`) |
 | `--decode-batch-size N` | `4` | Размер decode-батча (`1..16` на PP=2; с `PipelinePingPong` `2×16=32` в полёте) |
 | `--reuse-sessions 0|1` | `1` | Переиспользование префиксов (prefix cache; `C9-3b` перехватывает `Truncate >2048` → `Truncate(0)`) |
@@ -175,6 +176,7 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_LM_HEAD_INT4SYM` | `0` | `INT4Sym` g64 `lm_head` (`681.3 MiB`, быстрее NF4/Q8) |
 | `AILA_MUSE_LM_HEAD_NF4` | `0` | `NF4` `lm_head` (`~714 MiB`) |
 | `AILA_PP_SHARED_CTX` | `0` | Общий SYCL-контекст между PP-стадиями (включает L0 relay/argmax) |
+| `AILA_MUSE_PP_TAIL_CHUNK` | `0` | **`87e1b3d`:** опциональный короткий хвостовой чанк PP prefill (`>= 64` и только при `count >= 1024`). На 4K теряет `2–4 %` (`M=451/128` GEMM + неизменное чтение KV), поэтому **выключен**; `AILA_MUSE_PP_EVEN_CHUNK` (`1`, `34cc14b`) балансирует чанки только при равномерном хвосте `< 128` строк |
 | `AILA_MUSE_VERIFY_SLIDING_XMX` | `1` | **C13-1:** `xmx::dpas<8,8,float>` BF16 4-row `SplitK=16` для 39 sliding-слоёв `verify(16)` (`64K attn 0.158→0.120 ms`, `o 0.140→0.100 ms`, чат **`+14.4..+19.2%`**, `6/6 PASS`) |
 | `AILA_MUSE_LOOKUP_SPEC_S0` | `1` | **C10-2:** `SpecStage0` предрасчёт на уверенных `Prompt Lookup` стриках (`32,20`: `verbatim +24.0%`, `ru_free +1.3%`, exact) |
 | `AILA_MUSE_RING_MULT` | `2` | **C11-4:** множитель sliding ring (`2/4/8`); `4` даёт rewind до `6,000+` ток. (`+80/+76 MiB/sess`, `0.48s` вместо re-prefill) |
@@ -240,8 +242,10 @@ C:\aila\Aila\build-server\AilaServer.exe `
   --model-id muse-glimmer `
   --host 127.0.0.1 --port 8080 `
   --context 32768 --sessions 1 --decode-batch-size 1 `
-  --pp-devices 0,1 --pp-split 26,26 --pp-prefill-micro-chunk 768
+  --pp-devices 0,1 --pp-split 26,26 --prefill-chunk-size 16384
 ```
+
+*(`C9-1` выше — профиль `decode`; для **prefill 3200+** добавьте `--prefill-chunk-size 16384 --pp-split 26,26` и **не** передавайте `--pp-prefill-micro-chunk` — авто-расписание `87e1b3d` само выберет чанк, см. §7.)*
 
 ### 5.2 Максимальный Single-Stream Decode (`DFlash-2 Q5` + `C13-1 XMX` + `SpecStage0`, чат **`+14..19%`**, до `156 tok/s` на шаблонах)
 
@@ -262,7 +266,7 @@ C:\aila\Aila\build-server\AilaServer.exe `
   --model-id muse-glimmer `
   --host 127.0.0.1 --port 8080 `
   --context 8192 --sessions 1 --decode-batch-size 1 `
-  --pp-devices 0,1 --pp-split 32,20 --pp-prefill-micro-chunk 768
+  --pp-devices 0,1 --pp-split 32,20 --prefill-chunk-size 16384
 ```
 
 *(**Почему `32,20` vs `26,26`:** для одиночного `DFlash-2` и **`C=2` `PipelineSpecPingPong`** (`--sessions 2`, **`1.78–1.90×`** суммарно) идеален **`32,20`** — Stage 1 несёт `lm_head + DFlash-2 draft`; для **чистого prefill, `B=32` PingPong и длинного контекста** лучше **`26,26`**.)*
@@ -341,3 +345,59 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
   $env:GH_TOKEN = $null
   git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15
   ```
+
+---
+
+## 7. PP3200: prefill-пайплайн (`feat/muse-glimmer-15-pp3200`)
+
+Ветка `feat/muse-glimmer-15-pp3200` = `87e1b3d`, `34cc14b`, `9d7591d` поверх `361388d` (`feat/muse-glimmer-15`).
+Полные отчёты: [`reports/pp3200-branch.md`](reports/pp3200-branch.md), [`reports/antigravity-a770-review.md`](reports/antigravity-a770-review.md).
+
+### 7.1 Prefill pipeline proof in the log
+
+Когда PP prefill реально идёт через пайплайн, `ForwardPrefillPipelinedHead` (`src/models/MuseGlimmerBnb4Backend.cpp`) пишет на **INFO** строку:
+
+```text
+[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d tail=%d wire_i8=%d
+```
+
+Пример: `[MuseGlimmer PP] Prefill pipeline: count=16384 micro_chunk=1024 chunks=16 tail=0 wire_i8=0`.
+
+- `count` — строк в шаге планировщика (`--prefill-chunk-size`), `micro_chunk` — фактический размер чанка **после** авто-тиров,
+  балансировки (`AILA_MUSE_PP_EVEN_CHUNK`) и halving (`count <= micro_chunk`), `chunks` — число чанков,
+  `tail` — действующий `AILA_MUSE_PP_TAIL_CHUNK` (`0` = выкл), `wire_i8` — `AILA_MUSE_WIRE_I8` (`1` = активен).
+- **Строки нет → пайплайн не включился:** head-only (`--pp-devices` не задан), `AILA_PP_PREFILL_MICRO_CHUNK=0` /
+  `--pp-prefill-micro-chunk 0`, отладочный hidden-callback, либо шаг слишком мал (авто-расписание: `count < 1024` → `micro_chunk = 0`;
+  при явном `micro_chunk` halving работает только с `count >= 512`) — тогда обе стадии идут последовательно.
+  Именно так ловилась просадка на флагах `--prefill-chunk-size 768 --pp-prefill-micro-chunk 768`
+  (`count > micro_chunk` было ложным → `1829 t/s` вместо `~3030`).
+
+### 7.2 Замеры: `pp4096 / pp8192 / pp16384` + `tg128`
+
+`2× Intel Arc A770`, `Muse-Glimmer-1.5-30B-INT4Sym` + `DFlash-2 assistant`, llama-benchy (`C:\aila\test\run-bench.ps1`, 2 warmup / 1 run):
+
+| конфигурация | `pp4096` | `pp8192` | `pp16384` | `tg128` |
+|---|---:|---:|---:|---|
+| было: флаги harness `768` / `32,20` | 1828.68 | 1795.16 | 1614.71 | — |
+| после код-фикса (`87e1b3d` + `34cc14b`), те же старые флаги | 1862.04 | 1842.50 | 1710.40 | — |
+| канон: `--prefill-chunk-size 16384 --pp-split 26,26`, micro auto | 3038.88 | 3254.63 | 3222.80 | 34.67 / 36.57 / 35.51 |
+| + attention prefetch (`9d7591d`) | **3036.40 ± 4.29** | **3260.09 ± 2.80** | **3241.68 ± 7.42** | 36.16 / 35.72 / 45.82 |
+
+- benchy: `coherence PASSED`, `Event 4101` (TDR) = `0`, строк `400`/`error` в логе нет.
+- **`pp4096` = `3036–3039 t/s` — это ~95 % от 3200 и НЕ заявляется как достигнутая цель.** `>= 3200` взято на `pp8192`
+  и `pp16384` (и на «родной» точке коммита `566104f`, 7K zero-override `3229–3252`). Дренаж второй стадии на 4K
+  (последний чанк `261` строка) — ~8–10 % времени, остальное упирается в prefill attention (`12–19 TFLOPS`).
+- `DFlash-2` драфтер на TTFT — не фактор (A/B 4K, те же флаги, stream): с драфтером `1.625 / 1.593 s`, без — `1.750 / 1.656 s`.
+- Коммиты: `87e1b3d` (пайплайн для шага `<= micro_chunk`, авто-тир `>=6144→1024`, лимит/дефолт Muse+PP `16384`, `AILA_MUSE_PP_TAIL_CHUNK`),
+  `34cc14b` (балансировка чанков только при равномерном хвосте `< 128`), `9d7591d` (software pipeline INT8 prefill attention).
+
+### 7.3 INT8 prefill attention software pipeline (`9d7591d`)
+
+`GlobalInt8PrefillXmxI8Dpas1BarKernel` (`RowsPerWg == 8`) в `src/ops/MuseGlobalKvInt8.cpp` — его же вызывают и
+global-, и ring/sliding-диспетчеры — переструктурирован в software pipeline: **issue** (глобальные чтения следующего
+32-key тайла в регистры) → **compute** (`dpas`/softmax предыдущего тайла) → **commit** (transpose/pack + запись в SLM)
+вместо `load → barrier → compute`. Один барьер на тайл и инвариант двух банков SLM не изменились; код написан inline,
+т.к. ESIMD-фронтенд `oneAPI 2026.1` запрещает вызовы `sycl_explicit_simd`-функций (лямбд) внутри `SYCL_ESIMD_KERNEL`.
+
+- **Численность бит-в-бит:** greedy-вывод `96` токенов на реальной `INT4Sym` 30B модели побитово совпал до/после.
+- Профиль: `attn_sdpa 0.0749 → 0.0704 ms/row` (chunk `768`, pos `3072`); benchy `pp8192 3254 → 3260`, `pp16384 3223 → 3242 t/s`.
