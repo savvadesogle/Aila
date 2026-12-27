@@ -366,8 +366,16 @@ void run_chat_formatter_tests() {
         AILA_CHAT_EXPECT_TRUE(render_muse("max", base).find("Reasoning strength: 512.") != std::string::npos);
         // Muse has no "off" tier in its template; ChatFormatter drops the effort
         // and disables thinking, so the template falls back to its xhigh default.
-        AILA_CHAT_EXPECT_TRUE(render_muse("off", base).find("Reasoning strength: 512.") != std::string::npos);
-        AILA_CHAT_EXPECT_TRUE(render_muse("none", base).find("Reasoning strength: 512.") != std::string::npos);
+AILA_CHAT_EXPECT_TRUE(render_muse("off", base).find("Reasoning strength: 512.") != std::string::npos);
+AILA_CHAT_EXPECT_TRUE(render_muse("none", base).find("Reasoning strength: 512.") != std::string::npos);
+// This template has no enable_thinking gate, so a disabled flag cannot drop the level:
+// the requested tier is still resolved and rendered.
+{
+ChatRequest disabled = base;
+disabled.template_options.enable_thinking = false;
+AILA_CHAT_EXPECT_TRUE(render_muse("low", disabled).find("Reasoning strength: 8.") != std::string::npos);
+AILA_CHAT_EXPECT_TRUE(render_muse("high", disabled).find("Reasoning strength: 256.") != std::string::npos);
+}
 
         // Assistant / tool messages and ATEM tool calls rendered by the real template.
         ChatRequest conv = base;

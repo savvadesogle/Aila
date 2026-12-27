@@ -1117,8 +1117,22 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
         message["content"] = std::move(content);
     }
     normalized["chat_template_kwargs"]["enable_thinking"] = thinking;
-    if (thinking && !requestedEffort.empty() && !effortIsOff) {
-        normalized["chat_template_kwargs"]["reasoning_effort"] = requestedEffort;
+    std::string templateEffort;
+    if (!requestedEffort.empty() && !effortIsOff) {
+        templateEffort = requestedEffort;
+    } else if (settings.family == ModelFamily::MuseGlimmer) {
+        // The Muse Glimmer ATEM template has no enable_thinking gate: it always writes
+        // "Reasoning strength: N." from reasoning_effort and defaults to xhigh (512), which
+        // spends a small max_tokens budget on reasoning instead of answering. Always name a
+        // level: the lowest tier for off/none (this template cannot switch thinking off),
+        // otherwise AILA_DEFAULT_REASONING_EFFORT (low).
+        templateEffort = effortIsOff
+            ? std::string("low")
+            : aila::env::read_string("AILA_DEFAULT_REASONING_EFFORT", "low");
+        if (templateEffort.empty()) templateEffort = "low";
+    }
+    if (!templateEffort.empty()) {
+        normalized["chat_template_kwargs"]["reasoning_effort"] = templateEffort;
     }
     std::string error;
     auto generationConfig = GenerationConfigFor(generation);

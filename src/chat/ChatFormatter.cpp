@@ -455,9 +455,12 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
             request_copy.template_options.enable_thinking = false;
             request_copy.template_options.reasoning_effort.reset();
         } else if (request_copy.template_options.enable_thinking.has_value() &&
-                   !*request_copy.template_options.enable_thinking) {
+                   !*request_copy.template_options.enable_thinking &&
+                   source.find("enable_thinking") != std::string::npos) {
             // Thinking is explicitly disabled (e.g. enable_thinking=false or thinking_budget=0);
             // drop the effort level so strict templates (e.g. Qwen4) do not raise a conflict error.
+            // A template with no enable_thinking gate at all (Muse Glimmer ATEM) cannot switch
+            // thinking off either way, so the requested level is still resolved and passed on.
             request_copy.template_options.reasoning_effort.reset();
         } else {
             const auto caps = inspect_reasoning_effort_capabilities(source);

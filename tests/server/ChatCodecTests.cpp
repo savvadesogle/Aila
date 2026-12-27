@@ -802,6 +802,12 @@ ChatSettings Qwen4ExpSettings(const Fixture& fixture) {
     return settings;
 }
 
+ChatSettings MuseSettings(const Fixture& fixture) {
+    auto settings = fixture.settings;
+    settings.family = ModelFamily::MuseGlimmer;
+    return settings;
+}
+
 void Qwen4ExpTemplateRequirement(const Fixture& fixture) {
     const auto settings = Qwen4ExpSettings(fixture);
     // A trusted checkpoint template is accepted and used verbatim.
@@ -953,6 +959,86 @@ void ReasoningEffortTierRouting(const Fixture& fixture) {
     ExpectPrompt(q38Tok, prepared,
                  "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                  "Qwen3.8 reasoning_effort=off prompt mismatch");
+}
+
+void MuseReasoningEffortDefault(const Fixture& fixture) {
+    // Mirrors the Muse Glimmer ATEM template: dict-style effort tiers, xhigh default,
+    // and no enable_thinking gate at all.
+    const std::string museTpl =
+        "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+        "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+        "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+        "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- if reasoning_effort == 'low' -%}{%- set strength = '8' -%}"
+        "{%- elif reasoning_effort == 'medium' -%}{%- set strength = '32' -%}"
+        "{%- elif reasoning_effort == 'high' -%}{%- set strength = '256' -%}"
+        "{%- else -%}{%- set strength = '512' -%}{%- endif -%}"
+        "{{- '<|im_start|>system\\nReasoning strength: ' + strength + '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+
+    TempDirectory dir;
+    WriteTokenizer(dir.path / "muse", museTpl);
+    Tokenizer museTok;
+    Expect(museTok.load((dir.path / "muse").string()), "Could not load Muse effort tokenizer fixture");
+    auto settings = MuseSettings(fixture);
+    settings.reasoningEffort = aila::chat::inspect_reasoning_effort_capabilities(museTok.chat_template());
+    Expect(settings.reasoningEffort.supported && settings.reasoningEffort.default_level == "xhigh",
+           "Muse effort capability detection mismatch");
+    Expect(!settings.reasoningEffort.accepts_off_in_template,
+           "Muse effort tiers unexpectedly advertise off");
+
+    const auto promptFor = [&](const Json::Value& body) {
+        const auto prepared = PrepareChat(Serialize(body), museTok, settings);
+        std::string text;
+        for (const int32_t id : prepared.promptIds) {
+            const auto raw = museTok.raw_token(id);
+            text += museTok.special_token_id(raw) == id ? raw : museTok.decode(id);
+        }
+        return text;
+    };
+    const auto expectation = [](const char* strength) {
+        return "Reasoning strength: " + std::string(strength) + ".";
+    };
+    const auto withEffort = [&](const char* effort) {
+        auto body = Request();
+        body["reasoning_effort"] = effort;
+        return promptFor(body);
+    };
+
+    // No reasoning_effort in the request: the branch default (low) is injected instead of
+    // letting the ATEM template fall back to xhigh (512), which spends a small max_tokens
+    // budget on reasoning instead of answering.
+    Expect(promptFor(Request()).find(expectation("8")) != std::string::npos,
+           "Muse Glimmer default reasoning effort must be low (8)");
+    Expect(withEffort("low").find(expectation("8")) != std::string::npos,
+           "Muse reasoning_effort=low did not reach the template");
+    Expect(withEffort("medium").find(expectation("32")) != std::string::npos,
+           "Muse reasoning_effort=medium did not reach the template");
+    Expect(withEffort("high").find(expectation("256")) != std::string::npos,
+           "Muse reasoning_effort=high did not reach the template");
+    Expect(withEffort("xhigh").find(expectation("512")) != std::string::npos,
+           "Muse reasoning_effort=xhigh did not reach the template");
+    // OpenAI tiers the checkpoint does not list resolve to the nearest supported level.
+    Expect(withEffort("minimal").find(expectation("8")) != std::string::npos,
+           "Muse reasoning_effort=minimal must map to low");
+    Expect(withEffort("max").find(expectation("512")) != std::string::npos,
+           "Muse reasoning_effort=max must map to xhigh");
+    // This template cannot switch thinking off, so off/none pick its lowest tier
+    // instead of falling back to the xhigh default.
+    Expect(withEffort("off").find(expectation("8")) != std::string::npos,
+           "Muse reasoning_effort=off must pick the lowest tier");
+    Expect(withEffort("none").find(expectation("8")) != std::string::npos,
+           "Muse reasoning_effort=none must pick the lowest tier");
+    // enable_thinking=false must not drop the level on a template without that gate.
+    {
+        auto body = Request();
+        body["enable_thinking"] = false;
+        body["reasoning_effort"] = "high";
+        Expect(promptFor(body).find(expectation("256")) != std::string::npos,
+               "Muse enable_thinking=false dropped the requested effort level");
+    }
 }
 
 void HybridFallbackAndEos(const Fixture& fixture) {
@@ -3173,7 +3259,8 @@ int main() {
             {"Hybrid vision metadata and text-only boundary", [&] { HybridVisionTextBoundary(fixture); }},
             {"Hybrid limits and template failures", [&] { HybridLimitsAndTemplateFailures(fixture); }},
             {"Qwen4Exp trusted template and missing-template rejection", [&] { Qwen4ExpTemplateRequirement(fixture); }},
-            {"reasoning_effort tier detection, routing and conflict handling", [&] { ReasoningEffortTierRouting(fixture); }},
+        {"reasoning_effort tier detection, routing and conflict handling", [&] { ReasoningEffortTierRouting(fixture); }},
+        {"Muse Glimmer reasoning_effort default and tier routing", [&] { MuseReasoningEffortDefault(fixture); }},
             {"nonstream and SSE schema", NonstreamAndSseSchema},
             {"fragmentation and reasoning channels", FragmentationAndReasoning},
             {"tool definitions and call choices", [&] { ToolDefinitionsAndChoice(fixture); }},
