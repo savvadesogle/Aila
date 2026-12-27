@@ -133,9 +133,10 @@ KV pool per session (`--context C`, two stages summed; **pool is per session**, 
 - `--context 1048576` loads in VRAM with `host = 0.00 MiB` (one session); fixed items: `lm_head` 681.3 MiB,
   DFlash-2 `draft_vram 1 352.6 MB`, `runtime_scratch 77.7 MB`, `embed_tokens` on host mmap.
 - Concurrent streams (1/2/4/8/16, `--context 8192`, `--pp 4096 --tg 1024`, `--sessions 16
-  --decode-batch-size 16`): aggregate `pp4096` stays **2.93–3.03 K t/s** (prefill does not scale with streams, only
-  latency grows — `ttfr` 103 ms → 2.9 s), aggregate `tg1024` **27.73 → 45.35 → 45.72 → 46.17 → 45.36 t/s**
-  (saturates at two streams), per-stream decode 27.73 → 26.44 → 12.68 → 6.78 → 3.29 t/s.
+  --decode-batch-size 16`, no drafter): aggregate `pp4096` stays **3.0–3.3 K t/s** (prefill does not scale with
+  streams, only latency grows — `ttfr` 93 ms → 5.5 s), aggregate `tg1024` **24.17 → 43.91 → 51.59 → 102.40 →
+  166.53 t/s** (6.9×), per-stream decode 24.17 → 22.79 → 15.77 → 14.40 → 12.96 t/s. With the DFlash-2 drafter
+  decode is a speculative window excluded from batches: aggregate `tg1024` saturates at ~45 t/s from two streams.
 - Prefill peaks at 8K–16K (≈3.3 K t/s); 32K −18 %, 64K −40 %, 128K −60 %, 256K −76 % (dense attention, KVQSA off).
 - Decode settles at ~29–30 t/s once the context holds 4K–8K tokens (40.6 t/s on a 512-token prompt).
 
