@@ -1548,7 +1548,14 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     weight_device_bytes_ = dev_bytes;
     weight_host_bytes_ = host_bytes;
-    EnsureScratch(ctx, std::max(cfg.block_size, 256));
+    // The drafter context prefill only ever needs the sliding window plus one block
+    // (BeginAuxCapture caps capture_rows by exactly that). Sizing the scratch to it
+    // turns the 2K-row context commit into a single GEMM pass instead of nine
+    // 256-row ones, which is what the first token waits for.
+    const int ctx_scratch_rows = (cfg.sliding_window >= 256)
+        ? std::min(cfg.sliding_window + cfg.block_size, 4096)
+        : std::max(cfg.block_size, 256);
+    EnsureScratch(ctx, ctx_scratch_rows);
     ctx.synchronize();
     loaded_ = true;
 
