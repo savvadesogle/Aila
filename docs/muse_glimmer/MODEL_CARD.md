@@ -43,8 +43,9 @@ C:\aila\Aila\build-server\AilaServer.exe `
   (`int4sym` / `int4sym-all` through the environment variable only); `$env:AILA_MUSE_KVQSA_MODEL='<adapter dir>'`
   with `AILA_MUSE_KVQSA_PREFILL=1` for the sparse `O(T)` prefill path.
 - Known gotchas on this branch: pass **`--reuse-sessions 0`** — the default prefix cache hangs repeated requests
-  (0 tokens until timeout); and pass **`reasoning_effort: "low"`** — the chat template's default
-  `reasoning_effort=xhigh` (reasoning strength 512 against 8 for `low`) thinks for a very long time.
+  (0 tokens until timeout); **`reasoning_effort`** — the Muse ATEM template has no `enable_thinking` and defaults to
+  `xhigh` (strength 512), so the server names a level itself since `ba97229`: `low` (8) by default, `off`/`none` →
+  `low`, `minimal`/`max` → `low`/`xhigh`; override with `AILA_DEFAULT_REASONING_EFFORT`.
 
 ## Documentation
 

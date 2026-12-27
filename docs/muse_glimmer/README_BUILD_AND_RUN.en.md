@@ -351,7 +351,10 @@ Benchmark: `C:\aila\_research\mg15_pp\bench_4gpu_b32.py`.
 ### Gotchas (important)
 
 - **`--reuse-sessions 0` is mandatory** — the default prefix cache in this branch hangs repeated requests (0 tokens until timeout). Worth filing a bug report with Filipp.
-- **The default `reasoning_effort=xhigh` thinks forever** — pass `reasoning_effort: "low"` for ordinary answers.
+- **`reasoning_effort`**: the Muse ATEM template has no `enable_thinking`, and its own default is `xhigh` (512), so
+  the server names a level itself: `low` (8) by default, `off`/`none` → `low` (this template cannot switch thinking
+  off), `minimal`/`max` → `low`/`xhigh`. Override the default with `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`
+  (commit `ba97229`, test `Muse Glimmer reasoning_effort default and tier routing`).
 
 ---
 

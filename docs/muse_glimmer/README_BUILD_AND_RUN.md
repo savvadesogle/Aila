@@ -351,7 +351,10 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
 ### Нюансы (важно)
 
 - **`--reuse-sessions 0` обязателен** — дефолтный prefix-cache в этой ветке вешает повторные запросы (0 токенов до таймаута). Стоит кинуть Филиппу багрепорт.
-- **Дефолтный `reasoning_effort=xhigh` думает бесконечно** — для обычных ответов передавай `reasoning_effort: "low"`.
+- **`reasoning_effort`**: у ATEM-шаблона Muse нет `enable_thinking`, а дефолт шаблона — `xhigh` (512), поэтому сервер
+  сам подставляет уровень: `low` (8) по умолчанию, `off`/`none` → `low` (выключить размышления шаблон не умеет),
+  `minimal`/`max` → `low`/`xhigh`. Переопределить дефолт: `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`
+  (коммит `ba97229`, тест `Muse Glimmer reasoning_effort default and tier routing`).
 
 ---
 
