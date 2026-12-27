@@ -97,6 +97,35 @@ server log line `[MuseGlimmer] KV pool: … = X MiB vram (host=Y MiB)` (two stag
   machine (it read the same 6.7 / 8.9 GiB at 32K and at 1M), so the table above uses the engine's allocator
   numbers rather than the driver counter.
 
+## 4. Concurrent streams (1…16) at a small context
+
+`--context 8192`, `--sessions 16 --decode-batch-size 16 --reuse-sessions 0`, `--pp 4096 --tg 1024 --exact-tg
+--depth 0`, `--concurrency 1 2 4 8 16`, llama-benchy 2 runs + 1 warmup. `coherence PASSED`, `Event 4101` = 0, no
+HTTP `429` answers.
+
+| Streams | `pp4096` total, t/s | `pp4096` per request, t/s | `tg1024` total, t/s | `tg1024` per stream, t/s |
+|---:|---:|---:|---:|---:|
+| 1 | 3 033.79 ± 3.90 | 3 033.79 ± 3.90 | 27.73 ± 0.39 | 27.73 ± 0.39 |
+| 2 | 2 927.51 ± 6.40 | 1 536.15 ± 22.48 | 45.35 ± 5.28 | 26.44 ± 1.62 |
+| 4 | 2 932.69 ± 1.27 | 939.75 ± 320.90 | 45.72 ± 1.33 | 12.68 ± 1.11 |
+| 8 | 2 969.43 ± 11.35 | 484.46 ± 286.15 | 46.17 ± 0.72 | 6.78 ± 0.31 |
+| 16 | 2 970.87 ± 11.26 | 261.51 ± 278.36 | 45.36 ± 0.17 | 3.29 ± 0.16 |
+
+- **Prefill does not scale with streams**: the aggregate `pp4096` stays at 2.93–3.03 K t/s for every concurrency
+  level — the A770 pair is already at its limit with one stream. The price is latency: `ttfr` grows from 103 ms
+  (c1) to 2.9 s (c16) and per-request prefill falls from 3 034 to 261 t/s.
+- **Decode saturates at two streams**: aggregate `tg1024` 27.73 t/s (c1) → 45.35 (c2) → 45.72 (c4) → 46.17 (c8)
+  → 45.36 (c16), then it is memory-bandwidth bound. Per stream: 27.73 → 26.44 → 12.68 → 6.78 → 3.29 t/s.
+- The CLI ceiling is `--sessions` 32 (`ServerConfig.cpp:2381`) and `--decode-batch-size` 16; the `1..8` / `1..4`
+  limits belong to the config file (`restart_required`) only. A server started with `--sessions 8` answers HTTP
+  `429 server_busy` to the requests beyond its eight slots.
+- With `--decode-batch-size 4` (an earlier `--sessions 8` run, `tg128`) the aggregate decode was slightly higher —
+  50.65 t/s at c4 and 49.80 t/s at c8; with `--decode-batch-size 16` (needed for a real c=16) it is 45.7 and
+  46.2 t/s.
+- `--exact-tg` in the patched llama-benchy degrades to plain `max_tokens` (AilaServer has no `ignore_eos`), so some
+  requests stop on the stop token before 1024 (890 / 961 / 1 020 tokens observed); t/s is computed over the tokens
+  actually generated.
+
 ## How to reproduce
 
 ```powershell
@@ -104,6 +133,11 @@ server log line `[MuseGlimmer] KV pool: … = X MiB vram (host=Y MiB)` (two stag
 cd C:\aila\test
 $bargs = @('--pp','512','4096','8192','16384','32768','65536','131072','262144','--tg','128','--depth','0')
 & .\run-bench.ps1 -Series custom -Tag ctxpp -BenchyArgs $bargs -Runs 2 -WarmupRuns 1 -Context 270336 -Sessions 1 -DecodeBatchSize 1
+
+# 3) concurrency sweep (1/2/4/8/16 streams) on a small context
+cd C:\aila\test
+$bargs = @('--pp','4096','--tg','1024','--exact-tg','--depth','0','--concurrency','1','2','4','8','16')
+& .\run-bench.ps1 -Series custom -Tag ctxconc16 -BenchyArgs $bargs -Runs 2 -WarmupRuns 1 -Context 8192 -Sessions 16 -DecodeBatchSize 16
 
 # 2) KV memory per context (parses the `KV pool` lines of a fresh server per context)
 python C:\aila\_research\mg15_pp\ctx_mem_probe.py
