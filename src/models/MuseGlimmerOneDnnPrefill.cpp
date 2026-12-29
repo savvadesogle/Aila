@@ -761,6 +761,16 @@ bool try_onednn_int4sym_prefill(
 
     auto& st = get_state(ctx);
     std::lock_guard<std::mutex> slk(st.mu);
+    // G7: avoid oneDNN's ~200+ ms cold-JIT spike on uncached odd small tails
+    // (e.g. M=372 from a 4212-token prompt chunked by 768) by routing them to
+    // Aurex AOT kernels. Override with AILA_MUSE_ONEDNN_TAIL_MIN_M (0 = disable).
+    static const int tail_min_m = aila::env::read_int("AILA_MUSE_ONEDNN_TAIL_MIN_M", 384);
+    if (tail_min_m > 0 && M < tail_min_m && (M & 63) != 0) {
+        const MatmulKey key{M, N, K, group_size, mode};
+        if (st.cache.find(key) == st.cache.end()) {
+            return false;
+        }
+    }
     auto& entry = st.get_matmul(M, N, K, group_size, mode);
     const size_t sp_bytes = entry.sp_bytes;
     st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, mode == 0 ? s_elems : 0u, sp_bytes, s8_bytes, ss_elems);
@@ -892,6 +902,16 @@ bool try_onednn_int4sym_swiglu_down_prefill(
 
     auto& st = get_state(ctx);
     std::lock_guard<std::mutex> slk(st.mu);
+    // G7: avoid oneDNN's ~200+ ms cold-JIT spike on uncached odd small tails
+    // (e.g. M=372 from a 4212-token prompt chunked by 768) by routing them to
+    // Aurex AOT kernels. Override with AILA_MUSE_ONEDNN_TAIL_MIN_M (0 = disable).
+    static const int tail_min_m = aila::env::read_int("AILA_MUSE_ONEDNN_TAIL_MIN_M", 384);
+    if (tail_min_m > 0 && M < tail_min_m && (M & 63) != 0) {
+        const MatmulKey key{M, N, K, group_size, mode};
+        if (st.cache.find(key) == st.cache.end()) {
+            return false;
+        }
+    }
     auto& entry = st.get_matmul(M, N, K, group_size, mode);
     st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, 0u, entry.sp_bytes, s8_bytes, ss_elems);
     auto& q = ctx.queue();
