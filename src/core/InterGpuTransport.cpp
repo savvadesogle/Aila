@@ -24,12 +24,12 @@ size_t align_up(size_t n, size_t align) noexcept {
     return (n + align - 1) & ~(align - 1);
 }
 
-// G2: Use dedicated Level Zero Main Copy Engine (ordinal 1) for pinned-host
-// PP=2 transfers instead of SYCL queue().memcpy() (avoids urEnqueueUSMMemcpy
-// host-handle leak on Windows and cuts small H2D latency). Set AILA_PP_COPY_ENGINE=0
-// to fall back to SYCL queue().memcpy().
+// G2: Opt-in dedicated Level Zero Main Copy Engine (ordinal 1) for pinned-host
+// PP=2 transfers instead of SYCL queue().memcpy(). Default OFF (0) because
+// cross-context chunked prefill (micro=7) requires an explicit cross-engine
+// barrier between ordinal 0 compute and ordinal 1 DMA (otherwise max_abs_diff=0.276).
 bool pp_copy_engine_enabled() {
-    static const bool on = aila::env::read_flag("AILA_PP_COPY_ENGINE", true);
+    static const bool on = aila::env::read_flag("AILA_PP_COPY_ENGINE", false);
     return on;
 }
 
