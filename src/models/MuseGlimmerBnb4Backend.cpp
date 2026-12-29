@@ -954,9 +954,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     constexpr size_t kLoadStageBytes = 32ull << 20;
     aurex::Context* load_ce = nullptr;
     if (parallel_load && is_int4sym_) {
-        if (ctx.has_aurex()) {
-            auto ac = ctx.aurex_shared();
-            if (ac && ac->ze_copy_imm_list() && ac->copy_ordinal() != ac->compute_ordinal()) {
+        // Initialize Aurex lazily if needed so we actually get the dedicated ordinal 1 Copy Engine.
+        if (auto ac = ctx.aurex_shared()) {
+            if (ac->ze_copy_imm_list() && ac->copy_ordinal() != ac->compute_ordinal()) {
                 load_ce = ac.get();
             }
         }
