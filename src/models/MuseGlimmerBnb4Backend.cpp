@@ -801,7 +801,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             PendingFollowerLoad* pf = &pending_followers[idx];
             pf->thread = std::thread([p, pf, &spec, max_seq_len]() {
                 try {
-                    pf->ok = p->backend->load(*p->ctx, p->weights, spec, max_seq_len, pf->err);
+                    pf->ok = p->backend->load(*p->ctx, p->weights, spec, max_seq_len, &pf->err);
                 } catch (const std::exception& e) {
                     pf->ok = false;
                     pf->err = e.what();
