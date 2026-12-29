@@ -708,8 +708,20 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 uint32_t restored = 0;
                 try {
                     self->RequireReady();
-                    if (method == wire::Method::SessionReset) record->session->Reset();
-                    else restored = static_cast<uint32_t>(record->session->Truncate(static_cast<int>(length)));
+                    if (method == wire::Method::SessionReset) {
+                        record->session->Reset();
+                    } else {
+                        try {
+                            restored = static_cast<uint32_t>(
+                                record->session->Truncate(static_cast<int>(length)));
+                        } catch (const std::invalid_argument&) {
+                            // A rewind deeper than the retained sliding ring (Muse Glimmer)
+                            // cannot reuse the cached prefix. The protocol reports the actual
+                            // restored length, so start over instead of failing the reuse path.
+                            record->session->Reset();
+                            restored = 0;
+                        }
+                    }
                     self->CheckLifecycleFault();
                     self->RequireReady();
                 } catch (...) {

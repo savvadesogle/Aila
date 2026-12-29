@@ -210,6 +210,7 @@ inline void configure_sycl_runtime_defaults() {
     set_if_unset("UR_L0_BATCH_SIZE", "64");
     set_if_unset("SYCL_PI_LEVEL_ZERO_BATCH_SIZE", "64");
     set_if_unset("SYCL_UR_USE_LEVEL_ZERO_V2", "0");
+    set_if_unset("UR_LOADER_USE_LEVEL_ZERO_V2", "0");
 }
 
 inline void enable_l0_copy_engine() {
