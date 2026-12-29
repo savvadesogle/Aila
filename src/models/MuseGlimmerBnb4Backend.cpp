@@ -13,11 +13,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -837,8 +844,25 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
 
     // Muse Glimmer block RMSNorm weights are centered: the model multiplies by
     // (1 + w) with w initialized to zeros, so the kernel weight is synthesized
-    // as bf16(1 + w).
+    // as bf16(1 + w). When available in host mmap, transform on CPU directly
+    // (skipping H2D -> D2H -> H2D round-trip).
     auto centered_norm_weight = [&](const std::string& name) -> Tensor* {
+        if (parallel_load && !weights.has(name) && weights.has_host(name)) {
+            const HostTensorView hv = weights.host_view(name);
+            if (hv.valid() && hv.dtype == DT_BF16 && hv.shape.size() == 1 &&
+                hv.shape[0] == hidden_size_) {
+                const size_t n = static_cast<size_t>(hidden_size_);
+                std::vector<bf16> host(n);
+                const auto* src_bf16 = reinterpret_cast<const bf16*>(hv.data());
+                for (size_t i = 0; i < n; ++i) {
+                    host[i] = bf16(static_cast<float>(src_bf16[i]) + 1.0f);
+                }
+                Tensor dst = Tensor::allocate(ctx, hv.shape, aila::DType::bf16);
+                ctx.memcpy_h2d(dst.data(), host.data(), n * sizeof(bf16));
+                weights.replace(name, std::move(dst));
+                return &weights.get(name);
+            }
+        }
         Tensor* src = require_bf16(name, 0, 0);
         if (!src) return nullptr;
         if (src->ndim() != 1 || src->shape(0) != hidden_size_) {
@@ -922,8 +946,118 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         const std::string probe_scales = text_prefix + "layers.0.self_attn.q_proj.scales";
         is_int4sym_ = weights.has(probe_scales) || weights.has_host(probe_scales);
     }
+    // Commit 2 fast loader: direct mmap -> pinned staging -> ordinal 1 Copy Engine DMA
+    // straight into the final (possibly fused) VRAM tensor (1x copy instead of 3x),
+    // with Win32 PrefetchVirtualMemory for layer i+1 and a single batched sync per stage.
+    size_t stage_h2d_bytes = 0;
+    uint8_t* stage_pinned[2] = {nullptr, nullptr};
+    constexpr size_t kLoadStageBytes = 32ull << 20;
+    aurex::Context* load_ce = nullptr;
+    if (parallel_load && is_int4sym_) {
+        if (ctx.has_aurex()) {
+            auto ac = ctx.aurex_shared();
+            if (ac && ac->ze_copy_imm_list() && ac->copy_ordinal() != ac->compute_ordinal()) {
+                load_ce = ac.get();
+            }
+        }
+        stage_pinned[0] = static_cast<uint8_t*>(ctx.alloc_host(kLoadStageBytes));
+        stage_pinned[1] = static_cast<uint8_t*>(ctx.alloc_host(kLoadStageBytes));
+    }
+    struct LoadPinnedGuard {
+        Context& ctx;
+        uint8_t* p[2];
+        ~LoadPinnedGuard() {
+            if (p[0]) { try { sycl::free(p[0], ctx.queue()); } catch (...) {} }
+            if (p[1]) { try { sycl::free(p[1], ctx.queue()); } catch (...) {} }
+        }
+    } load_pinned_guard{ctx, {stage_pinned[0], stage_pinned[1]}};
+
+    auto fast_h2d_upload = [&](void* dst_dev, const uint8_t* src_host, size_t bytes) {
+        if (bytes == 0) return;
+        stage_h2d_bytes += bytes;
+        if (stage_pinned[0] && load_ce) {
+            for (size_t off = 0; off < bytes; off += kLoadStageBytes) {
+                const size_t n = std::min(kLoadStageBytes, bytes - off);
+                std::memcpy(stage_pinned[0], src_host + off, n);
+                load_ce->copy_sync(static_cast<uint8_t*>(dst_dev) + off, stage_pinned[0], n);
+            }
+            return;
+        }
+        ctx.memcpy_h2d(dst_dev, src_host, bytes);
+    };
+
+    auto prefetch_layer_mmap = [&](int layer_idx) {
+#ifdef _WIN32
+        if (!parallel_load || !is_int4sym_ || layer_idx >= stage_l_end) return;
+        const std::string pfx = text_prefix + "layers." + std::to_string(layer_idx) + ".";
+        static const char* const kProjs[] = {
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+            "self_attn.gate_proj", "self_attn.o_proj",
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
+        };
+        WIN32_MEMORY_RANGE_ENTRY entries[16];
+        ULONG count = 0;
+        for (const char* proj : kProjs) {
+            for (const char* suf : {".weight", ".scales"}) {
+                const std::string key = pfx + proj + suf;
+                if (weights.has_host(key)) {
+                    const HostTensorView hv = weights.host_view(key);
+                    if (hv.valid() && hv.bytes > 0 && count < 16) {
+                        entries[count].VirtualAddress = const_cast<uint8_t*>(hv.data());
+                        entries[count].NumberOfBytes = hv.bytes;
+                        ++count;
+                    }
+                }
+            }
+        }
+        if (count > 0) {
+            PrefetchVirtualMemory(GetCurrentProcess(), count, entries, 0);
+        }
+#else
+        (void)layer_idx;
+#endif
+    };
+
+    auto check_int4sym_host_pair = [&](const std::string& name, int64_t expected_in, int64_t expected_out,
+                                       HostTensorView& out_wp, HostTensorView& out_sc,
+                                       aila::DType& out_sc_dt, int& out_gs) -> bool {
+        const std::string base = name.substr(0, name.size() - std::strlen(".weight"));
+        const std::string s_name = base + ".scales";
+        if (!weights.has_host(name) || !weights.has_host(s_name)) return false;
+        out_wp = weights.host_view(name);
+        out_sc = weights.host_view(s_name);
+        if (!out_wp.valid() || !out_sc.valid()) return false;
+        if (out_wp.dtype != DT_U8 || out_wp.shape.size() != 2 ||
+            out_wp.shape[0] != expected_out || out_wp.shape[1] * 2 != expected_in) {
+            return false;
+        }
+        if ((out_sc.dtype != DT_BF16 && out_sc.dtype != DT_F32) ||
+            out_sc.shape.size() != 2 || out_sc.shape[0] != expected_out ||
+            out_sc.shape[1] <= 0 || (expected_in % out_sc.shape[1]) != 0) {
+            return false;
+        }
+        out_sc_dt = (out_sc.dtype == DT_BF16) ? aila::DType::bf16 : aila::DType::f32;
+        out_gs = static_cast<int>(expected_in / out_sc.shape[1]);
+        return true;
+    };
+
     auto load_int4sym_proj = [&](const std::string& name, MuseGlimmerLayer::Int4SymProj& dst,
                                  int64_t expected_in, int64_t expected_out) -> bool {
+        if (parallel_load && !weights.has(name)) {
+            HostTensorView wp_hv, sc_hv;
+            aila::DType sc_dt = aila::DType::bf16;
+            int gs = 0;
+            if (check_int4sym_host_pair(name, expected_in, expected_out, wp_hv, sc_hv, sc_dt, gs)) {
+                dst.packed = Tensor::allocate(ctx, wp_hv.shape, aila::DType::u8);
+                dst.scales = Tensor::allocate(ctx, sc_hv.shape, sc_dt);
+                fast_h2d_upload(dst.packed.data(), wp_hv.data(), wp_hv.bytes);
+                fast_h2d_upload(dst.scales.data(), sc_hv.data(), sc_hv.bytes);
+                dst.in_features = static_cast<int>(expected_in);
+                dst.out_features = static_cast<int>(expected_out);
+                dst.group_size = gs;
+                return true;
+            }
+        }
         const std::string base = name.substr(0, name.size() - std::strlen(".weight"));
         const std::string s_name = base + ".scales";
         ensure_uploaded(name);
@@ -955,6 +1089,47 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         dst.group_size = static_cast<int>(expected_in / sc.shape(1));
         erase_weight(name);
         erase_weight(s_name);
+        return true;
+    };
+
+    struct FusedPartSpec {
+        std::string name;
+        int64_t expected_out;
+    };
+    auto load_int4sym_fused_direct = [&](const std::vector<FusedPartSpec>& parts,
+                                         int64_t expected_in,
+                                         MuseGlimmerLayer::Int4SymProj& dst) -> bool {
+        if (!parallel_load || parts.empty()) return false;
+        std::vector<HostTensorView> wps(parts.size()), scs(parts.size());
+        aila::DType sc_dt = aila::DType::bf16;
+        int gs = 0;
+        int64_t total_out = 0;
+        for (size_t k = 0; k < parts.size(); ++k) {
+            aila::DType k_dt = aila::DType::bf16;
+            int k_gs = 0;
+            if (weights.has(parts[k].name) ||
+                !check_int4sym_host_pair(parts[k].name, expected_in, parts[k].expected_out,
+                                         wps[k], scs[k], k_dt, k_gs)) {
+                return false;
+            }
+            if (k == 0) { sc_dt = k_dt; gs = k_gs; }
+            else if (k_dt != sc_dt || k_gs != gs) return false;
+            total_out += parts[k].expected_out;
+        }
+        const int64_t half_k = expected_in / 2;
+        const int64_t n_grp = expected_in / gs;
+        dst.packed = Tensor::allocate(ctx, {total_out, half_k}, aila::DType::u8);
+        dst.scales = Tensor::allocate(ctx, {total_out, n_grp}, sc_dt);
+        size_t w_off = 0, s_off = 0;
+        for (size_t k = 0; k < parts.size(); ++k) {
+            fast_h2d_upload(static_cast<uint8_t*>(dst.packed.data()) + w_off, wps[k].data(), wps[k].bytes);
+            fast_h2d_upload(static_cast<uint8_t*>(dst.scales.data()) + s_off, scs[k].data(), scs[k].bytes);
+            w_off += wps[k].bytes;
+            s_off += scs[k].bytes;
+        }
+        dst.in_features = static_cast<int>(expected_in);
+        dst.out_features = static_cast<int>(total_out);
+        dst.group_size = gs;
         return true;
     };
     auto fuse_int4sym_rows = [&](const std::vector<MuseGlimmerLayer::Int4SymProj*>& parts,
@@ -1066,19 +1241,38 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         }
 
         if (is_int4sym_) {
-            MuseGlimmerLayer::Int4SymProj iq, ik, iv, ig, iu;
-            if (!load_int4sym_proj(prefix + "self_attn.q_proj.weight", iq, hidden_size_, q_dim_) ||
-                !load_int4sym_proj(prefix + "self_attn.k_proj.weight", ik, hidden_size_, kv_dim_) ||
-                !load_int4sym_proj(prefix + "self_attn.v_proj.weight", iv, hidden_size_, kv_dim_) ||
-                !fuse_int4sym_rows({&iq, &ik, &iv}, layer.int4_qkv_proj) ||
-                !load_int4sym_proj(prefix + "self_attn.gate_proj.weight", layer.int4_attn_gate_proj,
+            prefetch_layer_mmap(i + 1);
+            if (!load_int4sym_fused_direct(
+                    {{prefix + "self_attn.q_proj.weight", q_dim_},
+                     {prefix + "self_attn.k_proj.weight", kv_dim_},
+                     {prefix + "self_attn.v_proj.weight", kv_dim_}},
+                    hidden_size_, layer.int4_qkv_proj)) {
+                MuseGlimmerLayer::Int4SymProj iq, ik, iv;
+                if (!load_int4sym_proj(prefix + "self_attn.q_proj.weight", iq, hidden_size_, q_dim_) ||
+                    !load_int4sym_proj(prefix + "self_attn.k_proj.weight", ik, hidden_size_, kv_dim_) ||
+                    !load_int4sym_proj(prefix + "self_attn.v_proj.weight", iv, hidden_size_, kv_dim_) ||
+                    !fuse_int4sym_rows({&iq, &ik, &iv}, layer.int4_qkv_proj)) {
+                    return false;
+                }
+            }
+            if (!load_int4sym_proj(prefix + "self_attn.gate_proj.weight", layer.int4_attn_gate_proj,
                                    hidden_size_, q_dim_) ||
                 !load_int4sym_proj(prefix + "self_attn.o_proj.weight", layer.int4_o_proj,
-                                   q_dim_, hidden_size_) ||
-                !load_int4sym_proj(prefix + "mlp.gate_proj.weight", ig, hidden_size_, ff_dim_) ||
-                !load_int4sym_proj(prefix + "mlp.up_proj.weight", iu, hidden_size_, ff_dim_) ||
-                !fuse_int4sym_rows({&ig, &iu}, layer.int4_gate_up_proj) ||
-                !load_int4sym_proj(prefix + "mlp.down_proj.weight", layer.int4_down_proj,
+                                   q_dim_, hidden_size_)) {
+                return false;
+            }
+            if (!load_int4sym_fused_direct(
+                    {{prefix + "mlp.gate_proj.weight", ff_dim_},
+                     {prefix + "mlp.up_proj.weight", ff_dim_}},
+                    hidden_size_, layer.int4_gate_up_proj)) {
+                MuseGlimmerLayer::Int4SymProj ig, iu;
+                if (!load_int4sym_proj(prefix + "mlp.gate_proj.weight", ig, hidden_size_, ff_dim_) ||
+                    !load_int4sym_proj(prefix + "mlp.up_proj.weight", iu, hidden_size_, ff_dim_) ||
+                    !fuse_int4sym_rows({&ig, &iu}, layer.int4_gate_up_proj)) {
+                    return false;
+                }
+            }
+            if (!load_int4sym_proj(prefix + "mlp.down_proj.weight", layer.int4_down_proj,
                                    ff_dim_, hidden_size_)) {
                 return false;
             }
@@ -1097,7 +1291,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                 repack_one(layer.int4_gate_up_proj);
                 repack_one(layer.int4_down_proj);
             }
-            ctx.synchronize();
+            if (!parallel_load) {
+                ctx.synchronize();
+            }
             continue;
         }
 
@@ -1139,6 +1335,17 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         erase_bnb_weight(prefix + "self_attn.v_proj.weight");
         erase_bnb_weight(prefix + "mlp.gate_proj.weight");
         erase_bnb_weight(prefix + "mlp.up_proj.weight");
+    }
+    if (parallel_load && is_int4sym_) {
+        // Single drain for all batched s4_ba repack kernels launched across this stage.
+        ctx.synchronize();
+        const double st_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - load_t0).count();
+        const double mib = static_cast<double>(stage_h2d_bytes) / (1024.0 * 1024.0);
+        const double gb_s = (st_ms > 0.0) ? (static_cast<double>(stage_h2d_bytes) / (st_ms * 1.0e6)) : 0.0;
+        AILA_LOG_INFO("[MuseGlimmer Load] stage=%d/%d layers=[%d,%d) wall_ms=%.1f h2d=%.1fMiB bw=%.2fGB/s ce=%d",
+                      stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_begin, stage_l_end,
+                      st_ms, mib, gb_s, load_ce ? 1 : 0);
     }
     AILA_LOG_INFO("[MuseGlimmer] Stage %d/%d: %d decoder layers loaded [%d,%d) (%s, %d sliding)",
                   stage_cfg_.stage_id, stage_cfg_.stage_count, stage_l_end - stage_l_begin,
