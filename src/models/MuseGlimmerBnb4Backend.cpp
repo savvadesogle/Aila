@@ -10,11 +10,13 @@
 
 #include <aurex/aurex.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -702,6 +704,107 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     }
     const int stage_l_begin = stage_layer_begin();
     const int stage_l_end = stage_layer_end();
+    const auto load_t0 = std::chrono::steady_clock::now();
+    const bool parallel_load = aila::env::read_flag("AILA_MUSE_PARALLEL_LOAD", true);
+
+    // Parallel PP Stage Load: prepare follower stage contexts on the main thread
+    // (avoiding driver/context-init races) and kick off follower backend->load()
+    // threads immediately so Stage 0 and Stage 1..S-1 upload concurrently.
+    struct PendingFollowerLoad {
+        std::thread thread;
+        std::string err;
+        bool ok = false;
+    };
+    std::vector<PendingFollowerLoad> pending_followers;
+    auto join_followers = [&]() {
+        for (auto& pf : pending_followers) {
+            if (pf.thread.joinable()) pf.thread.join();
+        }
+    };
+    struct FollowerJoinGuard {
+        decltype(join_followers)& fn;
+        ~FollowerJoinGuard() { fn(); }
+    } follower_guard{join_followers};
+
+    if (parallel_load && stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (gpus.empty()) {
+            set_error("MuseGlimmer PP: no Level Zero GPU devices found");
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_device_indices.size());
+        for (int dev_idx : pp_device_indices) {
+            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+                set_error("MuseGlimmer PP: requested device index " + std::to_string(dev_idx) +
+                          " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))");
+                return false;
+            }
+            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+        }
+        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
+        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
+        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
+        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+
+#ifdef _WIN32
+        constexpr bool kDefaultSharedCtx = false;
+#else
+        constexpr bool kDefaultSharedCtx = true;
+#endif
+        const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_device_indices.size() - 1);
+        pending_followers.resize(pp_device_indices.size() - 1);
+        int cursor = pp_layer_splits[0];
+        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+            PeerStage peer;
+            peer.device_index = pp_device_indices[s];
+            const sycl::device& target_dev = stage_devs[s];
+            const bool in_stage0_ctx = allow_shared_ctx &&
+                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) !=
+                    stage0_ctx_devs.end();
+            const sycl::context& target_sycl_ctx =
+                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
+            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<MuseGlimmerBnb4Backend>();
+            peer.worker = std::make_unique<StageWorker>();
+
+            int share_div = 0;
+            for (size_t k = s; k < pp_device_indices.size(); ++k) {
+                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
+            }
+            PipelineStageConfig pcfg{};
+            pcfg.stage_id = static_cast<int>(s);
+            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
+            pcfg.layer_begin = cursor;
+            pcfg.layer_end = cursor + pp_layer_splits[s];
+            pcfg.vram_share_divisor = std::max(1, share_div);
+            cursor += pp_layer_splits[s];
+            peer.backend->SetPipelineStageConfig(pcfg);
+            AILA_LOG_INFO("[MuseGlimmer PP] Loading follower Stage %d/%d (parallel): layers=[%d,%d) dev=%d (%s)",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str());
+            pp_peers_.push_back(std::move(peer));
+        }
+        // pp_peers_ is now fixed-size; safe for worker threads to reference each element.
+        for (size_t idx = 0; idx < pp_peers_.size(); ++idx) {
+            PeerStage* p = &pp_peers_[idx];
+            PendingFollowerLoad* pf = &pending_followers[idx];
+            pf->thread = std::thread([p, pf, &spec, max_seq_len]() {
+                try {
+                    pf->ok = p->backend->load(*p->ctx, p->weights, spec, max_seq_len, pf->err);
+                } catch (const std::exception& e) {
+                    pf->ok = false;
+                    pf->err = e.what();
+                } catch (...) {
+                    pf->ok = false;
+                    pf->err = "unknown exception during parallel follower stage load";
+                }
+            });
+        }
+    }
 
     const std::string text_prefix = "model.language_model.";
 
@@ -1220,6 +1323,24 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     // If this is the pipeline head, initialize follower stages (1..S-1) and
     // the host-pinned boundary transport.
     if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+        if (!pending_followers.empty()) {
+            const double s0_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - load_t0).count();
+            AILA_LOG_INFO("[MuseGlimmer Load] stage=0/%d layers=[%d,%d) wall_ms=%.1f parallel=1",
+                          stage_cfg_.stage_count, stage_l_begin, stage_l_end, s0_ms);
+            join_followers();
+            for (const auto& pf : pending_followers) {
+                if (!pf.ok) {
+                    set_error(pf.err.empty() ? "MuseGlimmer PP: parallel follower stage load failed" : pf.err);
+                    pp_peers_.clear();
+                    return false;
+                }
+            }
+            const double total_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - load_t0).count();
+            AILA_LOG_INFO("[MuseGlimmer Load] all %zu PP stages ready wall_ms=%.1f parallel=1",
+                          1 + pp_peers_.size(), total_ms);
+        } else {
         auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
         if (gpus.empty()) {
             set_error("MuseGlimmer PP: no Level Zero GPU devices found");
@@ -1286,6 +1407,11 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                 return false;
             }
             pp_peers_.push_back(std::move(peer));
+        }
+            const double total_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - load_t0).count();
+            AILA_LOG_INFO("[MuseGlimmer Load] all %zu PP stages ready wall_ms=%.1f parallel=0",
+                          1 + pp_peers_.size(), total_ms);
         }
 
         std::vector<Context*> all_ctxs;
