@@ -342,6 +342,29 @@ bool LoadDFlash2Config(const std::string& model_dir,
         cfg.is_causal = is_causal;
     }
 
+    // Optional native quantization metadata (e.g. fractional_q4 packed INT4 drafter).
+    simdjson::dom::element qc_el;
+    if (root.at_key("quantization_config").get(qc_el) == simdjson::SUCCESS && qc_el.is_object()) {
+        simdjson::dom::object qc;
+        if (qc_el.get_object().get(qc) == simdjson::SUCCESS) {
+            simdjson::dom::element qm_el;
+            if (qc.at_key("quant_method").get(qm_el) == simdjson::SUCCESS) {
+                std::string_view qm;
+                if (qm_el.get_string().get(qm) == simdjson::SUCCESS && qm == "fractional_q4") {
+                    int bits = 0, gs = 0;
+                    read_int_field(qc, "bits", bits);
+                    read_int_field(qc, "group_size", gs);
+                    if (bits != 4 || gs <= 0 || (gs % 64) != 0) {
+                        return fail("DFlash2Config: fractional_q4 requires bits=4 and group_size multiple of 64");
+                    }
+                    cfg.is_fractional_q4 = true;
+                    cfg.quant_bits = bits;
+                    cfg.quant_group_size = gs;
+                }
+            }
+        }
+    }
+
     if (!validate_config_internal(cfg, error_message)) {
         return false;
     }
@@ -1127,32 +1150,50 @@ bool DFlash2DraftModel::Load(Context& ctx,
     struct ExpectedSpec {
         std::string name;
         std::vector<int64_t> shape;
+        DataType dtype = DT_BF16;
     };
-    std::vector<ExpectedSpec> expected = {
-        {"fc.weight", {H, fc_in}},
-        {"hidden_norm.weight", {H}},
-        {"norm.weight", {H}},
-        {"candidate_selector.hidden_projection.weight", {cfg.selector_rank, H}},
-        {"candidate_selector.predecessor_codebook", {cfg.vocab_size, cfg.selector_rank}},
-        {"candidate_selector.successor_codebook", {cfg.vocab_size, cfg.selector_rank}},
+    const bool frac_q4 = cfg.is_fractional_q4;
+    if (frac_q4) {
+        if ((fc_in % cfg.quant_group_size) != 0 || (H % cfg.quant_group_size) != 0 ||
+            (q_dim % cfg.quant_group_size) != 0 || (I % cfg.quant_group_size) != 0) {
+            return fail("DFlash2 fractional_q4: linear input dims must be divisible by group_size=" +
+                        std::to_string(cfg.quant_group_size));
+        }
+    }
+    auto push_linear_spec = [&](std::vector<ExpectedSpec>& list, const std::string& base,
+                                int64_t N, int64_t K, bool is_quant) {
+        if (is_quant) {
+            list.push_back({base + ".weight_packed", {N, K / 2}, DT_U8});
+            list.push_back({base + ".weight_scale", {N, K / cfg.quant_group_size}, DT_F16});
+            list.push_back({base + ".weight_offset", {N, K / cfg.quant_group_size}, DT_F16});
+        } else {
+            list.push_back({base + ".weight", {N, K}, DT_BF16});
+        }
     };
+    std::vector<ExpectedSpec> expected;
+    push_linear_spec(expected, "fc", H, fc_in, frac_q4);
+    expected.push_back({"hidden_norm.weight", {H}, DT_BF16});
+    expected.push_back({"norm.weight", {H}, DT_BF16});
+    expected.push_back({"candidate_selector.hidden_projection.weight", {cfg.selector_rank, H}, DT_BF16});
+    expected.push_back({"candidate_selector.predecessor_codebook", {cfg.vocab_size, cfg.selector_rank}, DT_BF16});
+    expected.push_back({"candidate_selector.successor_codebook", {cfg.vocab_size, cfg.selector_rank}, DT_BF16});
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        expected.push_back({p + "input_layernorm.weight", {H}});
-        expected.push_back({p + "post_attention_layernorm.weight", {H}});
-        expected.push_back({p + "attention_conv.base_kernel", {2, cfg.conv_kernel_size, H}});
-        expected.push_back({p + "attention_conv.kernel_projection.weight", {conv_proj_out, H}});
-        expected.push_back({p + "mlp_conv.base_kernel", {2, cfg.conv_kernel_size, H}});
-        expected.push_back({p + "mlp_conv.kernel_projection.weight", {conv_proj_out, H}});
-        expected.push_back({p + "self_attn.q_proj.weight", {q_dim, H}});
-        expected.push_back({p + "self_attn.k_proj.weight", {kv_dim, H}});
-        expected.push_back({p + "self_attn.v_proj.weight", {kv_dim, H}});
-        expected.push_back({p + "self_attn.o_proj.weight", {H, q_dim}});
-        expected.push_back({p + "self_attn.q_norm.weight", {cfg.head_dim}});
-        expected.push_back({p + "self_attn.k_norm.weight", {cfg.head_dim}});
-        expected.push_back({p + "mlp.gate_proj.weight", {I, H}});
-        expected.push_back({p + "mlp.up_proj.weight", {I, H}});
-        expected.push_back({p + "mlp.down_proj.weight", {H, I}});
+        expected.push_back({p + "input_layernorm.weight", {H}, DT_BF16});
+        expected.push_back({p + "post_attention_layernorm.weight", {H}, DT_BF16});
+        expected.push_back({p + "attention_conv.base_kernel", {2, cfg.conv_kernel_size, H}, DT_BF16});
+        expected.push_back({p + "attention_conv.kernel_projection.weight", {conv_proj_out, H}, DT_BF16});
+        expected.push_back({p + "mlp_conv.base_kernel", {2, cfg.conv_kernel_size, H}, DT_BF16});
+        expected.push_back({p + "mlp_conv.kernel_projection.weight", {conv_proj_out, H}, DT_BF16});
+        push_linear_spec(expected, p + "self_attn.q_proj", q_dim, H, frac_q4);
+        push_linear_spec(expected, p + "self_attn.k_proj", kv_dim, H, frac_q4);
+        push_linear_spec(expected, p + "self_attn.v_proj", kv_dim, H, frac_q4);
+        push_linear_spec(expected, p + "self_attn.o_proj", H, q_dim, frac_q4);
+        expected.push_back({p + "self_attn.q_norm.weight", {cfg.head_dim}, DT_BF16});
+        expected.push_back({p + "self_attn.k_norm.weight", {cfg.head_dim}, DT_BF16});
+        push_linear_spec(expected, p + "mlp.gate_proj", I, H, frac_q4);
+        push_linear_spec(expected, p + "mlp.up_proj", I, H, frac_q4);
+        push_linear_spec(expected, p + "mlp.down_proj", H, I, frac_q4);
     }
 
     std::unordered_set<std::string> expected_set;
@@ -1167,8 +1208,8 @@ bool DFlash2DraftModel::Load(Context& ctx,
         if (!hv.valid()) {
             return fail("Invalid host view for DFlash2 tensor: " + it->second);
         }
-        if (hv.dtype != DT_BF16) {
-            return fail("DFlash2 tensor " + spec.name + " must be BF16");
+        if (hv.dtype != spec.dtype) {
+            return fail("DFlash2 tensor " + spec.name + " has unexpected dtype");
         }
         if (hv.shape != spec.shape) {
             std::ostringstream oss;
@@ -1380,14 +1421,105 @@ bool DFlash2DraftModel::Load(Context& ctx,
     const bool q_aux = (options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
                         options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
 
-    auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
-        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+    auto f32_to_bf16_bits = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(float));
+        const uint32_t round_bit = 0x00007FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>((u + round_bit) >> 16);
+    };
+    // Dequantize pre-quantized fractional_q4 (U8 low=even, F16 scale/offset, w = (q + offset) * scale)
+    // to host BF16 [N, K] so all fast INT4Sym / s4_ba / ForwardBlockBatch / tree paths work identically.
+    auto load_linear_bf16_host = [&](const std::string& base, int N, int K,
+                                     std::vector<uint16_t>& owned_out) -> const uint16_t* {
+        if (!frac_q4) {
+            return reinterpret_cast<const uint16_t*>(lazy_weights.host_view(norm_to_raw.at(base + ".weight")).ptr);
+        }
+        const HostTensorView p_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_packed"));
+        const HostTensorView s_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_scale"));
+        const HostTensorView o_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_offset"));
+        const int gs = cfg.quant_group_size;
+        const int ng = K / gs;
+        const auto* p_base = static_cast<const uint8_t*>(p_hv.ptr);
+        const auto* s_base = reinterpret_cast<const uint16_t*>(s_hv.ptr);
+        const auto* o_base = reinterpret_cast<const uint16_t*>(o_hv.ptr);
+        owned_out.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
+        const int n_threads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+        auto worker = [&](int r0, int r1) {
+            for (int n = r0; n < r1; ++n) {
+                const uint8_t* p_row = p_base + static_cast<size_t>(n) * static_cast<size_t>(K / 2);
+                const uint16_t* s_row = s_base + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                const uint16_t* o_row = o_base + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                uint16_t* dst = owned_out.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
+                for (int g = 0; g < ng; ++g) {
+                    const float sc = fp16_to_f32(s_row[g]);
+                    const float bi = fp16_to_f32(o_row[g]) * sc;
+                    const int k0 = g * gs;
+                    for (int b = 0; b < gs / 2; ++b) {
+                        const uint8_t byte = p_row[k0 / 2 + b];
+                        dst[k0 + 2 * b]     = f32_to_bf16_bits(static_cast<float>(byte & 0xFu) * sc + bi);
+                        dst[k0 + 2 * b + 1] = f32_to_bf16_bits(static_cast<float>((byte >> 4) & 0xFu) * sc + bi);
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1 || N < 64) {
+            worker(0, N);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                int r0 = t * chunk;
+                int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) ts.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : ts) th.join();
+        }
+        return owned_out.data();
+    };
+    auto upload_linear_bf16 = [&](const std::string& base, int N, int K) -> Tensor {
+        if (!frac_q4) return upload_tensor(base + ".weight");
+        std::vector<uint16_t> tmp;
+        const uint16_t* ptr = load_linear_bf16_host(base, N, K, tmp);
+        Tensor t = Tensor::allocate(ctx, {N, K}, aila::DType::bf16);
+        const size_t bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+        ctx.memcpy_h2d(t.data(), ptr, bytes);
+        dev_bytes += bytes;
+        return t;
+    };
+
+    auto upload_nf4 = [&](const std::string& base, int N, int K) -> Nf4LinearWeight {
+        std::vector<uint16_t> bf16_owned;
+        const uint16_t* src_ptr = load_linear_bf16_host(base, N, K, bf16_owned);
         std::vector<uint8_t> packed;
         std::vector<float> absmax_f32;
         if (use_int4sym) {
-            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+            quantize_rows_int4sym(src_ptr, N, K, packed, absmax_f32);
         } else {
-            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+            quantize_rows_nf4(src_ptr, N, K, packed, absmax_f32);
         }
         Nf4LinearWeight out;
         out.out_features = N;
@@ -1410,18 +1542,19 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return out;
     };
 
-    auto upload_gate_up_nf4 = [&](const std::string& gate_name, const std::string& up_name,
+    auto upload_gate_up_nf4 = [&](const std::string& gate_base, const std::string& up_base,
                                   int inter, int hidden) -> Nf4LinearWeight {
-        const HostTensorView g_hv = lazy_weights.host_view(norm_to_raw.at(gate_name));
-        const HostTensorView u_hv = lazy_weights.host_view(norm_to_raw.at(up_name));
+        std::vector<uint16_t> g_owned, u_owned;
+        const uint16_t* g_ptr = load_linear_bf16_host(gate_base, inter, hidden, g_owned);
+        const uint16_t* u_ptr = load_linear_bf16_host(up_base, inter, hidden, u_owned);
         std::vector<uint8_t> g_p, u_p;
         std::vector<float> g_s, u_s;
         if (use_int4sym) {
-            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
-            quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+            quantize_rows_int4sym(g_ptr, inter, hidden, g_p, g_s);
+            quantize_rows_int4sym(u_ptr, inter, hidden, u_p, u_s);
         } else {
-            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
-            quantize_rows_nf4(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+            quantize_rows_nf4(g_ptr, inter, hidden, g_p, g_s);
+            quantize_rows_nf4(u_ptr, inter, hidden, u_p, u_s);
         }
         const size_t half_p = g_p.size();
         const size_t half_s = g_s.size();
@@ -1454,12 +1587,17 @@ bool DFlash2DraftModel::Load(Context& ctx,
     codebooks_on_host_ = options.codebooks_on_host;
     quant_mode_ = options.quant_mode;
 
+    if (frac_q4) {
+        AILA_LOG_INFO("[DFlash2] Detected fractional_q4 checkpoint (bits=%d, group_size=%d); dequantizing linear weights to BF16 -> %s",
+                      cfg.quant_bits, cfg.quant_group_size, DFlash2QuantModeName(options.quant_mode));
+    }
+
     fc_w_ = Tensor{};
     fc_nf4_ = Nf4LinearWeight{};
     if (q_fc && (fc_in % 64 == 0)) {
-        fc_nf4_ = upload_nf4("fc.weight", H, fc_in);
+        fc_nf4_ = upload_nf4("fc", H, fc_in);
     } else {
-        fc_w_ = upload_tensor("fc.weight");
+        fc_w_ = upload_linear_bf16("fc", H, fc_in);
         fc_.init(ctx, fc_w_, fc_in, H, /*preprocessed=*/false, /*prepare_gemv=*/false);
     }
     hidden_norm_w_ = upload_tensor("hidden_norm.weight");
@@ -1484,7 +1622,28 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
         if (q_aux && (H % 64 == 0)) {
-            lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
+            // Conv kernel projections are always BF16 even in fractional_q4 checkpoints.
+            const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(p + "attention_conv.kernel_projection.weight"));
+            std::vector<uint8_t> pk; std::vector<float> am;
+            if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            lw.attn_conv.kernel_proj_nf4.out_features = conv_proj_out;
+            lw.attn_conv.kernel_proj_nf4.in_features = H;
+            lw.attn_conv.kernel_proj_nf4.is_int4sym = use_int4sym;
+            lw.attn_conv.kernel_proj_nf4.packed = Tensor::allocate(ctx, {conv_proj_out, H / 2}, aila::DType::u8);
+            ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.packed.data(), pk.data(), pk.size());
+            dev_bytes += pk.size();
+            if (options.nf4_bf16_scales) {
+                std::vector<bf16> ab(am.size());
+                for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+                lw.attn_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::bf16);
+                ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+                dev_bytes += ab.size() * sizeof(bf16);
+            } else {
+                lw.attn_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::f32);
+                ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
+                dev_bytes += am.size() * sizeof(float);
+            }
             maybe_repack_s4_ba(lw.attn_conv.kernel_proj_nf4);
         } else {
             lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
@@ -1493,7 +1652,27 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
         if (q_aux && (H % 64 == 0)) {
-            lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
+            const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(p + "mlp_conv.kernel_projection.weight"));
+            std::vector<uint8_t> pk; std::vector<float> am;
+            if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            lw.mlp_conv.kernel_proj_nf4.out_features = conv_proj_out;
+            lw.mlp_conv.kernel_proj_nf4.in_features = H;
+            lw.mlp_conv.kernel_proj_nf4.is_int4sym = use_int4sym;
+            lw.mlp_conv.kernel_proj_nf4.packed = Tensor::allocate(ctx, {conv_proj_out, H / 2}, aila::DType::u8);
+            ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.packed.data(), pk.data(), pk.size());
+            dev_bytes += pk.size();
+            if (options.nf4_bf16_scales) {
+                std::vector<bf16> ab(am.size());
+                for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+                lw.mlp_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::bf16);
+                ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+                dev_bytes += ab.size() * sizeof(bf16);
+            } else {
+                lw.mlp_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::f32);
+                ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
+                dev_bytes += am.size() * sizeof(float);
+            }
             maybe_repack_s4_ba(lw.mlp_conv.kernel_proj_nf4);
         } else {
             lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
@@ -1501,19 +1680,19 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
 
         if (q_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
-            lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj.weight", q_dim, H);
-            lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj.weight", kv_dim, H);
-            lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj.weight", kv_dim, H);
-            lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj.weight", H, q_dim);
+            lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj", q_dim, H);
+            lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj", kv_dim, H);
+            lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj", kv_dim, H);
+            lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj", H, q_dim);
             maybe_repack_s4_ba(lw.q_proj_nf4);
             maybe_repack_s4_ba(lw.k_proj_nf4);
             maybe_repack_s4_ba(lw.v_proj_nf4);
             maybe_repack_s4_ba(lw.o_proj_nf4);
         } else {
-            lw.q_proj_w = upload_tensor(p + "self_attn.q_proj.weight");
-            lw.k_proj_w = upload_tensor(p + "self_attn.k_proj.weight");
-            lw.v_proj_w = upload_tensor(p + "self_attn.v_proj.weight");
-            lw.o_proj_w = upload_tensor(p + "self_attn.o_proj.weight");
+            lw.q_proj_w = upload_linear_bf16(p + "self_attn.q_proj", q_dim, H);
+            lw.k_proj_w = upload_linear_bf16(p + "self_attn.k_proj", kv_dim, H);
+            lw.v_proj_w = upload_linear_bf16(p + "self_attn.v_proj", kv_dim, H);
+            lw.o_proj_w = upload_linear_bf16(p + "self_attn.o_proj", H, q_dim);
             lw.q_proj.init(ctx, lw.q_proj_w, H, q_dim, false, false);
             lw.k_proj.init(ctx, lw.k_proj_w, H, kv_dim, false, false);
             lw.v_proj.init(ctx, lw.v_proj_w, H, kv_dim, false, false);
@@ -1523,14 +1702,14 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.k_norm_w = upload_tensor(p + "self_attn.k_norm.weight");
 
         if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
-            lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H);
-            lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj.weight", H, I);
+            lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj", p + "mlp.up_proj", I, H);
+            lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj", H, I);
             maybe_repack_s4_ba(lw.gate_up_nf4);
             maybe_repack_s4_ba(lw.down_proj_nf4);
         } else {
-            lw.gate_proj_w = upload_tensor(p + "mlp.gate_proj.weight");
-            lw.up_proj_w = upload_tensor(p + "mlp.up_proj.weight");
-            lw.down_proj_w = upload_tensor(p + "mlp.down_proj.weight");
+            lw.gate_proj_w = upload_linear_bf16(p + "mlp.gate_proj", I, H);
+            lw.up_proj_w = upload_linear_bf16(p + "mlp.up_proj", I, H);
+            lw.down_proj_w = upload_linear_bf16(p + "mlp.down_proj", H, I);
             lw.gate_proj.init(ctx, lw.gate_proj_w, H, I, false, false);
             lw.up_proj.init(ctx, lw.up_proj_w, H, I, false, false);
             lw.down_proj.init(ctx, lw.down_proj_w, I, H, false, false);
@@ -1540,7 +1719,28 @@ bool DFlash2DraftModel::Load(Context& ctx,
     selector_hidden_proj_w_ = Tensor{};
     selector_hidden_proj_nf4_ = Nf4LinearWeight{};
     if (q_aux && (H % 64 == 0)) {
-        selector_hidden_proj_nf4_ = upload_nf4("candidate_selector.hidden_projection.weight", cfg.selector_rank, H);
+        // candidate_selector.hidden_projection.weight is always BF16 even in fractional_q4.
+        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.hidden_projection.weight"));
+        std::vector<uint8_t> pk; std::vector<float> am;
+        if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), cfg.selector_rank, H, pk, am);
+        else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), cfg.selector_rank, H, pk, am);
+        selector_hidden_proj_nf4_.out_features = cfg.selector_rank;
+        selector_hidden_proj_nf4_.in_features = H;
+        selector_hidden_proj_nf4_.is_int4sym = use_int4sym;
+        selector_hidden_proj_nf4_.packed = Tensor::allocate(ctx, {cfg.selector_rank, H / 2}, aila::DType::u8);
+        ctx.memcpy_h2d(selector_hidden_proj_nf4_.packed.data(), pk.data(), pk.size());
+        dev_bytes += pk.size();
+        if (options.nf4_bf16_scales) {
+            std::vector<bf16> ab(am.size());
+            for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+            selector_hidden_proj_nf4_.absmax = Tensor::allocate(ctx, {cfg.selector_rank, H / 64}, aila::DType::bf16);
+            ctx.memcpy_h2d(selector_hidden_proj_nf4_.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+            dev_bytes += ab.size() * sizeof(bf16);
+        } else {
+            selector_hidden_proj_nf4_.absmax = Tensor::allocate(ctx, {cfg.selector_rank, H / 64}, aila::DType::f32);
+            ctx.memcpy_h2d(selector_hidden_proj_nf4_.absmax.data(), am.data(), am.size() * sizeof(float));
+            dev_bytes += am.size() * sizeof(float);
+        }
     } else {
         selector_hidden_proj_w_ = upload_tensor("candidate_selector.hidden_projection.weight");
         selector_hidden_proj_.init(ctx, selector_hidden_proj_w_, H, cfg.selector_rank, false, false);
