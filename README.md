@@ -60,7 +60,7 @@
 | [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid (GQA + DeltaNet) | BNB NF4, BF16 | ✅ | ❌ |
 | [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense (GQA) | BNB NF4, BF16 | ❌ | ❌ |
 | [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | ✅ | ❌ |
-| **Muse Glimmer 1.5-30B** (`muse_glimmer_nf4`) | Dense Gated GQA (52 layers: 39 sliding + 13 full NoPE) | BNB NF4 | ❌ (text-only; ViT released on load) | ❌ |
+| **Muse Glimmer 1.5-30B** (`muse_glimmer_nf4`) | Dense Gated GQA (52 layers: 39 sliding + 13 full NoPE) | BNB NF4 / INT4Sym | ✅ (opt-in `-Vision` / `AILA_MUSE_VISION=1`, 50L BF16 ViT) | ❌ |
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForceAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ Alignment |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder (Base / CustomVoice / VoiceDesign) | BF16 | ❌ | ✅ TTS |
@@ -174,8 +174,8 @@ Aila-v0.4.2-win64/
 >   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4
 > ```
 >
-> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + `AILA_PP_SHARED_CTX=1` + fused `df_qkv_6144 m1`, `be70f701`/`d73a4b36`)**:
-> `c=1: 58.0 t/s (256t) / 87.7 t/s (512t)` · `c=2: 73.5 / 78.7 t/s` · `c=3: 78.3–81.8 / 90.4 t/s` · **`c=4: 100.3 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s` · `93K prefill (-KvQsa -KvQsaTopK 256): 2,168 t/s avg (+35.3%), 2,021 t/s @ 64–80K (+67.6%)`.
+> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + `AILA_PP_SHARED_CTX=1` + fused `df_qkv_6144 m1`, `77e13f29`)**:
+> `c=1: 58.0 t/s (256t) / 87.7 t/s (512t)` · `c=2: 73.5 / 78.7 t/s` · `c=3: 78.3–81.8 / 90.4 t/s` · **`c=4: 100.3 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s` · `93K prefill (-KvQsa -KvQsaTopK 256): 2,168 t/s avg (+35.3%), 2,021 t/s @ 64–80K (+67.6%)` · opt-in `-Vision` (50L BF16 ViT): `448×448` in `348.8 ms`, 0% text-only TG regression.
 
 ```powershell
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
