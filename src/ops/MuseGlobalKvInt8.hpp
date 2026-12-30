@@ -45,6 +45,7 @@ bool attention_decode_global_int8_d128(
 
 struct MuseVerifyBatchInt8Slots {
     static constexpr int kMaxSlots = 4;
+    static constexpr int kMaxTreeNodes = 16;
     int8_t* k_i8[kMaxSlots]{};
     int8_t* v_i8[kMaxSlots]{};
     float* k_scale[kMaxSlots]{};
@@ -53,7 +54,28 @@ struct MuseVerifyBatchInt8Slots {
     int rows[kMaxSlots]{};
     int cache_rows[kMaxSlots]{};
     int q_row_off[kMaxSlots]{};
+    bool use_tree = false;
+    uint16_t tree_anc_mask[kMaxSlots][kMaxTreeNodes]{};
 };
+
+// Stage 2K: Conflict-free in-place INT8 KV + scale compaction across <=16 global layers.
+struct MuseTreeCompactInt8Desc {
+    static constexpr int kMaxLayers = 16;
+    static constexpr int kMaxPath = 16;
+    int num_layers = 0;
+    int num_kv_heads = 0;
+    int head_dim = 128;
+    int start_pos = 0;
+    int commit_len = 0;
+    int8_t* k_i8[kMaxLayers]{};
+    int8_t* v_i8[kMaxLayers]{};
+    float* k_scale[kMaxLayers]{};
+    float* v_scale[kMaxLayers]{};
+    int cache_rows[kMaxLayers]{};
+    int8_t path[kMaxPath]{};
+};
+
+bool compact_kv_tree_int8(sycl::queue& q, const MuseTreeCompactInt8Desc& desc);
 
 // Stage 2G: Batched fused split_qkv + Q/K RMSNorm (NoPE) + INT8 KV quant/store across c<=4 sessions.
 bool prepare_qkv_batch_global_int8_d128(

@@ -2875,7 +2875,10 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
     int num_heads,
     int num_kv_heads,
     int cache_rows,
-    float scale_log2e) {
+    float scale_log2e,
+    bool use_tree = false,
+    uint16_t anc0 = 0u,
+    uint16_t anc1 = 0u) {
     constexpr uint32_t kKvBankStride = 4096u; // 2048 K + 2048 V
     constexpr uint32_t kKBase = 0u;
     constexpr uint32_t kVBase = 2048u;
@@ -2974,8 +2977,18 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
         const esimd::simd<float, 16> ksc = esimd::slm_block_load<float, 16>(kKScBase + sc_bank);
         const esimd::simd<float, 16> vsc = esimd::slm_block_load<float, 16>(kVScBase + sc_bank);
         const bool valid0 = (t_blk <= hi0);
-        const bool full0 = (t_blk + 15 <= hi0);
-        const esimd::simd_mask<16> inv0 = (iota16 + t_blk) > hi0;
+        const bool block_has_tree = use_tree && (t_blk + 15 >= start_pos);
+        const bool full0 = !block_has_tree && (t_blk + 15 <= hi0);
+        esimd::simd_mask<16> inv0 = (iota16 + t_blk) > hi0;
+        if (block_has_tree) {
+            const esimd::simd<int, 16> kp = iota16 + t_blk;
+            const esimd::simd_mask<16> is_draft = (kp >= start_pos);
+            const esimd::simd<uint32_t, 16> rel = esimd::convert<uint32_t>(
+                esimd::max<int>(0, esimd::min<int>(15, kp - start_pos)));
+            const esimd::simd_mask<16> anc_miss =
+                ((esimd::simd<uint32_t, 16>(static_cast<uint32_t>(anc0)) >> rel) & 1u) == 0u;
+            inv0 |= (is_draft & anc_miss);
+        }
 
         esimd::simd<float, 16> ev0(0.0f);
         esimd::simd<float, 16> ev1(0.0f);
@@ -3016,8 +3029,17 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
         } else {
             esimd::simd<float, 16> s0(0.0f), s1(0.0f);
             const bool do1 = (q_cnt > 1) && (t_blk <= hi1);
-            const bool full1 = (t_blk + 15 <= hi1);
-            const esimd::simd_mask<16> inv1 = (iota16 + t_blk) > hi1;
+            const bool full1 = !block_has_tree && (t_blk + 15 <= hi1);
+            esimd::simd_mask<16> inv1 = (iota16 + t_blk) > hi1;
+            if (block_has_tree) {
+                const esimd::simd<int, 16> kp = iota16 + t_blk;
+                const esimd::simd_mask<16> is_draft = (kp >= start_pos);
+                const esimd::simd<uint32_t, 16> rel = esimd::convert<uint32_t>(
+                    esimd::max<int>(0, esimd::min<int>(15, kp - start_pos)));
+                const esimd::simd_mask<16> anc_miss =
+                    ((esimd::simd<uint32_t, 16>(static_cast<uint32_t>(anc1)) >> rel) & 1u) == 0u;
+                inv1 |= (is_draft & anc_miss);
+            }
 #pragma unroll 4
             for (int kk = 0; kk < 16; ++kk) {
                 const esimd::simd<int32_t, 32> ki =
@@ -3153,6 +3175,9 @@ struct GlobalInt8Stage1EsimdDp4aBatchKernel {
         if (q_chunk * 2 >= rows) return;
         const int q_row_off = slots.q_row_off[s];
         const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+        const int q_base = q_chunk * 2;
+        const uint16_t anc0 = slots.use_tree ? slots.tree_anc_mask[s][q_base] : 0u;
+        const uint16_t anc1 = (slots.use_tree && (q_base + 1 < rows)) ? slots.tree_anc_mask[s][q_base + 1] : 0u;
         gi8_s1_esimd_dp4a_body_ids<false, true>(
             tid, gid,
             q_all + static_cast<size_t>(q_row_off) * num_heads * kD,
@@ -3160,7 +3185,8 @@ struct GlobalInt8Stage1EsimdDp4aBatchKernel {
             partial_o_all + static_cast<size_t>(q_row_off) * ml_stride * kD,
             partial_m_all + static_cast<size_t>(q_row_off) * ml_stride,
             partial_l_all + static_cast<size_t>(q_row_off) * ml_stride,
-            nullptr, rows, slots.start_pos[s], num_heads, num_kv_heads, slots.cache_rows[s], scale_log2e);
+            nullptr, rows, slots.start_pos[s], num_heads, num_kv_heads, slots.cache_rows[s], scale_log2e,
+            slots.use_tree, anc0, anc1);
     }
 };
 
@@ -3704,6 +3730,56 @@ bool attention_verify_global_int8_batch_d128(
                           sycl::range<1>(GlobalInt8Stage2Kernel::kWg)),
         GlobalInt8Stage2Kernel{partial_o, partial_m, partial_l, gate_all, out_all,
                                static_cast<int>(total_qh)});
+    return true;
+}
+
+bool compact_kv_tree_int8(sycl::queue& q, const MuseTreeCompactInt8Desc& desc) {
+    if (desc.num_layers <= 0 || desc.num_layers > MuseTreeCompactInt8Desc::kMaxLayers ||
+        desc.num_kv_heads <= 0 || desc.head_dim != 128 || desc.commit_len <= 1 ||
+        desc.commit_len > MuseTreeCompactInt8Desc::kMaxPath) {
+        return false;
+    }
+    bool need_any = false;
+    for (int d = 1; d < desc.commit_len; ++d) {
+        if (desc.path[d] < d || desc.path[d] >= MuseTreeCompactInt8Desc::kMaxPath) return false;
+        if (desc.path[d] != d) need_any = true;
+    }
+    if (!need_any) return true;
+
+    constexpr int kVec = 16; // 16 int8_t per uint4
+    const int d_vecs = desc.head_dim / kVec; // 8
+    const size_t total = static_cast<size_t>(desc.num_layers) *
+                         static_cast<size_t>(desc.num_kv_heads) *
+                         static_cast<size_t>(d_vecs);
+    q.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+            using vec16 = sycl::vec<int8_t, 16>;
+            const int i = static_cast<int>(idx[0]);
+            const int dv = i % d_vecs;
+            const int lh = i / d_vecs;
+            const int kv_h = lh % desc.num_kv_heads;
+            const int lay = lh / desc.num_kv_heads;
+            const int crows = desc.cache_rows[lay];
+            const size_t sc_base = static_cast<size_t>(kv_h) * static_cast<size_t>(crows);
+            vec16* k16 = reinterpret_cast<vec16*>(desc.k_i8[lay]) + sc_base * 8u;
+            vec16* v16 = reinterpret_cast<vec16*>(desc.v_i8[lay]) + sc_base * 8u;
+            float* ks = desc.k_scale[lay] + sc_base;
+            float* vs = desc.v_scale[lay] + sc_base;
+            // Sequential ascending d -> zero RAW hazard.
+            for (int d = 1; d < desc.commit_len; ++d) {
+                const int src_rel = static_cast<int>(desc.path[d]);
+                if (src_rel == d) continue;
+                const size_t src_r = static_cast<size_t>(desc.start_pos + src_rel);
+                const size_t dst_r = static_cast<size_t>(desc.start_pos + d);
+                k16[dst_r * 8u + dv] = k16[src_r * 8u + dv];
+                v16[dst_r * 8u + dv] = v16[src_r * 8u + dv];
+                if (dv == 0) {
+                    ks[dst_r] = ks[src_r];
+                    vs[dst_r] = vs[src_r];
+                }
+            }
+        });
+    });
     return true;
 }
 

@@ -4,6 +4,7 @@
 #include "Qwen35HybridBackend.hpp"
 #include "Qwen4ExpBnb4Backend.hpp"
 #include "MuseGlimmerBnb4Backend.hpp"
+#include "../ops/DFlash2Ops.hpp"
 #include "../ops/GreedyOps.hpp"
 #include <array>
 #include <cstdint>
@@ -75,7 +76,9 @@ struct DFlash2SpecSessionCtx {
     bool used_l0_draft = false;
     bool used_prompt_lookup = false;
     bool has_draft = false;
+    bool has_tree = false;
     bool stage0_was_l0 = false;
+    ::ops::DFlash2DraftTree draft_tree{};
 };
 
 struct DFlash2PendingStage0Rollback {

@@ -189,13 +189,36 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
 
 struct MuseVerifyBatchBf16Slots {
     static constexpr int kMaxSlots = 4;
+    static constexpr int kMaxTreeNodes = 16;
     bf16* k_cache[kMaxSlots]{};
     bf16* v_cache[kMaxSlots]{};
     int start_pos[kMaxSlots]{};
     int rows[kMaxSlots]{};
     int cache_rows[kMaxSlots]{};
     int q_row_off[kMaxSlots]{};
+    bool use_tree = false;
+    int8_t tree_depth[kMaxSlots][kMaxTreeNodes]{};
+    uint16_t tree_anc_mask[kMaxSlots][kMaxTreeNodes]{};
 };
+
+// Stage 2K: Conflict-free in-place KV compaction for accepted draft-tree path across <=32 local layers.
+// Copies KV[start_pos + path[d]] -> KV[start_pos + d] sequentially for d = 1..commit_len-1.
+struct MuseTreeCompactBf16Desc {
+    static constexpr int kMaxLayers = 32;
+    static constexpr int kMaxPath = 16;
+    int num_layers = 0;
+    int num_kv_heads = 0;
+    int head_dim = 128;
+    int start_pos = 0;
+    int commit_len = 0;
+    bf16* k_cache[kMaxLayers]{};
+    bf16* v_cache[kMaxLayers]{};
+    int cache_rows[kMaxLayers]{};
+    uint8_t is_ring[kMaxLayers]{};
+    int8_t path[kMaxPath]{};
+};
+
+bool compact_kv_tree_bf16(sycl::queue& q, const MuseTreeCompactBf16Desc& desc);
 
 // Stage 2G: Batched fused QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store
 // across c<=4 sessions in ONE launch.

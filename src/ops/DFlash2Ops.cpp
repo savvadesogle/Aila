@@ -837,6 +837,151 @@ void dflash2_selector_greedy_host(
     }
 }
 
+void dflash2_selector_tree_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    int max_nodes,
+    DFlash2DraftTree& out_tree,
+    const std::vector<int>* banned_tokens,
+    int max_children_per_node) {
+    out_tree = {};
+    if (slots <= 0 || top_k <= 0 || rank <= 0 || max_nodes < 1) return;
+    if (anchor_token_id < 0 || anchor_token_id >= vocab_size) {
+        throw std::out_of_range("dflash2_selector_tree_host: anchor_token_id out of vocab range");
+    }
+    const int target_nodes = std::min({max_nodes, DFlash2DraftTree::kMaxNodes, slots + 1});
+    const int child_cap = std::clamp(max_children_per_node, 1, top_k);
+
+    auto is_banned = [&](int32_t cid) -> bool {
+        if (!banned_tokens || banned_tokens->empty()) return false;
+        return std::find(banned_tokens->begin(), banned_tokens->end(), static_cast<int>(cid)) != banned_tokens->end();
+    };
+
+    out_tree.num_nodes = 1;
+    out_tree.tokens[0] = anchor_token_id;
+    out_tree.parent[0] = -1;
+    out_tree.depth[0] = 0;
+    out_tree.anc_mask[0] = 1u;
+    out_tree.cum_logp[0] = 0.0f;
+    out_tree.margins[0] = 0.0f;
+    if (target_nodes == 1) return;
+
+    alignas(32) float ctx_stack[512];
+    std::vector<float> ctx_heap;
+    float* ctx_vec = (rank <= 512) ? ctx_stack : (ctx_heap.resize(static_cast<size_t>(rank)), ctx_heap.data());
+    std::vector<float> scores(static_cast<size_t>(top_k));
+    std::vector<int> order(static_cast<size_t>(top_k));
+
+    struct FrontierCand {
+        float cum_logp;
+        float margin;
+        int32_t token;
+        int8_t parent;
+        int8_t depth;
+    };
+    std::vector<FrontierCand> frontier;
+    frontier.reserve(static_cast<size_t>(target_nodes) * static_cast<size_t>(child_cap));
+
+    auto expand_node = [&](int node_idx) {
+        const int e = static_cast<int>(out_tree.depth[node_idx]);
+        if (e >= slots) return;
+        const int32_t prev_id = out_tree.tokens[node_idx];
+        const float parent_logp = out_tree.cum_logp[node_idx];
+        const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            if (cid < 0 || cid >= vocab_size) {
+                throw std::out_of_range("dflash2_selector_tree_host: candidate_id out of vocab range");
+            }
+            prefetch_bf16_row(succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank), rank);
+        }
+        const bf16* pred_row = pred_codebook_host + static_cast<size_t>(prev_id) * static_cast<size_t>(rank);
+        const bf16* h_row = proj_h_host + static_cast<size_t>(e) * static_cast<size_t>(rank);
+        for (int r = 0; r < rank; ++r) {
+            const bf16 prod = bf16(static_cast<float>(pred_row[r]) * static_cast<float>(h_row[r]));
+            ctx_vec[static_cast<size_t>(r)] = static_cast<float>(prod);
+        }
+
+        float max_s = -std::numeric_limits<float>::infinity();
+        int valid_cnt = 0;
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
+            const float s = u_vals[c] + dot_f32_bf16_host(ctx_vec, succ_row, rank);
+            scores[static_cast<size_t>(c)] = s;
+            if (!is_banned(cid)) {
+                order[static_cast<size_t>(valid_cnt++)] = c;
+                if (s > max_s) max_s = s;
+            }
+        }
+        if (valid_cnt == 0) {
+            for (int c = 0; c < top_k; ++c) {
+                order[static_cast<size_t>(c)] = c;
+                if (scores[static_cast<size_t>(c)] > max_s) max_s = scores[static_cast<size_t>(c)];
+            }
+            valid_cnt = top_k;
+        }
+        double sum_exp = 0.0;
+        for (int i = 0; i < valid_cnt; ++i) {
+            sum_exp += std::exp(static_cast<double>(scores[static_cast<size_t>(order[static_cast<size_t>(i)])] - max_s));
+        }
+        const float log_z = max_s + static_cast<float>(std::log(sum_exp > 0.0 ? sum_exp : 1.0));
+
+        const int keep = std::min(child_cap, valid_cnt);
+        std::partial_sort(
+            order.begin(), order.begin() + keep, order.begin() + valid_cnt,
+            [&](int a, int b) {
+                return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)];
+            });
+        const float top_margin = (valid_cnt >= 2)
+            ? (scores[static_cast<size_t>(order[0])] - scores[static_cast<size_t>(order[1])])
+            : 100.0f;
+        for (int i = 0; i < keep; ++i) {
+            const int c = order[static_cast<size_t>(i)];
+            const float logp = scores[static_cast<size_t>(c)] - log_z;
+            const float m = (i == 0) ? top_margin : 0.0f;
+            frontier.push_back(FrontierCand{
+                parent_logp + logp, m, c_ids[c],
+                static_cast<int8_t>(node_idx), static_cast<int8_t>(e + 1)});
+        }
+    };
+
+    expand_node(0);
+    while (out_tree.num_nodes < target_nodes && !frontier.empty()) {
+        size_t best_i = 0;
+        for (size_t i = 1; i < frontier.size(); ++i) {
+            if (frontier[i].cum_logp > frontier[best_i].cum_logp) {
+                best_i = i;
+            }
+        }
+        const FrontierCand chosen = frontier[best_i];
+        frontier[best_i] = frontier.back();
+        frontier.pop_back();
+
+        const int nid = out_tree.num_nodes++;
+        out_tree.tokens[nid] = chosen.token;
+        out_tree.parent[nid] = chosen.parent;
+        out_tree.depth[nid] = chosen.depth;
+        out_tree.anc_mask[nid] = static_cast<uint16_t>(
+            out_tree.anc_mask[chosen.parent] | (1u << nid));
+        out_tree.cum_logp[nid] = chosen.cum_logp;
+        out_tree.margins[nid] = chosen.margin;
+        if (out_tree.num_nodes < target_nodes && chosen.depth < slots) {
+            expand_node(nid);
+        }
+    }
+}
+
 void dflash2_selector_sample_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,

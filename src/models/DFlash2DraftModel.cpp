@@ -2399,7 +2399,9 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
     std::vector<std::vector<int32_t>>& out_tokens,
     const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
     std::vector<DFlash2DraftDist*>& out_dists,
-    std::vector<std::vector<float>*>& out_margins) {
+    std::vector<std::vector<float>*>& out_margins,
+    std::vector<::ops::DFlash2DraftTree*>* out_trees,
+    int tree_max_children) {
     const int cd = static_cast<int>(anchor_token_ids.size());
     const int prop = cfg_.num_proposals();
     const int total_rows = cd * prop;
@@ -2471,6 +2473,26 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
                 if (marg) {
                     if (dist) *marg = dist->confidences;
                     else marg->clear();
+                }
+            } else if (out_trees && static_cast<size_t>(i) < out_trees->size() &&
+                       (*out_trees)[static_cast<size_t>(i)] != nullptr) {
+                auto& tree = *(*out_trees)[static_cast<size_t>(i)];
+                ::ops::dflash2_selector_tree_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    cfg_.block_size, tree,
+                    sp ? sp->banned_tokens : nullptr, tree_max_children);
+                if (tree.num_nodes > 1) {
+                    const int copy_n = std::min(prop, tree.num_nodes - 1);
+                    for (int j = 0; j < copy_n; ++j) {
+                        toks[static_cast<size_t>(j)] = tree.tokens[static_cast<size_t>(j + 1)];
+                    }
+                    if (marg) {
+                        marg->resize(static_cast<size_t>(prop));
+                        for (int j = 0; j < copy_n; ++j) {
+                            (*marg)[static_cast<size_t>(j)] = tree.margins[static_cast<size_t>(j + 1)];
+                        }
+                    }
                 }
             } else {
                 if (marg) marg->resize(static_cast<size_t>(prop));

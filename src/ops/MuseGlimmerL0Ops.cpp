@@ -3611,7 +3611,7 @@ bool prepare_qkv_d128_bf16(
 
 namespace {
 
-template <bool Pow2Ring, bool IsRing>
+template <bool Pow2Ring, bool IsRing, bool UseTree>
 struct MuseAttnVerifyGqa16BatchStage1Kernel {
     static constexpr int kLanes = 16;
     static constexpr int kHeadDim = 128;
@@ -3661,9 +3661,15 @@ struct MuseAttnVerifyGqa16BatchStage1Kernel {
         float* partial_m = partial_m_all + static_cast<size_t>(q_row_off) * ml_stride;
         float* partial_l = partial_l_all + static_cast<size_t>(q_row_off) * ml_stride;
 
+        const int d0 = UseTree ? static_cast<int>(slots.tree_depth[s][q_base]) : q_base;
+        const int d1 = (UseTree && q_cnt > 1) ? static_cast<int>(slots.tree_depth[s][q_base + 1]) : (q_base + 1);
+        const uint16_t anc0 = UseTree ? slots.tree_anc_mask[s][q_base] : 0u;
+        const uint16_t anc1 = (UseTree && q_cnt > 1) ? slots.tree_anc_mask[s][q_base + 1] : 0u;
         const int q_pos0 = start_pos + q_base;
         const int q_pos1 = q_pos0 + 1;
-        const int first_pos = (window > 0 && q_pos0 - window + 1 > 0) ? (q_pos0 - window + 1) : 0;
+        const int win_min0 = (window > 0 && start_pos + d0 - window + 1 > 0) ? (start_pos + d0 - window + 1) : 0;
+        const int win_min1 = (window > 0 && start_pos + d1 - window + 1 > 0) ? (start_pos + d1 - window + 1) : 0;
+        const int first_pos = (q_cnt > 1 && win_min1 < win_min0) ? win_min1 : win_min0;
         const int end_pos = start_pos + q_base + q_cnt;
         const int total_vis = end_pos - first_pos;
         const int chunk = (total_vis + kSplitK - 1) / kSplitK;
@@ -3704,12 +3710,14 @@ struct MuseAttnVerifyGqa16BatchStage1Kernel {
             ? (Pow2Ring ? ((first_pos + t_beg) & mask) : ((first_pos + t_beg) % cache_rows))
             : (first_pos + t_beg);
 
-        const int win_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
-        for (int t = t_beg; t < t_end; ++t) {
+        const int prefix_end = (start_pos > first_pos) ? (start_pos - first_pos) : 0;
+        const int p_end = (t_end < prefix_end) ? t_end : prefix_end;
+        // Phase 1: prefix keys [first_pos, start_pos) -> ZERO tree anc_mask checks.
+        for (int t = t_beg; t < p_end; ++t) {
             const int k_pos = first_pos + t;
             const vec8 kv = *reinterpret_cast<const vec8*>(k_head + static_cast<size_t>(slot) * kHeadDim);
             const vec8 vv = *reinterpret_cast<const vec8*>(v_head + static_cast<size_t>(slot) * kHeadDim);
-            if (k_pos <= q_pos0) {
+            if (!UseTree || k_pos >= win_min0) {
                 float dot0 = 0.0f;
                 #pragma unroll
                 for (int e = 0; e < kDPerLane; ++e) {
@@ -3729,7 +3737,66 @@ struct MuseAttnVerifyGqa16BatchStage1Kernel {
                     for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc0[e]);
                 }
             }
-            if (q_cnt > 1 && k_pos >= win_min1 && k_pos <= q_pos1) {
+            if (q_cnt > 1 && k_pos >= win_min1) {
+                float dot1 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot1 = sycl::fma(static_cast<float>(q_bf1[e]), static_cast<float>(kv[e]), dot1);
+                }
+                const float s1 = sycl::reduce_over_group(sg, dot1, sycl::plus<float>{}) * scale_log2e;
+                if (s1 > m1) {
+                    const float eo = (m1 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m1 - s1);
+                    l1 = l1 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(acc1[e], eo, static_cast<float>(vv[e]));
+                    m1 = s1;
+                } else {
+                    const float ec = sycl::native::exp2(s1 - m1);
+                    l1 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc1[e]);
+                }
+            }
+            if constexpr (IsRing) {
+                if constexpr (Pow2Ring) slot = (slot + 1) & mask;
+                else { slot += 1; if (slot == cache_rows) slot = 0; }
+            } else {
+                slot += 1;
+            }
+        }
+        // Phase 2: draft keys [start_pos, end_pos) (at most 16 iterations).
+        const int d_beg = (t_beg > p_end) ? t_beg : p_end;
+        for (int t = d_beg; t < t_end; ++t) {
+            const int k_pos = first_pos + t;
+            const vec8 kv = *reinterpret_cast<const vec8*>(k_head + static_cast<size_t>(slot) * kHeadDim);
+            const vec8 vv = *reinterpret_cast<const vec8*>(v_head + static_cast<size_t>(slot) * kHeadDim);
+            const bool vis0 = UseTree
+                ? (k_pos <= q_pos0 && ((anc0 >> (k_pos - start_pos)) & 1u) != 0u)
+                : (k_pos <= q_pos0);
+            if (vis0) {
+                float dot0 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot0 = sycl::fma(static_cast<float>(q_bf0[e]), static_cast<float>(kv[e]), dot0);
+                }
+                const float s0 = sycl::reduce_over_group(sg, dot0, sycl::plus<float>{}) * scale_log2e;
+                if (s0 > m0) {
+                    const float eo = (m0 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m0 - s0);
+                    l0 = l0 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(acc0[e], eo, static_cast<float>(vv[e]));
+                    m0 = s0;
+                } else {
+                    const float ec = sycl::native::exp2(s0 - m0);
+                    l0 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc0[e]);
+                }
+            }
+            const bool vis1 = (q_cnt > 1) && (UseTree
+                ? (k_pos <= q_pos1 && ((anc1 >> (k_pos - start_pos)) & 1u) != 0u)
+                : (k_pos <= q_pos1));
+            if (vis1) {
                 float dot1 = 0.0f;
                 #pragma unroll
                 for (int e = 0; e < kDPerLane; ++e) {
@@ -3817,7 +3884,8 @@ struct MusePrepareQkvBatchD128Kernel {
         const bf16* row_qkv = qkv_all + static_cast<size_t>(global_row) * qkv_stride;
 
         const int pos = slots.start_pos[s] + row;
-        const float pos_val = static_cast<float>(pos);
+        const int rope_pos = slots.use_tree ? (slots.start_pos[s] + static_cast<int>(slots.tree_depth[s][row])) : pos;
+        const float pos_val = static_cast<float>(rope_pos);
 
         if (!is_kv_group) {
             const bf16* q_src = row_qkv + head * kD;
@@ -4014,15 +4082,30 @@ bool attention_verify_gqa16_batch_bf16(
 
     if (is_ring) {
         if (all_pow2) {
-            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<true, true>{
-                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            if (slots.use_tree) {
+                q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<true, true, true>{
+                    q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            } else {
+                q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<true, true, false>{
+                    q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            }
         } else {
-            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, true>{
-                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            if (slots.use_tree) {
+                q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, true, true>{
+                    q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            } else {
+                q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, true, false>{
+                    q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+            }
         }
     } else {
-        q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, false>{
-            q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+        if (slots.use_tree) {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, false, true>{
+                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+        } else {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, false, false>{
+                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+        }
     }
 
     const size_t wgs2 = (total_qh + MuseAttnVerifyGqa16Stage2Kernel::kSgsPerWg - 1) /
@@ -4032,6 +4115,57 @@ bool attention_verify_gqa16_batch_bf16(
         sycl::range<1>(MuseAttnVerifyGqa16Stage2Kernel::kWg));
     q.parallel_for(ndr2, MuseAttnVerifyGqa16Stage2Kernel{
         partial_o, partial_m, partial_l, gate_all, out_all, static_cast<int>(total_qh)});
+    return true;
+}
+
+bool compact_kv_tree_bf16(sycl::queue& q, const MuseTreeCompactBf16Desc& desc) {
+    if (desc.num_layers <= 0 || desc.num_layers > MuseTreeCompactBf16Desc::kMaxLayers ||
+        desc.num_kv_heads <= 0 || desc.head_dim != 128 || desc.commit_len <= 1 ||
+        desc.commit_len > MuseTreeCompactBf16Desc::kMaxPath) {
+        return false;
+    }
+    bool need_any = false;
+    for (int d = 1; d < desc.commit_len; ++d) {
+        if (desc.path[d] < d || desc.path[d] >= MuseTreeCompactBf16Desc::kMaxPath) return false;
+        if (desc.path[d] != d) need_any = true;
+    }
+    if (!need_any) return true;
+
+    constexpr int kVec = 8;
+    const int d_vecs = desc.head_dim / kVec; // 16
+    const size_t total = static_cast<size_t>(desc.num_layers) *
+                         static_cast<size_t>(desc.num_kv_heads) *
+                         static_cast<size_t>(d_vecs);
+    q.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+            using vec8 = sycl::vec<bf16, 8>;
+            const int i = static_cast<int>(idx[0]);
+            const int dv = i % d_vecs;
+            const int lh = i / d_vecs;
+            const int kv_h = lh % desc.num_kv_heads;
+            const int lay = lh / desc.num_kv_heads;
+            const int crows = desc.cache_rows[lay];
+            const bool ring = (desc.is_ring[lay] != 0);
+            const bool pow2 = ring && ((crows & (crows - 1)) == 0);
+            const int mask = crows - 1;
+            auto slot_of = [&](int p) -> int {
+                if (!ring) return p;
+                return pow2 ? (p & mask) : (p % crows);
+            };
+            const size_t head_base = static_cast<size_t>(kv_h) * static_cast<size_t>(crows) * 16u;
+            vec8* k8 = reinterpret_cast<vec8*>(desc.k_cache[lay]) + head_base;
+            vec8* v8 = reinterpret_cast<vec8*>(desc.v_cache[lay]) + head_base;
+            // Sequential ascending d guarantees dst(d') = d' < d <= path[d] = src(d) -> zero RAW hazard.
+            for (int d = 1; d < desc.commit_len; ++d) {
+                const int src_rel = static_cast<int>(desc.path[d]);
+                if (src_rel == d) continue;
+                const size_t src_off = static_cast<size_t>(slot_of(desc.start_pos + src_rel)) * 16u + dv;
+                const size_t dst_off = static_cast<size_t>(slot_of(desc.start_pos + d)) * 16u + dv;
+                k8[dst_off] = k8[src_off];
+                v8[dst_off] = v8[src_off];
+            }
+        });
+    });
     return true;
 }
 

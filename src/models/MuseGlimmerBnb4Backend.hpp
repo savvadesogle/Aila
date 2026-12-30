@@ -362,6 +362,15 @@ public:
                              const void* auxSrcDev = nullptr, size_t auxBytes = 0);
     Tensor& ForwardVerifyStageTail(Session& session, int count, uint32_t slot,
                                    void* auxDstDev = nullptr, size_t auxDstCap = 0);
+    // Stage 2K: Optional per-slot draft tree metadata for VerifyBatch (node 0 = anchor, parent[n] < n).
+    struct MuseVerifyTreeMeta {
+        static constexpr int kMaxSlots = 4;
+        static constexpr int kMaxNodes = 16;
+        bool active = false;
+        int8_t depth[kMaxSlots][kMaxNodes]{};
+        uint16_t anc_mask[kMaxSlots][kMaxNodes]{};
+    };
+
     // Stage 2B: Batched DFlash-2 verify across c=2..4 concurrent sessions
     // (M = sum(counts) <= 64), routing linear projections through oneDNN 3.13.2
     // hybrid m0 (mlp_gu) / m1 (qkv, gate, o_proj, mlp_down) so weights are read 1x.
@@ -369,11 +378,14 @@ public:
     void ForwardVerifyBatchStage0(Context& ctx, const std::vector<Session*>& sessions,
                                   const std::vector<int>& counts,
                                   const int* hostTokenIds, uint32_t slot,
-                                  const void* auxSrcDev = nullptr, size_t auxBytes = 0);
+                                  const void* auxSrcDev = nullptr, size_t auxBytes = 0,
+                                  const MuseVerifyTreeMeta* treeMeta = nullptr);
     Tensor& ForwardVerifyBatchStageTail(const std::vector<Session*>& sessions,
                                         const std::vector<int>& counts,
                                         uint32_t slot,
-                                        void* auxDstDev = nullptr, size_t auxDstCap = 0);
+                                        void* auxDstDev = nullptr, size_t auxDstCap = 0,
+                                        const MuseVerifyTreeMeta* treeMeta = nullptr);
+    void CompactTreeKvLocalStage(Session& session, int startPos, int commitLen, const int8_t* path);
     int TruncateLocalStage(Session& session, int newLength);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
@@ -517,7 +529,8 @@ private:
     void run_verify_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
                                 const std::vector<int>& counts,
                                 const int* host_token_ids,
-                                bool input_is_hidden, bool emit_logits);
+                                bool input_is_hidden, bool emit_logits,
+                                const MuseVerifyTreeMeta* tree_meta = nullptr);
     void run_lm_head(Context& ctx, Tensor& input, Tensor& output, int rows);
     void free_host_embed_buffers() noexcept;
     void capture_debug_hidden(Context& ctx, const char* label, int index,

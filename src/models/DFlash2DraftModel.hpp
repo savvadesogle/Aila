@@ -11,6 +11,8 @@
 #include <random>
 #include <vector>
 
+namespace ops { struct DFlash2DraftTree; }
+
 namespace aila {
 
 enum class DFlash2QuantMode {
@@ -264,7 +266,9 @@ public:
                                      std::vector<std::vector<int32_t>>& out_tokens,
                                      const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
                                      std::vector<DFlash2DraftDist*>& out_dists,
-                                     std::vector<std::vector<float>*>& out_margins);
+                                     std::vector<std::vector<float>*>& out_margins,
+                                     std::vector<::ops::DFlash2DraftTree*>* out_trees = nullptr,
+                                     int tree_max_children = 4);
 
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();

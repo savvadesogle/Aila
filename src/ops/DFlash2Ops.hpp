@@ -2,6 +2,7 @@
 
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
+#include <array>
 #include <cstdint>
 #include <random>
 #include <vector>
@@ -157,6 +158,35 @@ void dflash2_selector_greedy_host(
     int32_t* out_tokens_host,
     float* out_margins_host = nullptr,
     const std::vector<int>* banned_tokens = nullptr);
+
+// Stage 2K: Best-first branching draft tree over DFlash-2 selector scores (no extra drafter pass).
+// Node 0 is the anchor token (parent=-1, depth=0, anc_mask=1). Nodes 1..num_nodes-1 satisfy parent[n] < n.
+struct DFlash2DraftTree {
+    static constexpr int kMaxNodes = 16;
+    int num_nodes = 0;
+    std::array<int32_t, kMaxNodes> tokens{};
+    std::array<int8_t, kMaxNodes> parent{};
+    std::array<int8_t, kMaxNodes> depth{};
+    std::array<uint16_t, kMaxNodes> anc_mask{};
+    std::array<float, kMaxNodes> cum_logp{};
+    std::array<float, kMaxNodes> margins{};
+};
+
+void dflash2_selector_tree_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    int max_nodes,
+    DFlash2DraftTree& out_tree,
+    const std::vector<int>* banned_tokens = nullptr,
+    int max_children_per_node = 4);
 
 // Single-request sampling CandidateSelector walk on CPU (using host/mmap BF16 codebooks).
 // Builds exact normalized draft distribution q_e over the top-K candidates using post-selector scores,

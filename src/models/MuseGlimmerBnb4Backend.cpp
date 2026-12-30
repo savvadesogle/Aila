@@ -4009,7 +4009,8 @@ bool MuseGlimmerBnb4Backend::SupportsVerifyBatch() const noexcept {
 
 void MuseGlimmerBnb4Backend::run_verify_batch_stage(
     Context& ctx, const std::vector<Session*>& sessions, const std::vector<int>& counts,
-    const int* host_token_ids, bool input_is_hidden, bool emit_logits) {
+    const int* host_token_ids, bool input_is_hidden, bool emit_logits,
+    const MuseVerifyTreeMeta* tree_meta) {
     const int c = static_cast<int>(sessions.size());
     if (c < 2 || c > 4 || static_cast<int>(counts.size()) != c) {
         throw std::invalid_argument("MuseGlimmer verify batch: sessions/counts size must be in 2..4");
@@ -4153,6 +4154,18 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
             int max_rows = 0, common_window = -1, row_off_b = 0;
             ops::MuseVerifyBatchBf16Slots bf16_slots{};
             ops::MuseVerifyBatchInt8Slots i8_slots{};
+            if (tree_meta && tree_meta->active) {
+                bf16_slots.use_tree = true;
+                i8_slots.use_tree = true;
+                for (int s = 0; s < c; ++s) {
+                    const int cnt = counts[static_cast<size_t>(s)];
+                    for (int r = 0; r < cnt; ++r) {
+                        bf16_slots.tree_depth[s][r] = tree_meta->depth[s][r];
+                        bf16_slots.tree_anc_mask[s][r] = tree_meta->anc_mask[s][r];
+                        i8_slots.tree_anc_mask[s][r] = tree_meta->anc_mask[s][r];
+                    }
+                }
+            }
             for (int s = 0; s < c; ++s) {
                 const int cnt = counts[static_cast<size_t>(s)];
                 const int sp = positions[static_cast<size_t>(s)];
@@ -4213,6 +4226,10 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
                     }
                 }
             }
+        }
+        if (!batch_attn_done && tree_meta && tree_meta->active) {
+            throw std::runtime_error(
+                "MuseGlimmer verify batch: tree attention requires batched attention kernel path");
         }
         int row_off = 0;
         for (int s = 0; !batch_attn_done && s < c; ++s) {
@@ -4405,7 +4422,8 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
 void MuseGlimmerBnb4Backend::ForwardVerifyBatchStage0(
     Context& ctx, const std::vector<Session*>& sessions, const std::vector<int>& counts,
     const int* hostTokenIds, uint32_t slot,
-    const void* auxSrcDev, size_t auxBytes) {
+    const void* auxSrcDev, size_t auxBytes,
+    const MuseVerifyTreeMeta* treeMeta) {
     if (!SupportsVerifyBatch()) {
         throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStage0: verify batch not enabled");
     }
@@ -4417,7 +4435,7 @@ void MuseGlimmerBnb4Backend::ForwardVerifyBatchStage0(
         }
     }
     run_verify_batch_stage(ctx, sessions, counts, hostTokenIds,
-                           /*input_is_hidden=*/false, /*emit_logits=*/false);
+                           /*input_is_hidden=*/false, /*emit_logits=*/false, treeMeta);
     const std::size_t hidden_bytes = StageHiddenBytes(total_rows);
     aila::multigpu::TransferMeta meta{};
     meta.rows = total_rows;
@@ -4435,7 +4453,8 @@ void MuseGlimmerBnb4Backend::ForwardVerifyBatchStage0(
 
 Tensor& MuseGlimmerBnb4Backend::ForwardVerifyBatchStageTail(
     const std::vector<Session*>& sessions, const std::vector<int>& counts,
-    uint32_t slot, void* auxDstDev, size_t auxDstCap) {
+    uint32_t slot, void* auxDstDev, size_t auxDstCap,
+    const MuseVerifyTreeMeta* treeMeta) {
     if (!SupportsVerifyBatch()) {
         throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStageTail: verify batch not enabled");
     }
@@ -4457,7 +4476,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyBatchStageTail(
                               hidden_bytes, auxDstDev, auxDstCap);
     tail.backend->mark_sycl_dirty();
     tail.backend->run_verify_batch_stage(*tail.ctx, peer_sessions, counts, nullptr,
-                                         /*input_is_hidden=*/true, /*emit_logits=*/true);
+                                         /*input_is_hidden=*/true, /*emit_logits=*/true, treeMeta);
     for (size_t s = 0; s < peer_sessions.size(); ++s) {
         peer_sessions[s]->advance(counts[s]);
     }
@@ -4465,6 +4484,61 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyBatchStageTail(
         *tail.ctx, tail.backend->verify_logits_bf16_.data_as<bf16>(),
         {total_rows, static_cast<int64_t>(cfg_.vocab_size)});
     return tail.backend->verifyLogitsView_;
+}
+
+void MuseGlimmerBnb4Backend::CompactTreeKvLocalStage(
+    Session& session, int startPos, int commitLen, const int8_t* path) {
+    if (!path || commitLen <= 1 || !session.context_) return;
+    bool need_any = false;
+    for (int d = 1; d < commitLen; ++d) {
+        if (path[d] != d) { need_any = true; break; }
+    }
+    if (!need_any) return;
+
+    ops::MuseTreeCompactBf16Desc bf16_desc{};
+    ops::MuseTreeCompactInt8Desc i8_desc{};
+    bf16_desc.num_kv_heads = cfg_.num_key_value_heads;
+    bf16_desc.head_dim = cfg_.head_dim;
+    bf16_desc.start_pos = startPos;
+    bf16_desc.commit_len = commitLen;
+    i8_desc.num_kv_heads = cfg_.num_key_value_heads;
+    i8_desc.head_dim = cfg_.head_dim;
+    i8_desc.start_pos = startPos;
+    i8_desc.commit_len = commitLen;
+    for (int d = 0; d < commitLen; ++d) {
+        bf16_desc.path[d] = path[d];
+        i8_desc.path[d] = path[d];
+    }
+
+    for (std::size_t li = 0; li < session.kvLayers_.size(); ++li) {
+        auto& kvL = session.kvLayers_[li];
+        if (kvL.int8_kv) {
+            if (i8_desc.num_layers >= ops::MuseTreeCompactInt8Desc::kMaxLayers) {
+                throw std::runtime_error("CompactTreeKvLocalStage: exceeded max INT8 layers");
+            }
+            const int k = i8_desc.num_layers++;
+            i8_desc.k_i8[k] = kvL.k.data_as<int8_t>();
+            i8_desc.v_i8[k] = kvL.v.data_as<int8_t>();
+            i8_desc.k_scale[k] = kvL.k_scale.data_as<float>();
+            i8_desc.v_scale[k] = kvL.v_scale.data_as<float>();
+            i8_desc.cache_rows[k] = kvL.rows;
+        } else {
+            if (bf16_desc.num_layers >= ops::MuseTreeCompactBf16Desc::kMaxLayers) {
+                throw std::runtime_error("CompactTreeKvLocalStage: exceeded max BF16 layers");
+            }
+            const int k = bf16_desc.num_layers++;
+            bf16_desc.k_cache[k] = kvL.k.data_as<bf16>();
+            bf16_desc.v_cache[k] = kvL.v.data_as<bf16>();
+            bf16_desc.cache_rows[k] = kvL.rows;
+            bf16_desc.is_ring[k] = kvL.ring ? 1u : 0u;
+        }
+    }
+    if (bf16_desc.num_layers > 0 && !ops::compact_kv_tree_bf16(session.context_->queue(), bf16_desc)) {
+        throw std::runtime_error("CompactTreeKvLocalStage: BF16 compaction failed");
+    }
+    if (i8_desc.num_layers > 0 && !ops::compact_kv_tree_int8(session.context_->queue(), i8_desc)) {
+        throw std::runtime_error("CompactTreeKvLocalStage: INT8 compaction failed");
+    }
 }
 
 int MuseGlimmerBnb4Backend::TruncateLocalStage(Session& session, int newLength) {
