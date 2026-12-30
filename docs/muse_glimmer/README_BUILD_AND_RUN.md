@@ -2,8 +2,23 @@
 
 > **English version:** [README_BUILD_AND_RUN.en.md](README_BUILD_AND_RUN.en.md)
 
-Актуально для связки **`Aila@ba97229` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (референс предыдущей ветки: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
-Ветка `feat/muse-glimmer-15-pp3200` = код `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + доки `46c02f8`, `0963ee0`, `29bcc4d` поверх `361388d` (см. §7 и `reports/pp3200-branch.md`).
+Актуально для связки **`Aila@9287d2de` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
+Все предыдущие ветки (`feat/muse-glimmer-15`, `feat/muse-glimmer-15-pp3200`, `fix/mg15-p0`, `feat/mg15-stage1..s7`, `fix/a770-runtime-safety`) объединены в **`feat/mg15-pp3200-opt`**.
+
+> **Быстрый старт (готовый лаунчер в репозитории):**
+> [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) — автоматически подхватывает `build-server/AilaServer.exe` и `build-aot/AilaWorker.exe` и выставляет все проверенные флаги (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`).
+> ```powershell
+> powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\server\start_muse_glimmer_2xa770.ps1 `
+>   -ModelDir .\models\Muse-Glimmer-1.5-30B-INT4Sym `
+>   -DraftDir .\models\Muse-Glimmer-1.5-30B-assistant `
+>   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4 -Port 8080
+> ```
+> *Поддерживается как BF16-драфтер `Muse-Glimmer-1.5-30B-assistant` (рекомендуется), так и предквантованный `fractional_q4` `Muse-Glimmer-1.5-30B-INT4-assistant` (коммит `617c4898`: авто-деквант в BF16 при загрузке → `int4sym-all + s4_ba`).*
+>
+> **Актуальные замеры (`2× A770`, `PP=2 26,26`, `Event ID 4101 = 0` дельта, `9287d2de`):**
+> - `256 tok/slot` (дефолт): `c=1: 57.76` · `c=2: 72.90` · `c=3: 81.79` · **`c=4: 99.80 t/s`** (`[26.23 / 25.90 / 25.43 / 24.96]`)
+> - `512 tok/slot` (`PL=0`): `c=1: 87.67` · `c=2: 78.71` · `c=3: 90.38` · **`c=4: 104.00 t/s`** (`[29.73 / 29.84 / 29.62 / 26.01]`)
+> - Живой `prefill` (`4K–16K`): `4K: 2,673–2,832` · `8K: 3,152` *(warm 3,342)* · `12K: 3,237` · `16K: 3,203 t/s`
 
 ---
 
@@ -12,8 +27,8 @@
 | Компонент | Проверенная версия / путь |
 |---|---|
 | ОС | Windows 10/11 x64 |
-| Компилятор / runtime | Intel oneAPI **2026.1.1** (`C:\Program Files (x86)\Intel\oneAPI\setvars.bat`) |
-| oneDNN | **3.11.4** (`C:/Program Files (x86)/Intel/oneAPI/dnnl/latest/lib/dnnl.lib`) |
+| Компилятор / runtime | Intel oneAPI **2026.3** (совместимо с 2026.1.1+, `C:\Program Files (x86)\Intel\oneAPI\setvars.bat`) |
+| oneDNN | **3.13.2** / `dnnl 2026.1` (`C:/Program Files (x86)/Intel/oneAPI/dnnl/2026.1/lib/dnnl.lib`) |
 | Level Zero SDK | **1.34.0** (`C:/Program Files/LevelZeroSDK/1.34.0`) |
 | Драйвер GPU | `32.0.101.9263` |
 | CPU для сборки | `2× Intel Xeon E5-2699 v3` (36C / 72T, 128 GB RAM) → **`-j 32`** |
@@ -199,6 +214,13 @@ C:\aila\Aila\build-aot\AilaMuseGlimmerPpTests.exe --real-pp"
 | `AILA_MUSE_PP_PINGPONG` | `1` | **C9-3:** `PP=2 PipelinePingPong` на `B >= 2` (`B=2 +34.8%`, `B=16 +4.9%`, **`B=32 411.75 tok/s`** на `2× A770`) |
 | `AILA_I4_16X256_SK` | `1` | **C9-4/C9-4b (Aurex):** `2`/`4` включает `BK=256 SplitK` (`mlp_down 0.325→0.297..0.312 ms`, `L0Batch B=16 +1.7%`, `B=32 +0.8%`) |
 | `AILA_I4_16X256_SK_MIN_K` | `16384` | **C9-4b (Aurex):** порог `K` для `SplitK` (`16384` ограничивает `mlp_down`, исключая L2-конкуренцию с `mlp_gu`) |
+| `AILA_MUSE_VERIFY_BATCH` | `1` *(в лаунчере)* | Stage 2B–2K: батчированный `oneDNN verify + DFlash-2 draft (M=32..64)` |
+| `AILA_MUSE_VERIFY_BATCH_MIN_C` | `3` | Гибрид: `c<=2` `SpecPP+Tree`, `c>=3` `VerifyBatch+Tree` |
+| `AILA_MUSE_SPECPP_DRAFT_TREES` | `1` | Stage 2K-B: 16-узловые деревья DFlash-2 на `c=1`/`c=2` (`L0VerifyPlan`, XMX+dp4a) |
+| `AILA_MUSE_DRAFT_TREES` | `1` | Stage 2K: 16-узловые ветвящиеся деревья DFlash-2 в `VerifyBatch` (`EAL 3.01 → 3.74`) |
+| `AILA_MUSE_DRAFT_TREE_CHILDREN` | `6` | Оптимальный баланс ветвления на `c=1..4` |
+| `AILA_MUSE_VB_BATCH_GREEDY` | `1` | Stage 2M (`ee7e7d39`): батчированный ESIMD `greedy_stats_bf16` (`verify −5.4 ms`) |
+| `AILA_DFLASH2_FUSED_QKV` | `1` | Stage 2N (`9287d2de`): fused `df_qkv_6144 m1` в `ForwardBlockBatch` (`qkv 3.07 → 1.75 ms`, `c=3: +3.15%`, `c=4: 104.00 t/s`) |
 | `AILA_MUSE_VERIFY_L0_PROF` | `0` | **C9-4:** zero-barrier `zeCommandListAppendWriteGlobalTimestamp` профиль `verify(16)` по операциям |
 | `AILA_MUSE_PROFILE_VERIFY` | `0` | Вывод `[VerifyProf]` по секциям *(ставит `ctx.synchronize()` → **выключать** для итоговых замеров!)* |
 
@@ -350,7 +372,7 @@ $env:AILA_MUSE_GLOBAL_KV_HOST='1'      # global INT8 KV → pinned Host RAM (6.7
 
 ### Нюансы (важно)
 
-- **`--reuse-sessions 0` обязателен** — дефолтный prefix-cache в этой ветке вешает повторные запросы (0 токенов до таймаута). Стоит кинуть Филиппу багрепорт.
+- **`--reuse-sessions 0`**: при чистых бенчмарках prefill (`sweep_c82.py`, `llama-benchy`) задавайте `0` для честного измерения cold prefill. В обычном сервере `start_muse_glimmer_2xa770.ps1` работает стабильно со штатным `reuse_sessions=1`.
 - **`reasoning_effort`**: у ATEM-шаблона Muse нет `enable_thinking`, а дефолт шаблона — `xhigh` (512), поэтому сервер
   сам подставляет уровень: `low` (8) по умолчанию, `off`/`none` → `low` (выключить размышления шаблон не умеет),
   `minimal`/`max` → `low`/`xhigh`. Переопределить дефолт: `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`

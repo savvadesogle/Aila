@@ -2,8 +2,23 @@
 
 > **English translation** of [README_BUILD_AND_RUN.md](README_BUILD_AND_RUN.md) — the Russian original is the source of truth for this branch.
 
-Valid for the pairing **`Aila@ba97229` (`feat/muse-glimmer-15-pp3200`) ↔ `Aurex@c7ab242` (`feat/int4sym-kernels`)** (reference point of the previous branch: `Aila@3b289cd` (`feat/muse-glimmer-15`)).
-The `feat/muse-glimmer-15-pp3200` branch = code `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + docs `46c02f8`, `0963ee0`, `29bcc4d` on top of `361388d` (see §7 and `reports/pp3200-branch.md`).
+Valid for the pairing **`Aila@9287d2de` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
+All earlier branches (`feat/muse-glimmer-15`, `feat/muse-glimmer-15-pp3200`, `fix/mg15-p0`, `feat/mg15-stage1..s7`, `fix/a770-runtime-safety`) have been consolidated into **`feat/mg15-pp3200-opt`**.
+
+> **Quick start (launcher included in the repo):**
+> [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) auto-locates `build-server/AilaServer.exe` and `build-aot/AilaWorker.exe` and enables all verified flags (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`).
+> ```powershell
+> powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\server\start_muse_glimmer_2xa770.ps1 `
+>   -ModelDir .\models\Muse-Glimmer-1.5-30B-INT4Sym `
+>   -DraftDir .\models\Muse-Glimmer-1.5-30B-assistant `
+>   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4 -Port 8080
+> ```
+> *Supports both the recommended BF16 drafter `Muse-Glimmer-1.5-30B-assistant` and the pre-quantized `fractional_q4` `Muse-Glimmer-1.5-30B-INT4-assistant` (`617c4898`: auto-dequantized to BF16 at load → `int4sym-all + s4_ba`).*
+>
+> **Latest verified benchmarks (`2× A770`, `PP=2 26,26`, `Event ID 4101` delta = `0`, `9287d2de`):**
+> - `256 tok/slot` (default): `c=1: 57.76` · `c=2: 72.90` · `c=3: 81.79` · **`c=4: 99.80 t/s`** (`[26.23 / 25.90 / 25.43 / 24.96]`)
+> - `512 tok/slot` (`PL=0`): `c=1: 87.67` · `c=2: 78.71` · `c=3: 90.38` · **`c=4: 104.00 t/s`** (`[29.73 / 29.84 / 29.62 / 26.01]`)
+> - Live `prefill` (`4K–16K`): `4K: 2,673–2,832` · `8K: 3,152` *(warm 3,342)* · `12K: 3,237` · `16K: 3,203 t/s`
 
 ---
 
@@ -12,8 +27,8 @@ The `feat/muse-glimmer-15-pp3200` branch = code `87e1b3d`, `34cc14b`, `9d7591d`,
 | Component | Verified version / path |
 |---|---|
 | OS | Windows 10/11 x64 |
-| Compiler / runtime | Intel oneAPI **2026.1.1** (`C:\Program Files (x86)\Intel\oneAPI\setvars.bat`) |
-| oneDNN | **3.11.4** (`C:/Program Files (x86)/Intel/oneAPI/dnnl/latest/lib/dnnl.lib`) |
+| Compiler / runtime | Intel oneAPI **2026.3** (compatible with 2026.1.1+, `C:\Program Files (x86)\Intel\oneAPI\setvars.bat`) |
+| oneDNN | **3.13.2** / `dnnl 2026.1` (`C:/Program Files (x86)/Intel/oneAPI/dnnl/2026.1/lib/dnnl.lib`) |
 | Level Zero SDK | **1.34.0** (`C:/Program Files/LevelZeroSDK/1.34.0`) |
 | GPU driver | `32.0.101.9263` |
 | CPU for builds | `2× Intel Xeon E5-2699 v3` (36C / 72T, 128 GB RAM) → **`-j 32`** |
@@ -199,6 +214,13 @@ Output of `AilaServer.exe --help` (both `--opt val` and `--opt=val` are supporte
 | `AILA_MUSE_PP_PINGPONG` | `1` | **C9-3:** `PP=2 PipelinePingPong` on `B >= 2` (`B=2 +34.8%`, `B=16 +4.9%`, **`B=32 411.75 tok/s`** on `2× A770`) |
 | `AILA_I4_16X256_SK` | `1` | **C9-4/C9-4b (Aurex):** `2`/`4` enable `BK=256 SplitK` (`mlp_down 0.325→0.297..0.312 ms`, `L0Batch B=16 +1.7%`, `B=32 +0.8%`) |
 | `AILA_I4_16X256_SK_MIN_K` | `16384` | **C9-4b (Aurex):** `K` threshold for `SplitK` (`16384` limits it to `mlp_down`, excluding L2 contention with `mlp_gu`) |
+| `AILA_MUSE_VERIFY_BATCH` | `1` *(in launcher)* | Stage 2B–2K: batched `oneDNN verify + DFlash-2 draft (M=32..64)` |
+| `AILA_MUSE_VERIFY_BATCH_MIN_C` | `3` | Hybrid: `c<=2` `SpecPP+Tree`, `c>=3` `VerifyBatch+Tree` |
+| `AILA_MUSE_SPECPP_DRAFT_TREES` | `1` | Stage 2K-B: 16-node DFlash-2 trees on `c=1`/`c=2` (`L0VerifyPlan`, XMX+dp4a) |
+| `AILA_MUSE_DRAFT_TREES` | `1` | Stage 2K: 16-node branching DFlash-2 trees in `VerifyBatch` (`EAL 3.01 → 3.74`) |
+| `AILA_MUSE_DRAFT_TREE_CHILDREN` | `6` | Optimal branching balance for `c=1..4` |
+| `AILA_MUSE_VB_BATCH_GREEDY` | `1` | Stage 2M (`ee7e7d39`): batched ESIMD `greedy_stats_bf16` (`verify −5.4 ms`) |
+| `AILA_DFLASH2_FUSED_QKV` | `1` | Stage 2N (`9287d2de`): fused `df_qkv_6144 m1` in `ForwardBlockBatch` (`qkv 3.07 → 1.75 ms`, `c=3: +3.15%`, `c=4: 104.00 t/s`) |
 | `AILA_MUSE_VERIFY_L0_PROF` | `0` | **C9-4:** zero-barrier `zeCommandListAppendWriteGlobalTimestamp` per-operation profile of `verify(16)` |
 | `AILA_MUSE_PROFILE_VERIFY` | `0` | Prints `[VerifyProf]` per section *(sets `ctx.synchronize()` → **turn it off** for final measurements!)* |
 
@@ -350,7 +372,7 @@ Benchmark: `C:\aila\_research\mg15_pp\bench_4gpu_b32.py`.
 
 ### Gotchas (important)
 
-- **`--reuse-sessions 0` is mandatory** — the default prefix cache in this branch hangs repeated requests (0 tokens until timeout). Worth filing a bug report with Filipp.
+- **`--reuse-sessions 0`**: pass `0` for clean cold-prefill benchmarks (`sweep_c82.py`, `llama-benchy`). Normal serving via `tools/server/start_muse_glimmer_2xa770.ps1` works with default `reuse_sessions=1`.
 - **`reasoning_effort`**: the Muse ATEM template has no `enable_thinking`, and its own default is `xhigh` (512), so
   the server names a level itself: `low` (8) by default, `off`/`none` → `low` (this template cannot switch thinking
   off), `minimal`/`max` → `low`/`xhigh`. Override the default with `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`

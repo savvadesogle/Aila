@@ -162,6 +162,21 @@ Aila-v0.4.2-win64/
 
 ### 🌐 HTTP / SSE Server & Offline WebUI (`AilaServer.exe`)
 
+> **Muse Glimmer 1.5-30B (2× Intel Arc A770, branch `feat/mg15-pp3200-opt`)**:
+> Ready-to-run launcher: [`tools/server/start_muse_glimmer_2xa770.ps1`](tools/server/start_muse_glimmer_2xa770.ps1) ·
+> Full build & tuning guide: [EN](docs/muse_glimmer/README_BUILD_AND_RUN.en.md) / [RU](docs/muse_glimmer/README_BUILD_AND_RUN.md) ·
+> INT4Sym weights: [`savvadesogle/Muse-Glimmer-1.5-30B-INT4Sym`](https://huggingface.co/savvadesogle/Muse-Glimmer-1.5-30B-INT4Sym).
+>
+> ```powershell
+> pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\server\start_muse_glimmer_2xa770.ps1 `
+>   -ModelDir .\models\Muse-Glimmer-1.5-30B-INT4Sym `
+>   -DraftDir .\models\Muse-Glimmer-1.5-30B-assistant `
+>   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4
+> ```
+>
+> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + fused `df_qkv_6144 m1`, `9287d2de`)**:
+> `c=1: 57.8 t/s (256t) / 87.7 t/s (512t)` · `c=2: 72.9 / 78.7 t/s` · `c=3: 81.8 / 90.4 t/s` · **`c=4: 99.8 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s`.
+
 ```powershell
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --kv-type auto --mtp --ple-host-ram --open
