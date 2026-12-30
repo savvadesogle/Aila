@@ -488,8 +488,6 @@ public:
                     if (cache->HasVisionOrMrope()) return std::nullopt;
                 } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                     if (!appliedVisionSpans.empty()) return std::nullopt;
-                } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
-                    if (!appliedVisionSpans.empty() || ModelBackend().HasEmbeddingOverrides(*cache)) return std::nullopt;
                 }
                 const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
                                               std::min(blockSize, cap - curLen));
@@ -978,7 +976,11 @@ public:
                     ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
                 } else {
                     (void)posT; (void)posH; (void)posW; (void)textPosDelta;
-                    dflash2Valid = false;
+                    // Muse Glimmer uses 1D sequential positions (no MRoPE) and DFlash-2
+                    // captures the post-override target hidden states during prefill.
+                    if (curLen == 0) {
+                        dflash2Valid = false;
+                    }
                 }
                 appliedVisionSpans = std::move(newSpans);
                 // Keep the draft synchronized with the actual target hidden rows.
@@ -1288,10 +1290,10 @@ private:
                         visionActive = cache->HasVisionOrMrope();
                     } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         visionActive = !appliedVisionSpans.empty();
-                    } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
-                        visionActive = !appliedVisionSpans.empty() || !pendingVisionSegments.empty() ||
-                                       ModelBackend().HasEmbeddingOverrides(*cache);
                     }
+                    // MuseGlimmerBnb4Backend uses 1D sequential positions (no MRoPE),
+                    // so DFlash-2 captures target hidden states (with injected ViT
+                    // embeddings) during vision prefill and speculates on text decode.
                     const bool contiguous = (dflash2StartPos == 0) ||
                         (dflash2Valid && dflash2State->prefix_len == dflash2StartPos);
                     if (!visionActive && contiguous && !(sampling && sampling->legacyPrefillLogits)) {
@@ -1655,8 +1657,7 @@ public:
             if (model->dflash2) {
                 const int cap = model->options.maxSequenceLength;
                 return dflash2State && dflash2Valid && dflash2State->prefix_len == curLen &&
-                       curLen >= 1 && curLen + 2 <= cap &&
-                       appliedVisionSpans.empty() && !ModelBackend().HasEmbeddingOverrides(*cache);
+                       curLen >= 1 && curLen + 2 <= cap;
             }
             return false;
         } else {
