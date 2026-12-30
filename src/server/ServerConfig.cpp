@@ -319,7 +319,7 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                     if (detail) {
                         *detail = "model_type=" + spec.model_type +
                                   (int4sym ? ", aila_int4sym" : ", bnb_nf4") +
-                                  (spec.has_vision() ? ", vision (text-only backend, vision not loaded)" : "");
+                                  (spec.has_vision() ? ", vision (opt-in via -Vision / AILA_MUSE_VISION=1)" : "");
                     }
                     return std::string("muse_glimmer_nf4");
                 }
