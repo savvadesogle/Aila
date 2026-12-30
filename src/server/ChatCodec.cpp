@@ -1432,6 +1432,10 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         throw ApiError(500, "vision_segment_mismatch", "Encoded vision segment count does not match request image count");
     }
     std::string expanded = prepared.renderedPromptTemplate;
+    const bool museTokens = (settings.family == ModelFamily::MuseGlimmer);
+    const char* tokStart = museTokens ? "<|image_start|>" : "<|vision_start|>";
+    const char* tokPad   = museTokens ? "<|patch|>"       : "<|image_pad|>";
+    const char* tokEnd   = museTokens ? "<|image_end|>"   : "<|vision_end|>";
     for (size_t i = 0; i < tokenCounts.size(); ++i) {
         if (tokenCounts[i] == 0) {
             throw ApiError(500, "vision_segment_empty", "Encoded vision segment produced zero tokens");
@@ -1443,11 +1447,11 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         }
         std::string replacement;
         replacement.reserve(32 + static_cast<size_t>(tokenCounts[i]) * 13);
-        replacement += "<|vision_start|>";
+        replacement += tokStart;
         for (uint32_t t = 0; t < tokenCounts[i]; ++t) {
-            replacement += "<|image_pad|>";
+            replacement += tokPad;
         }
-        replacement += "<|vision_end|>";
+        replacement += tokEnd;
         expanded.replace(pos, sentinel.size(), replacement);
     }
     const auto ids = tokenizer.encode(expanded);
@@ -1669,11 +1673,12 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
             return false;
         }
         const uint32_t count = *cachedTokenCounts[i];
+        const bool museTokens = (settings.family == ModelFamily::MuseGlimmer);
         std::string replacement;
         replacement.reserve(32 + static_cast<size_t>(count) * 13);
-        replacement += "<|vision_start|>";
-        for (uint32_t t = 0; t < count; ++t) replacement += "<|image_pad|>";
-        replacement += "<|vision_end|>";
+        replacement += museTokens ? "<|image_start|>" : "<|vision_start|>";
+        for (uint32_t t = 0; t < count; ++t) replacement += museTokens ? "<|patch|>" : "<|image_pad|>";
+        replacement += museTokens ? "<|image_end|>" : "<|vision_end|>";
         prefix.replace(pos, sentinel.size(), replacement);
         prefixImages.emplace_back(i, count);
     }
@@ -1689,7 +1694,8 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         outPromptIds.push_back(static_cast<int32_t>(token));
     }
     if (!prefixImages.empty()) {
-        const int imagePadId = tokenizer.special_token_id("<|image_pad|>");
+        const int imagePadId = tokenizer.special_token_id(
+            settings.family == ModelFamily::MuseGlimmer ? "<|patch|>" : "<|image_pad|>");
         if (imagePadId < 0) {
             outPromptIds.clear();
             return false;

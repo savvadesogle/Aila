@@ -2610,11 +2610,11 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             const auto muse_backend =
                 InferServerBackendFromModelDir(options.modelDirectory, &muse_detail);
             if (muse_backend && *muse_backend == "muse_glimmer_nf4" &&
-                muse_detail.find("vision") != std::string::npos) {
-                DefaultServerLog().Warn(
+                muse_detail.find("vision") != std::string::npos &&
+                !aila::env::read_flag("AILA_MUSE_VISION", false)) {
+                DefaultServerLog().Info(
                     "server",
-                    "Muse Glimmer: config.json declares vision_config, but the text-only backend "
-                    "does not load vision weights or serve image inputs");
+                    "Muse Glimmer: vision weights available; pass -Vision / AILA_MUSE_VISION=1 to enable image inputs");
             }
         }
     }

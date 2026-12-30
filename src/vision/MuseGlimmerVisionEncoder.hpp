@@ -1,5 +1,6 @@
 #pragma once
 
+#include "IVisionEncoder.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "../ops/Ops.hpp"
@@ -87,10 +88,10 @@ struct MuseGlimmerVisionCapture {
 // region x in [(col*2*patch - offset_x)*width/content_w, ...+2*patch*width/content_w]
 // (same for y), and is padding when it falls outside [0, content_w) x [0, content_h).
 // Square, already aligned inputs are unchanged (no resize, no padding).
-class MuseGlimmerVisionEncoder {
+class MuseGlimmerVisionEncoder : public IVisionEncoder {
 public:
     MuseGlimmerVisionEncoder();
-    ~MuseGlimmerVisionEncoder();
+    ~MuseGlimmerVisionEncoder() override;
 
     // Resolves every vision tensor from `weights` (uploading host-only tensors through `ctx`).
     // `spec.vision` supplies the dimensions; `model_dir` is only used for the optional
@@ -99,12 +100,23 @@ public:
               ModelWeights& weights,
               const ModelSpec& spec,
               const std::string& model_dir,
-              std::string* error_message);
+              std::string* error_message) override;
 
-    bool ready() const { return loaded_; }
+    bool ready() const override { return loaded_; }
 
     // Final embedding width written to the language model (text_config.hidden_size, e.g. 6656).
+    int out_hidden_size() const override { return out_hidden_size_; }
     int output_hidden_size() const { return out_hidden_size_; }
+
+    bool encode_image(const std::string& uri,
+                      VisionEncodeResult& out,
+                      std::string* error_message) override;
+
+    bool encode_image(const ContentPart& part,
+                      VisionEncodeResult& out,
+                      std::string* error_message) override;
+
+    bool warmup(std::string* error_message) override;
     // Width of the vision tower output before the adapter (hidden_size * merge_size^2).
     int vision_hidden_size() const { return vision_out_hidden_; }
     int depth() const { return depth_; }

@@ -197,7 +197,13 @@ public:
         KvLayer& kv(std::size_t localIndex) { return kvLayers_[localIndex]; }
         const KvLayer& kv(std::size_t localIndex) const { return kvLayers_[localIndex]; }
         void advance(int count) { currentLen_ += count; }
-        void reset() { currentLen_ = 0; }
+        void reset() {
+            currentLen_ = 0;
+            embeddingOverridePositions_.clear();
+            embeddingOverrideValues_.clear();
+            embeddingOverrideHiddenSize_ = 0;
+            has_vision_ = false;
+        }
         void truncate(int length) { currentLen_ = length; }
         void DestroyL0Plan() noexcept;
 
@@ -213,6 +219,11 @@ public:
         int cacheLayerCount_ = 0;
         std::size_t cacheBytes_ = 0;
         std::vector<int> token_history_;
+        // Vision embedding overrides (already rms_norm_unweighted by MuseGlimmerVisionEncoder).
+        std::vector<int> embeddingOverridePositions_;
+        std::vector<bf16> embeddingOverrideValues_;
+        int embeddingOverrideHiddenSize_ = 0;
+        bool has_vision_ = false; // Sticky per session until Reset/Truncate(0): guards PrefixCache.
         // Follower-stage sessions created by the pipeline head (one per peer).
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
@@ -317,6 +328,16 @@ public:
                               bool* out_df2_restored = nullptr);
     const std::vector<int>& SessionTokenHistory(const Session& session) const noexcept {
         return session.token_history_;
+    }
+
+    // Vision embedding overrides (Stage 0 / single-GPU only; already rms_norm_unweighted).
+    void SetEmbeddingOverrides(Session& session,
+                               const std::vector<int>& positions,
+                               const std::vector<bf16>& embeddings,
+                               int hiddenSize);
+    void ClearEmbeddingOverrides(Session& session) noexcept;
+    bool HasEmbeddingOverrides(const Session& session) const noexcept {
+        return session.has_vision_ || !session.embeddingOverridePositions_.empty();
     }
 
     // Default session for the legacy single-session API (EngineGeneration

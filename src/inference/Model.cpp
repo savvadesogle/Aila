@@ -18,6 +18,7 @@
 #include "utils/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
+#include "vision/MuseGlimmerVisionEncoder.hpp"
 #include "vision/Qwen35VisionEncoder.hpp"
 
 #include <algorithm>
@@ -192,7 +193,7 @@ struct LoadedModelState {
     uint64_t traceModelId = 0;
     std::unique_ptr<ModelWeights> weights;
     std::unique_ptr<IModelBackend> backend;
-    std::unique_ptr<aila::vision::Qwen35VisionEncoder> visionEncoder;
+    std::unique_ptr<aila::vision::IVisionEncoder> visionEncoder;
     bool visionEnabled = false;
     int visionImageTokenId = -1;
     std::unique_ptr<ExecutionWorkspace> workspace;
@@ -487,6 +488,8 @@ public:
                     if (cache->HasVisionOrMrope()) return std::nullopt;
                 } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                     if (!appliedVisionSpans.empty()) return std::nullopt;
+                } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                    if (!appliedVisionSpans.empty() || ModelBackend().HasEmbeddingOverrides(*cache)) return std::nullopt;
                 }
                 const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
                                               std::min(blockSize, cap - curLen));
@@ -775,7 +778,8 @@ public:
 
     VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
         if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend> &&
-                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             (void)imagePaths;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
@@ -845,7 +849,8 @@ public:
 
     void ApplyVisionPrompt(const std::vector<int>& promptIds) override {
         if constexpr (!std::is_same_v<Backend, Qwen35HybridBackend> &&
-                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                      !std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
+                      !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
             (void)promptIds;
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         } else {
@@ -969,7 +974,12 @@ public:
                 EnsureGpuResidentAndEvictIdlePeersLocked();
                 ModelBackend().SetEmbeddingOverrides(*cache, imagePositions,
                                                      pendingVisionEmbeddings, pendingVisionHiddenSize);
-                ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
+                if constexpr (!std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                    ModelBackend().SetMropePositions(device.context, *cache, posT, posH, posW, textPosDelta);
+                } else {
+                    (void)posT; (void)posH; (void)posW; (void)textPosDelta;
+                    dflash2Valid = false;
+                }
                 appliedVisionSpans = std::move(newSpans);
                 // Keep the draft synchronized with the actual target hidden rows.
                 // Its proposals use a separate text-only cache. Only the target
@@ -986,7 +996,9 @@ public:
                     appliedVisionSpans.clear();
                 } else {
                     ModelBackend().ClearEmbeddingOverrides(*cache);
-                    ModelBackend().ClearMropePositions(*cache);
+                    if constexpr (!std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        ModelBackend().ClearMropePositions(*cache);
+                    }
                 }
                 device.DrainNoThrow();
                 device.CheckUsable();
@@ -1017,7 +1029,8 @@ public:
             if (length > 0) EnsureGpuResidentAndEvictIdlePeersLocked();
             restored = ModelBackend().Truncate(*cache, length);
             if constexpr (std::is_same_v<Backend, Qwen35HybridBackend> ||
-                          std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                          std::is_same_v<Backend, Qwen4ExpBnb4Backend> ||
+                          std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
                 // Never leave a restored checkpoint stranded in the middle of an image span.
                 while (restored > 0) {
                     bool adjusted = false;
@@ -1046,14 +1059,18 @@ public:
                 if (restored == 0 || appliedVisionSpans.empty()) {
                     if (removedAny || restored == 0) {
                         ModelBackend().ClearEmbeddingOverrides(*cache);
-                        ModelBackend().ClearMropePositions(*cache);
+                        if constexpr (!std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                            ModelBackend().ClearMropePositions(*cache);
+                        }
                     }
                 } else if (removedAny) {
-                    int newDelta = 0;
-                    for (const auto& span : appliedVisionSpans) {
-                        newDelta += std::max({span.gridT, span.gridH, span.gridW}) - span.tokenCount;
+                    if constexpr (!std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        int newDelta = 0;
+                        for (const auto& span : appliedVisionSpans) {
+                            newDelta += std::max({span.gridT, span.gridH, span.gridW}) - span.tokenCount;
+                        }
+                        ModelBackend().TrimVisionStateToLength(*cache, restored, newDelta);
                     }
-                    ModelBackend().TrimVisionStateToLength(*cache, restored, newDelta);
                 }
             }
         });
@@ -1187,7 +1204,12 @@ private:
             int prefixSkipped = 0;
             bool museSavePrefixCkpt = false;
             if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
-                if (ModelBackend().PrefixCacheEnabled() && tokenIds.size() >= 64 &&
+                const bool hasVisionReq =
+                    !appliedVisionSpans.empty() || !pendingVisionSegments.empty() ||
+                    ModelBackend().HasEmbeddingOverrides(*cache) ||
+                    (model->visionImageTokenId >= 0 &&
+                     std::find(tokenIds.begin(), tokenIds.end(), model->visionImageTokenId) != tokenIds.end());
+                if (!hasVisionReq && ModelBackend().PrefixCacheEnabled() && tokenIds.size() >= 64 &&
                     !captureLogits && !(sampling && sampling->legacyPrefillLogits)) {
                     const int maxSkip = (prefillRemaining > 0 && !sampling)
                         ? static_cast<int>(tokenIds.size())
@@ -1221,7 +1243,7 @@ private:
                         }
                     }
                 }
-                museSavePrefixCkpt = ModelBackend().PrefixCacheEnabled() &&
+                museSavePrefixCkpt = ModelBackend().PrefixCacheEnabled() && !hasVisionReq &&
                     (tokenIds.size() >= 2 || prefixSkipped > 0);
             }
             const int* activeTokenData = tokenIds.data() + prefixSkipped;
@@ -1266,6 +1288,9 @@ private:
                         visionActive = cache->HasVisionOrMrope();
                     } else if constexpr (std::is_same_v<Backend, Qwen35HybridBackend>) {
                         visionActive = !appliedVisionSpans.empty();
+                    } else if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+                        visionActive = !appliedVisionSpans.empty() || !pendingVisionSegments.empty() ||
+                                       ModelBackend().HasEmbeddingOverrides(*cache);
                     }
                     const bool contiguous = (dflash2StartPos == 0) ||
                         (dflash2Valid && dflash2State->prefix_len == dflash2StartPos);
@@ -1630,7 +1655,8 @@ public:
             if (model->dflash2) {
                 const int cap = model->options.maxSequenceLength;
                 return dflash2State && dflash2Valid && dflash2State->prefix_len == curLen &&
-                       curLen >= 1 && curLen + 2 <= cap;
+                       curLen >= 1 && curLen + 2 <= cap &&
+                       appliedVisionSpans.empty() && !ModelBackend().HasEmbeddingOverrides(*cache);
             }
             return false;
         } else {
@@ -2992,18 +3018,19 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         // (e.g. mtp.*, optional visual.*, or host-resident embed_tokens) never touch VRAM.
         const bool skipQ35Vision = hybrid && aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
         const bool skipQ4eVision = qwen4exp && aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+        const bool enableMuseVision = muse && spec.vision.enabled &&
+            aila::env::read_flag("AILA_MUSE_VISION", false);
         const bool includeVisual =
             (hybrid && spec.vision.enabled && !skipQ35Vision) ||
-            (qwen4exp && spec.vision.enabled && !skipQ4eVision);
+            (qwen4exp && spec.vision.enabled && !skipQ4eVision) ||
+            enableMuseVision;
         // Muse Glimmer also uses the lazy mmap index: each pipeline stage (and
         // the single-device case) uploads only the tensors its backend owns, so
         // unowned decoder layers never touch VRAM.
         loaded->weights = std::make_unique<ModelWeights>((qwen4exp || hybrid || muse)
             ? LoadModelWeightsLazy(modelDirectory, context, includeVisual)
             : LoadModelWeightsFromDir(modelDirectory, context));
-        // Muse Glimmer is a text-only backend: release the ~3.7 GB vision
-        // tower/adapter/projection weights so they never stay resident in VRAM.
-        if (muse) {
+        if (muse && !enableMuseVision) {
             auto stats = loaded->weights->erase_with_prefix("model.vision_tower.");
             auto adapter_stats = loaded->weights->erase_with_prefix("model.vision_adapter.");
             auto proj_stats = loaded->weights->erase_with_prefix("model.vision_projection.");
@@ -3012,6 +3039,31 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             if (released_count > 0) {
                 AILA_LOG_INFO("[MuseGlimmer] Released vision weights (%zu tensors, %.1f MB)",
                               released_count, released_bytes / (1024.0 * 1024.0));
+            }
+        }
+        if (enableMuseVision) {
+            auto visionEnc = std::make_unique<aila::vision::MuseGlimmerVisionEncoder>();
+            std::string visionErr;
+            try {
+                if (visionEnc->load(context, *loaded->weights, spec, modelDirectory, &visionErr) &&
+                    visionEnc->ready() && spec.vision.image_token_id >= 0) {
+                    loaded->visionEncoder = std::move(visionEnc);
+                    loaded->visionEnabled = true;
+                    loaded->visionImageTokenId = spec.vision.image_token_id;
+                    AILA_LOG_INFO("[LoadedModel] Muse Glimmer vision encoder ready (out_hidden=%d image_token_id=%d)",
+                                  loaded->visionEncoder->out_hidden_size(), loaded->visionImageTokenId);
+                } else {
+                    AILA_LOG_WARN("[LoadedModel] Muse Glimmer vision encoder failed to load: %s (continuing text-only)",
+                                  visionErr.c_str());
+                    loaded->weights->erase_with_prefix("model.vision_tower.");
+                    loaded->weights->erase_with_prefix("model.vision_adapter.");
+                    loaded->weights->erase_with_prefix("model.vision_projection.");
+                }
+            } catch (const std::exception& e) {
+                AILA_LOG_WARN("[LoadedModel] Muse Glimmer vision encoder threw: %s (continuing text-only)", e.what());
+                loaded->weights->erase_with_prefix("model.vision_tower.");
+                loaded->weights->erase_with_prefix("model.vision_adapter.");
+                loaded->weights->erase_with_prefix("model.vision_projection.");
             }
         }
         // For Qwen4Exp, load the vision encoder before backend->load() so its

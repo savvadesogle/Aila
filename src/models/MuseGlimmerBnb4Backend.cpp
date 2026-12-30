@@ -2770,7 +2770,15 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
             "MuseGlimmerBnb4Backend::ForwardStage: non-first stage requires hidden input");
     }
 
-    if (decode && !emit_all_rows_logits && !dflash_capture && !g_debug_hidden_callback) {
+    const bool has_embed_ov_in_range = [&]() {
+        if (session.embeddingOverridePositions_.empty()) return false;
+        const int end_pos = start_pos + rows;
+        for (int p : session.embeddingOverridePositions_) {
+            if (p >= start_pos && p < end_pos) return true;
+        }
+        return false;
+    }();
+    if (!has_embed_ov_in_range && decode && !emit_all_rows_logits && !dflash_capture && !g_debug_hidden_callback) {
         if (TryForwardL0DecodeStage(ctx, session, token_ids_device, input_is_hidden,
                                    emit_logits, start_pos, host_token_ids, relay)) {
             if (used_l0) *used_l0 = true;
@@ -2780,7 +2788,7 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
             return;
         }
     }
-    if (!decode && rows >= 2 && rows <= 16 && !g_debug_hidden_callback &&
+    if (!has_embed_ov_in_range && !decode && rows >= 2 && rows <= 16 && !g_debug_hidden_callback &&
         (emit_all_rows_logits || !emit_logits)) {
         if (TryForwardL0VerifyStage(ctx, session, token_ids_device, rows, input_is_hidden,
                                     emit_logits, emit_all_rows_logits, start_pos, host_token_ids,
@@ -2826,6 +2834,33 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
             // the residual stream the first layer reads.
             run_embed_lookup(ctx, token_ids_device + row_begin, chunk, buf_.normed);
             ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, hidden_chunk, chunk, H);
+            // Vision overrides from MuseGlimmerVisionEncoder are already rms_norm_unweighted,
+            // so copy contiguous runs directly into hidden_chunk (no double normalization).
+            if (!session.embeddingOverridePositions_.empty() &&
+                session.embeddingOverrideHiddenSize_ == H) {
+                const auto& ovPos = session.embeddingOverridePositions_;
+                const auto& ovVal = session.embeddingOverrideValues_;
+                const int chunk_end = pos + chunk;
+                size_t idx = 0;
+                while (idx < ovPos.size()) {
+                    const int p0 = ovPos[idx];
+                    if (p0 < pos || p0 >= chunk_end) {
+                        ++idx;
+                        continue;
+                    }
+                    size_t run = 1;
+                    while (idx + run < ovPos.size() &&
+                           ovPos[idx + run] == p0 + static_cast<int>(run) &&
+                           ovPos[idx + run] < chunk_end) {
+                        ++run;
+                    }
+                    bf16* dst = hidden_chunk.data_as<bf16>() +
+                                static_cast<size_t>(p0 - pos) * static_cast<size_t>(H);
+                    const bf16* src = ovVal.data() + idx * static_cast<size_t>(H);
+                    ctx.memcpy_h2d_async(dst, src, run * static_cast<size_t>(H) * sizeof(bf16));
+                    idx += run;
+                }
+            }
         }
         const bf16* chunk_hidden = hidden_chunk.data_as<bf16>();
         const bf16* chunk_last_row =
@@ -4642,6 +4677,63 @@ void MuseGlimmerBnb4Backend::truncate_local(Session& session, int newLength) {
     if (newLength < static_cast<int>(session.token_history_.size())) {
         session.token_history_.resize(static_cast<size_t>(std::max(0, newLength)));
     }
+    if (newLength == 0) {
+        session.embeddingOverridePositions_.clear();
+        session.embeddingOverrideValues_.clear();
+        session.embeddingOverrideHiddenSize_ = 0;
+        session.has_vision_ = false;
+    } else if (!session.embeddingOverridePositions_.empty()) {
+        const int H = session.embeddingOverrideHiddenSize_;
+        size_t keep = 0;
+        for (size_t i = 0; i < session.embeddingOverridePositions_.size(); ++i) {
+            if (session.embeddingOverridePositions_[i] < newLength) {
+                if (keep != i) {
+                    session.embeddingOverridePositions_[keep] = session.embeddingOverridePositions_[i];
+                    if (H > 0) {
+                        std::copy_n(session.embeddingOverrideValues_.data() + i * static_cast<size_t>(H),
+                                    static_cast<size_t>(H),
+                                    session.embeddingOverrideValues_.data() + keep * static_cast<size_t>(H));
+                    }
+                }
+                ++keep;
+            }
+        }
+        session.embeddingOverridePositions_.resize(keep);
+        if (H > 0) {
+            session.embeddingOverrideValues_.resize(keep * static_cast<size_t>(H));
+        }
+        if (keep == 0) {
+            session.embeddingOverrideHiddenSize_ = 0;
+            session.has_vision_ = false;
+        }
+    }
+}
+
+void MuseGlimmerBnb4Backend::SetEmbeddingOverrides(
+    Session& session,
+    const std::vector<int>& positions,
+    const std::vector<bf16>& embeddings,
+    int hiddenSize) {
+    ValidateSession(session);
+    if (positions.empty()) {
+        ClearEmbeddingOverrides(session);
+        return;
+    }
+    if (hiddenSize != cfg_.hidden_size ||
+        embeddings.size() != positions.size() * static_cast<size_t>(hiddenSize)) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::SetEmbeddingOverrides: dimension mismatch");
+    }
+    session.embeddingOverridePositions_ = positions;
+    session.embeddingOverrideValues_ = embeddings;
+    session.embeddingOverrideHiddenSize_ = hiddenSize;
+    session.has_vision_ = true;
+}
+
+void MuseGlimmerBnb4Backend::ClearEmbeddingOverrides(Session& session) noexcept {
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    session.has_vision_ = false;
 }
 
 std::vector<aila::muse::MusePrefixCache::StageKvView>
@@ -4693,6 +4785,7 @@ void MuseGlimmerBnb4Backend::SavePrefixCacheCheckpoint(
     Session& session, aila::muse::MusePrefixCache::DraftKvBlob df2_kv) {
     if (!prefix_cache_ || !prefix_cache_->Enabled()) return;
     ValidateSession(session);
+    if (session.has_vision_) return;
     const int len = session.CurrentLength();
     if (len < aila::muse::MusePrefixCache::kMinSaveTokens ||
         static_cast<int>(session.token_history_.size()) != len) {

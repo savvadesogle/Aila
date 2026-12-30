@@ -15,6 +15,7 @@ param(
     [switch]$KvQsa,
     [int]$KvQsaTopK = 512,
     [string]$KvQsaDir = '',
+    [switch]$Vision,
     [switch]$NoDFlash2
 )
 
@@ -94,6 +95,7 @@ $env:AILA_MUSE_SPECPP_DRAFT_TREES = '1'   # 16-node DFlash-2 trees on c=1/c=2 L0
 $env:AILA_MUSE_DRAFT_TREES        = '1'   # 16-node DFlash-2 branching trees on VerifyBatch (EAL 3.01->3.74)
 $env:AILA_MUSE_DRAFT_TREE_CHILDREN = '6'  # Best c=1..4 balance
 $env:AILA_PP_SHARED_CTX          = '1'   # Shared SYCL/L0 relay (+0.6..+2.4% across c=1..4, 100.3 t/s @ 256t)
+$env:AILA_MUSE_VISION             = if ($Vision) { '1' } else { '0' } # Opt-in 50L BF16 ViT on Stage 0 (~3.58 GiB VRAM)
 $env:AILA_MUSE_VB_BATCH_GREEDY    = '1'   # Stage 2M: batched ESIMD greedy (verify -5.4 ms)
 $env:AILA_DFLASH2_FUSED_QKV       = '1'   # Stage 2N: fused df_qkv_6144 m1 in ForwardBlockBatch (qkv 3.07->1.75 ms)
 if ($KvQsa) {

@@ -948,9 +948,14 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
             << ") differ from text_config.hidden_size (" << spec.muse_glimmer_text.hidden_size << ")";
         AILA_LOG_WARN("[Vision] %s", oss.str().c_str());
     }
+    if (head_dim_ > 256) {
+        set_error(error_message, "MuseGlimmerVisionEncoder: head_dim exceeds kernel limit (256)");
+        return false;
+    }
     projection_ = Linear();
     projection_.init(ctx, *proj_w, projector_hidden_, out_hidden_size_);
 
+    ctx.synchronize();
     loaded_ = true;
     return true;
 }
@@ -1294,7 +1299,7 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
     for (int i = 0; i < depth_; ++i) {
         LayerWeights& lw = layers_[static_cast<size_t>(i)];
 
-        ops::layer_norm(ctx, state, *lw.norm1_weight, *lw.norm1_bias, 1e-5f, normed, n, hidden);
+        ops::layer_norm(ctx, state, *lw.norm1_weight, *lw.norm1_bias, layer_norm_eps_, normed, n, hidden);
         lw.q_proj.forward(ctx, normed, q, n);
         ops::bias_add_inplace(ctx, q, *lw.q_bias, n, hidden);
         lw.k_proj.forward(ctx, normed, k, n);
@@ -1317,7 +1322,7 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
         ops::bias_add_inplace(ctx, state_next, *lw.proj_bias, n, hidden);
         ops::residual_add(ctx, state, state_next, n * hidden);
 
-        ops::layer_norm(ctx, state, *lw.norm2_weight, *lw.norm2_bias, 1e-5f, normed, n, hidden);
+        ops::layer_norm(ctx, state, *lw.norm2_weight, *lw.norm2_bias, layer_norm_eps_, normed, n, hidden);
         lw.fc1.forward(ctx, normed, ffn, n);
         ops::bias_add_inplace(ctx, ffn, *lw.fc1_bias, n, inter);
         gelu_exact_inplace(ctx, ffn, n * inter);
@@ -1370,6 +1375,76 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
     if (grid_h) *grid_h = plan.merged_h;
     if (grid_w) *grid_w = plan.merged_w;
     return true;
+}
+
+bool MuseGlimmerVisionEncoder::encode_image(const std::string& uri,
+                                            VisionEncodeResult& out,
+                                            std::string* error_message) {
+    if (!loaded_ || !ctx_) {
+        set_error(error_message, "MuseGlimmerVisionEncoder is not loaded");
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgb;
+    if (!aila::vision::read_image_rgb(uri, width, height, rgb, error_message)) {
+        return false;
+    }
+    std::vector<bf16> emb;
+    int tokens = 0, gh = 0, gw = 0;
+    if (!forward(rgb.data(), width, height, emb, &tokens, &gh, &gw, error_message)) {
+        return false;
+    }
+    out.token_count = tokens;
+    out.llm_grid_t = 1;
+    out.llm_grid_h = gh;
+    out.llm_grid_w = gw;
+    out.embeddings = std::move(emb);
+    return true;
+}
+
+bool MuseGlimmerVisionEncoder::encode_image(const ContentPart& part,
+                                            VisionEncodeResult& out,
+                                            std::string* error_message) {
+    if (!loaded_ || !ctx_) {
+        set_error(error_message, "MuseGlimmerVisionEncoder is not loaded");
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgb;
+    if (!part.binary_data.empty()) {
+        if (!aila::vision::read_image_rgb_from_memory(
+                part.binary_data.data(), part.binary_data.size(),
+                width, height, rgb, error_message)) {
+            return false;
+        }
+    } else if (!aila::vision::read_image_rgb(part.uri, width, height, rgb, error_message)) {
+        return false;
+    }
+    std::vector<bf16> emb;
+    int tokens = 0, gh = 0, gw = 0;
+    if (!forward(rgb.data(), width, height, emb, &tokens, &gh, &gw, error_message)) {
+        return false;
+    }
+    out.token_count = tokens;
+    out.llm_grid_t = 1;
+    out.llm_grid_h = gh;
+    out.llm_grid_w = gw;
+    out.embeddings = std::move(emb);
+    return true;
+}
+
+bool MuseGlimmerVisionEncoder::warmup(std::string* error_message) {
+    if (!loaded_ || !ctx_) {
+        set_error(error_message, "MuseGlimmerVisionEncoder is not loaded");
+        return false;
+    }
+    constexpr int kSide = 256;
+    std::vector<uint8_t> rgb(static_cast<size_t>(kSide) * kSide * 3, 128u);
+    std::vector<bf16> emb;
+    int tokens = 0, gh = 0, gw = 0;
+    return forward(rgb.data(), kSide, kSide, emb, &tokens, &gh, &gw, error_message);
 }
 
 } // namespace vision
