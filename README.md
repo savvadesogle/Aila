@@ -174,8 +174,8 @@ Aila-v0.4.2-win64/
 >   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4
 > ```
 >
-> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + fused `df_qkv_6144 m1`, `9287d2de`)**:
-> `c=1: 57.8 t/s (256t) / 87.7 t/s (512t)` · `c=2: 72.9 / 78.7 t/s` · `c=3: 81.8 / 90.4 t/s` · **`c=4: 99.8 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s`.
+> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + `AILA_PP_SHARED_CTX=1` + fused `df_qkv_6144 m1`, `be70f701`/`d73a4b36`)**:
+> `c=1: 58.0 t/s (256t) / 87.7 t/s (512t)` · `c=2: 73.5 / 78.7 t/s` · `c=3: 78.3–81.8 / 90.4 t/s` · **`c=4: 100.3 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s` · `93K prefill (-KvQsa -KvQsaTopK 256): 2,168 t/s avg (+35.3%), 2,021 t/s @ 64–80K (+67.6%)`.
 
 ```powershell
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)

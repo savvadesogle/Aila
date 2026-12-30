@@ -2,23 +2,31 @@
 
 > **English version:** [README_BUILD_AND_RUN.en.md](README_BUILD_AND_RUN.en.md)
 
-Актуально для связки **`Aila@9287d2de` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
+Актуально для связки **`Aila@be70f701` / `d73a4b36` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
 Все предыдущие ветки (`feat/muse-glimmer-15`, `feat/muse-glimmer-15-pp3200`, `fix/mg15-p0`, `feat/mg15-stage1..s7`, `fix/a770-runtime-safety`) объединены в **`feat/mg15-pp3200-opt`**.
 
 > **Быстрый старт (готовый лаунчер в репозитории):**
-> [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) — автоматически подхватывает `build-server/AilaServer.exe` и `build-aot/AilaWorker.exe` и выставляет все проверенные флаги (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`).
+> [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) — автоматически подхватывает `build-server/AilaServer.exe` и `build-aot/AilaWorker.exe` и выставляет все проверенные флаги (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`, `AILA_PP_SHARED_CTX=1`).
 > ```powershell
+> # Обычный запуск (c=1..4)
 > powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\server\start_muse_glimmer_2xa770.ps1 `
 >   -ModelDir .\models\Muse-Glimmer-1.5-30B-INT4Sym `
 >   -DraftDir .\models\Muse-Glimmer-1.5-30B-assistant `
 >   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4 -Port 8080
+>
+> # Максимальный длинный prefill PP (1 сессия, 93K–262K, KVQSA + tree-mask fix)
+> powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\server\start_muse_glimmer_2xa770.ps1 `
+>   -ModelDir .\models\Muse-Glimmer-1.5-30B-INT4Sym `
+>   -DraftDir .\models\Muse-Glimmer-1.5-30B-assistant `
+>   -Context 262144 -Sessions 1 -KvQsa -KvQsaTopK 256
 > ```
 > *Поддерживается как BF16-драфтер `Muse-Glimmer-1.5-30B-assistant` (рекомендуется), так и предквантованный `fractional_q4` `Muse-Glimmer-1.5-30B-INT4-assistant` (коммит `617c4898`: авто-деквант в BF16 при загрузке → `int4sym-all + s4_ba`).*
 >
-> **Актуальные замеры (`2× A770`, `PP=2 26,26`, `Event ID 4101 = 0` дельта, `9287d2de`):**
-> - `256 tok/slot` (дефолт): `c=1: 57.76` · `c=2: 72.90` · `c=3: 81.79` · **`c=4: 99.80 t/s`** (`[26.23 / 25.90 / 25.43 / 24.96]`)
-> - `512 tok/slot` (`PL=0`): `c=1: 87.67` · `c=2: 78.71` · `c=3: 90.38` · **`c=4: 104.00 t/s`** (`[29.73 / 29.84 / 29.62 / 26.01]`)
+> **Актуальные замеры (`2× A770`, `PP=2 26,26`, `Event ID 4101 = 0` дельта, `be70f701`):**
+> - `256 tok/slot` (`AILA_PP_SHARED_CTX=1`): `c=1: 57.99` · `c=2: 73.53` · `c=3: 78.34` · **`c=4: 100.33 t/s`** (`[26.34 / 26.05 / 25.72 / 25.09]`)
+> - `512 tok/slot` (`PL=0`, `9287d2de`): `c=1: 87.67` · `c=2: 78.71` · `c=3: 90.38` · **`c=4: 104.00 t/s`** (`[29.73 / 29.84 / 29.62 / 26.01]`)
 > - Живой `prefill` (`4K–16K`): `4K: 2,673–2,832` · `8K: 3,152` *(warm 3,342)* · `12K: 3,237` · `16K: 3,203 t/s`
+> - Длинный `prefill` (`92,906t`, `-Sessions 1`, `NIAH=True`): dense `57.96 s (1,603 t/s)` → `-KvQsa` (`top_k=512`) `50.44 s (1,842 t/s)` → **`-KvQsa -KvQsaTopK 256` `42.85 s (2,168 t/s, −26.1% TTFT, 2,021 t/s @ 64–80K)`**!
 
 ---
 
