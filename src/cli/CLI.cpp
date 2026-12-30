@@ -278,7 +278,7 @@ Options:
   --no-ple-host-ram        Keep Qwen4Exp PLE N-gram lookup table file-backed via mmap (default)
   --dflash2-model <path>   Opt-in DFlash 2 speculative drafter directory (Qwen4Exp, Qwen3.5, Muse Glimmer single-stage; lossless)
   --dflash2-gpu-codebooks  Keep DFlash 2 selector codebooks in VRAM instead of host RAM
-  --dflash2-quant <mode>   DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725MB VRAM), bf16, q1, q3
+  --dflash2-quant <mode>   DFlash 2 drafter weight precision: int4sym-all/q5 (default), int4sym/q4, nf4/q2, bf16, q1, q3
   --pp-devices <ids>       Multi-GPU pipeline parallelism device list for Qwen4Exp and Muse Glimmer (e.g. 0,1)
   --pp-split <layers>      Optional per-stage layer split for --pp-devices (e.g. 20,20; default: auto 4-layer aligned)
   --pp-prefill-micro-chunk <N>  Prefill micro-chunk size for PP double-buffered pipelining (default: auto, 0 = off)
@@ -566,9 +566,12 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
             std::string qm = argv[++i];
             if (qm != "bf16" && qm != "BF16" && qm != "q0" && qm != "Q0" &&
                 qm != "nf4" && qm != "NF4" && qm != "q1" && qm != "Q1" &&
-                qm != "q2" && qm != "Q2" && qm != "q3" && qm != "Q3") {
+                qm != "q2" && qm != "Q2" && qm != "q3" && qm != "Q3" &&
+                qm != "q4" && qm != "Q4" && qm != "q5" && qm != "Q5" &&
+                qm != "int4sym" && qm != "int4sym-backbone-fc" &&
+                qm != "int4sym-all" && qm != "int4sym-all-linear") {
                 std::cerr << "Invalid --dflash2-quant value: " << qm
-                          << " (expected bf16, nf4, q1, q2, or q3)\n";
+                          << " (expected int4sym-all, int4sym, q4, q5, bf16, nf4, q1, q2, or q3)\n";
                 return false;
             }
             opts.dflash2_quant = std::move(qm);

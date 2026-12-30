@@ -650,7 +650,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             aila::DFlash2LoadOptions df_opts;
             df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
             df_opts.quant_mode = aila::ParseDFlash2QuantMode(
-                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
+                aila::env::read_string("AILA_DFLASH2_QUANT", "int4sym-all"));
             df_opts.nf4_bf16_scales = true;
             std::string df_err;
             auto df_rt = std::make_unique<aila::DFlash2Runtime>();

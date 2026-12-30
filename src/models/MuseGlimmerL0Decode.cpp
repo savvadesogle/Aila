@@ -968,6 +968,21 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 return aurex::detail::append_gemm_int4_16x128_splitk_l0(
                     actx, cl, w_v, s_v, x_v, y_v, plan.splitk_down_scratch, plan.splitk_part_bytes, p.group_size, p.s4_ba);
             };
+            static const bool s_sk_epilogue = aila::env::read_flag("AILA_MUSE_SPLITK_EPILOGUE", true);
+            auto append_i4_proj_pnrnr = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p,
+                                            bf16* hid_p, const bf16* post_w_p, const bf16* next_w_p, bf16* out_norm_p) -> bool {
+                if (!s_sk_epilogue) return false;
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(p.scales.data()), p.out_features, p.in_features / p.group_size,
+                    p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto x_v = aurex::TensorView::make_2d(x_p, rows, p.in_features, aurex::DType::BF16);
+                return aurex::detail::append_gemm_int4_16x256_splitk_post_norm_rms_l0(
+                    actx, cl, w_v, s_v, x_v, hid_p, post_w_p, next_w_p, out_norm_p,
+                    cfg_.post_norm_eps, cfg_.rms_norm_eps,
+                    plan.splitk_down_scratch, plan.splitk_part_bytes, p.group_size, p.s4_ba);
+            };
             auto append_i4_gu_swiglu = [&](const MuseGlimmerLayer::Int4SymProj& p, bf16* x_p, bf16* y_p) -> bool {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(p.packed.data()), p.out_features, p.in_features / 2, aurex::DType::U8);
@@ -1107,17 +1122,26 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 3, nullptr, 0, nullptr);
                 }
 
-                if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
-                    throw std::runtime_error("append_i4_proj(o_proj) returned false");
-                }
-                l0_barrier(cl);
-                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 4, nullptr, 0, nullptr);
-
-                ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
-                    actx, cl, hidden_ptr, proj_out_ptr,
+                const bool fused_o_n1 = append_i4_proj_pnrnr(
+                    layer.int4_o_proj, attn_out_ptr, hidden_ptr,
                     layer.post_attn_ln_weight->data_as<bf16>(),
                     layer.pre_ff_ln_weight->data_as<bf16>(),
-                    normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                    normed_ptr);
+                if (!fused_o_n1) {
+                    if (!append_i4_proj(layer.int4_o_proj, attn_out_ptr, proj_out_ptr)) {
+                        throw std::runtime_error("append_i4_proj(o_proj) returned false");
+                    }
+                    l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 4, nullptr, 0, nullptr);
+
+                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                        actx, cl, hidden_ptr, proj_out_ptr,
+                        layer.post_attn_ln_weight->data_as<bf16>(),
+                        layer.pre_ff_ln_weight->data_as<bf16>(),
+                        normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                } else if (ts_l) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 4, nullptr, 0, nullptr);
+                }
                 l0_barrier(cl);
                 if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 5, nullptr, 0, nullptr);
 
@@ -1127,30 +1151,41 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 l0_barrier(cl);
                 if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 6, nullptr, 0, nullptr);
 
-                if (!append_i4_proj(layer.int4_down_proj, gate_ptr, proj_out_ptr)) {
-                    throw std::runtime_error("append_i4_proj(down_proj) returned false");
-                }
-                l0_barrier(cl);
-                if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 7, nullptr, 0, nullptr);
+                const bf16* next_ln_w = (i + 1 < l_end)
+                    ? layers_[static_cast<size_t>(i + 1)].input_ln_weight->data_as<bf16>()
+                    : (want_head ? final_norm_weight_->data_as<bf16>() : nullptr);
+                const bool fused_dn_n2 = next_ln_w && append_i4_proj_pnrnr(
+                    layer.int4_down_proj, gate_ptr, hidden_ptr,
+                    layer.post_ff_ln_weight->data_as<bf16>(),
+                    next_ln_w, normed_ptr);
+                if (!fused_dn_n2) {
+                    if (!append_i4_proj(layer.int4_down_proj, gate_ptr, proj_out_ptr)) {
+                        throw std::runtime_error("append_i4_proj(down_proj) returned false");
+                    }
+                    l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 7, nullptr, 0, nullptr);
 
-                if (i + 1 < l_end) {
-                    const auto& next_layer = layers_[static_cast<size_t>(i + 1)];
-                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
-                        actx, cl, hidden_ptr, proj_out_ptr,
-                        layer.post_ff_ln_weight->data_as<bf16>(),
-                        next_layer.input_ln_weight->data_as<bf16>(),
-                        normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
-                } else if (want_head) {
-                    ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
-                        actx, cl, hidden_ptr, proj_out_ptr,
-                        layer.post_ff_ln_weight->data_as<bf16>(),
-                        final_norm_weight_->data_as<bf16>(),
-                        normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
-                } else {
-                    ops::append_muse_post_norm_residual_rows_bf16_l0(
-                        actx, cl, hidden_ptr, proj_out_ptr,
-                        layer.post_ff_ln_weight->data_as<bf16>(),
-                        rows, H, cfg_.post_norm_eps);
+                    if (i + 1 < l_end) {
+                        const auto& next_layer = layers_[static_cast<size_t>(i + 1)];
+                        ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                            actx, cl, hidden_ptr, proj_out_ptr,
+                            layer.post_ff_ln_weight->data_as<bf16>(),
+                            next_layer.input_ln_weight->data_as<bf16>(),
+                            normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                    } else if (want_head) {
+                        ops::append_muse_post_norm_residual_and_rmsnorm_rows_bf16_l0(
+                            actx, cl, hidden_ptr, proj_out_ptr,
+                            layer.post_ff_ln_weight->data_as<bf16>(),
+                            final_norm_weight_->data_as<bf16>(),
+                            normed_ptr, rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps);
+                    } else {
+                        ops::append_muse_post_norm_residual_rows_bf16_l0(
+                            actx, cl, hidden_ptr, proj_out_ptr,
+                            layer.post_ff_ln_weight->data_as<bf16>(),
+                            rows, H, cfg_.post_norm_eps);
+                    }
+                } else if (ts_l) {
+                    (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 7, nullptr, 0, nullptr);
                 }
                 l0_barrier(cl);
                 if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 8, nullptr, 0, nullptr);

@@ -1592,7 +1592,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--dflash2-model", {}, CliArgKind::Required, "--dflash2-model PATH",
      "Opt-in DFlash 2 speculative drafter directory (Qwen4Exp, Qwen3.5, Muse Glimmer single-stage & PP; greedy & lossless sampling)"},
     {"--dflash2-quant", {}, CliArgKind::Required, "--dflash2-quant MODE",
-     "DFlash 2 drafter weight precision: nf4/q2 (default), bf16, q1, q3"},
+     "DFlash 2 drafter weight precision: int4sym-all/q5 (default), int4sym/q4, nf4/q2, bf16, q1, q3"},
     {"--dflash2-gpu-codebooks", "--no-dflash2-gpu-codebooks", CliArgKind::None, "--dflash2-gpu-codebooks / --no-dflash2-gpu-codebooks",
      "Keep DFlash 2 selector codebooks in VRAM instead of host RAM (off)"},
     {"--dp-devices", {}, CliArgKind::Required, "--dp-devices SPEC",
@@ -2047,8 +2047,11 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--dflash2-quant") {
             if (value != "nf4" && value != "NF4" && value != "bf16" && value != "BF16" &&
                 value != "q0" && value != "Q0" && value != "q1" && value != "Q1" &&
-                value != "q2" && value != "Q2" && value != "q3" && value != "Q3") {
-                throw std::invalid_argument("Invalid --dflash2-quant (expected nf4, bf16, q1, q2 or q3)");
+                value != "q2" && value != "Q2" && value != "q3" && value != "Q3" &&
+                value != "q4" && value != "Q4" && value != "q5" && value != "Q5" &&
+                value != "int4sym" && value != "int4sym-backbone-fc" &&
+                value != "int4sym-all" && value != "int4sym-all-linear") {
+                throw std::invalid_argument("Invalid --dflash2-quant (expected int4sym-all, int4sym, q4, q5, nf4, bf16, q1, q2 or q3)");
             }
             result.cliEnvOverrides["AILA_DFLASH2_QUANT"] = std::string(value);
             result.cliProvided.env = true;

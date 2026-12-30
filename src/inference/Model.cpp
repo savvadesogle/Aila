@@ -3060,7 +3060,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             aila::DFlash2LoadOptions dfOpts;
             dfOpts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
             dfOpts.quant_mode = aila::ParseDFlash2QuantMode(
-                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
+                aila::env::read_string("AILA_DFLASH2_QUANT", "int4sym-all"));
             dfOpts.nf4_bf16_scales = true;
             std::string dfErr;
             auto dfRt = std::make_unique<aila::DFlash2Runtime>();

@@ -405,6 +405,8 @@ struct DFlash2DraftModel::DraftL0Plan {
     float* attn_partial_o = nullptr;
     float* attn_partial_m = nullptr;
     float* attn_partial_l = nullptr;
+    float* splitk_part_scratch = nullptr;
+    size_t splitk_part_bytes = 0;
     uint64_t* h_prof_ts = nullptr;
     double prof_tick_ns = 0.0;
     double prof_backbone_ms = 0.0;
@@ -459,6 +461,7 @@ struct DFlash2DraftModel::DraftL0Plan {
             if (attn_partial_o) { sycl::free(attn_partial_o, q); attn_partial_o = nullptr; }
             if (attn_partial_m) { sycl::free(attn_partial_m, q); attn_partial_m = nullptr; }
             if (attn_partial_l) { sycl::free(attn_partial_l, q); attn_partial_l = nullptr; }
+            if (splitk_part_scratch) { sycl::free(splitk_part_scratch, q); splitk_part_scratch = nullptr; splitk_part_bytes = 0; }
             if (h_prof_ts) { sycl::free(h_prof_ts, q); h_prof_ts = nullptr; }
         }
     }
@@ -2252,6 +2255,10 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         l0_plan_->attn_partial_o = sycl::malloc_device<float>(sk_ml * static_cast<size_t>(cfg_.head_dim), q);
         l0_plan_->attn_partial_m = sycl::malloc_device<float>(sk_ml, q);
         l0_plan_->attn_partial_l = sycl::malloc_device<float>(sk_ml, q);
+        const int sk_max_n = std::max(H, std::max(q_dim, kv_dim));
+        const size_t sk_elems = static_cast<size_t>(4) * static_cast<size_t>(B) * static_cast<size_t>(sk_max_n);
+        l0_plan_->splitk_part_scratch = sycl::malloc_device<float>(sk_elems, q);
+        l0_plan_->splitk_part_bytes = l0_plan_->splitk_part_scratch ? sk_elems * sizeof(float) : 0;
         if (aila::env::read_flag("AILA_DFLASH2_PROFILE_L0", false)) {
             l0_plan_->h_prof_ts = sycl::malloc_host<uint64_t>(8, q);
             ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, nullptr};
@@ -2344,7 +2351,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     if (rows >= 5 && rows <= 16) {
                         const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                        if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)) {
+                        if (aurex::detail::append_gemm_int4_16x128_splitk_l0(
+                                actx, cl, w_v, s_v, x_v, y_v,
+                                plan.splitk_part_scratch, plan.splitk_part_bytes, 64)) {
                             return;
                         }
                     }
