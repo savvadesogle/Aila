@@ -318,6 +318,7 @@ private:
         Tensor q_proj_w, k_proj_w, v_proj_w, o_proj_w;
         Linear q_proj, k_proj, v_proj, o_proj;
         Nf4LinearWeight q_proj_nf4, k_proj_nf4, v_proj_nf4, o_proj_nf4;
+        Nf4LinearWeight qkv_nf4; // optional fused [q_dim + 2*kv_dim, H/2] for ForwardBlockBatch (AILA_DFLASH2_FUSED_QKV=1)
         Tensor q_norm_w, k_norm_w;
         Tensor gate_proj_w, up_proj_w, down_proj_w;
         Linear gate_proj, up_proj, down_proj;
@@ -394,6 +395,7 @@ private:
     Tensor batch_q_buf_;
     Tensor batch_k_cur_buf_;
     Tensor batch_v_cur_buf_;
+    Tensor batch_qkv_buf_;
     Tensor batch_attn_out_buf_;
     Tensor batch_o_out_buf_;
     Tensor batch_gate_buf_;

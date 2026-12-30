@@ -1684,6 +1684,31 @@ bool DFlash2DraftModel::Load(Context& ctx,
             lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj", kv_dim, H);
             lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj", kv_dim, H);
             lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj", H, q_dim);
+            static const bool s_fused_qkv = aila::env::read_flag("AILA_DFLASH2_FUSED_QKV", true);
+            if (s_fused_qkv && use_int4sym && options.nf4_bf16_scales &&
+                (kv_dim % 64 == 0) && lw.q_proj_nf4.is_int4sym) {
+                const int qkv_dim = q_dim + 2 * kv_dim;
+                auto& qkv = lw.qkv_nf4;
+                qkv.out_features = qkv_dim;
+                qkv.in_features = H;
+                qkv.is_int4sym = true;
+                qkv.packed = Tensor::allocate(ctx, {qkv_dim, H / 2}, aila::DType::u8);
+                qkv.absmax = Tensor::allocate(ctx, {qkv_dim, H / 64}, aila::DType::bf16);
+                const size_t qp_b = static_cast<size_t>(q_dim) * static_cast<size_t>(H / 2);
+                const size_t kp_b = static_cast<size_t>(kv_dim) * static_cast<size_t>(H / 2);
+                const size_t qs_b = static_cast<size_t>(q_dim) * static_cast<size_t>(H / 64) * sizeof(bf16);
+                const size_t ks_b = static_cast<size_t>(kv_dim) * static_cast<size_t>(H / 64) * sizeof(bf16);
+                auto* pk_dst = static_cast<uint8_t*>(qkv.packed.data());
+                auto* sc_dst = static_cast<uint8_t*>(qkv.absmax.data());
+                ctx.queue().memcpy(pk_dst, lw.q_proj_nf4.packed.data(), qp_b);
+                ctx.queue().memcpy(pk_dst + qp_b, lw.k_proj_nf4.packed.data(), kp_b);
+                ctx.queue().memcpy(pk_dst + qp_b + kp_b, lw.v_proj_nf4.packed.data(), kp_b);
+                ctx.queue().memcpy(sc_dst, lw.q_proj_nf4.absmax.data(), qs_b);
+                ctx.queue().memcpy(sc_dst + qs_b, lw.k_proj_nf4.absmax.data(), ks_b);
+                ctx.queue().memcpy(sc_dst + qs_b + ks_b, lw.v_proj_nf4.absmax.data(), ks_b);
+                dev_bytes += qp_b + 2 * kp_b + qs_b + 2 * ks_b;
+                maybe_repack_s4_ba(qkv);
+            }
             maybe_repack_s4_ba(lw.q_proj_nf4);
             maybe_repack_s4_ba(lw.k_proj_nf4);
             maybe_repack_s4_ba(lw.v_proj_nf4);
@@ -2345,6 +2370,9 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         batch_q_buf_          = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
         batch_k_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
         batch_v_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
+        if (layers_[0].qkv_nf4.valid()) {
+            batch_qkv_buf_ = Tensor::allocate(ctx, {cap, q_dim + 2 * kv_dim}, aila::DType::bf16);
+        }
         batch_attn_out_buf_   = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
         batch_o_out_buf_      = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
         batch_gate_buf_       = Tensor::allocate(ctx, {cap, I}, aila::DType::bf16);
@@ -2438,10 +2466,23 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
         dmark(2);
 
-        // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3!)
-        run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
-        run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
-        run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+        // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3 — or fused df_qkv when enabled!)
+        const bool use_fused_qkv_layer =
+            (cfg_.head_dim == 128 && B >= 4 && c >= 1 && c <= 4 &&
+             lw.qkv_nf4.valid() && lw.qkv_nf4.s4_ba && batch_qkv_buf_.valid());
+        const int qkv_dim = q_dim + 2 * kv_dim;
+        bf16* q_ptr_b = use_fused_qkv_layer ? batch_qkv_buf_.data_as<bf16>() : batch_q_buf_.data_as<bf16>();
+        bf16* k_ptr_b = use_fused_qkv_layer ? (q_ptr_b + q_dim) : batch_k_cur_buf_.data_as<bf16>();
+        bf16* v_ptr_b = use_fused_qkv_layer ? (k_ptr_b + kv_dim) : batch_v_cur_buf_.data_as<bf16>();
+        const int q_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
+        const int kv_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
+        if (use_fused_qkv_layer) {
+            run_onednn_proj(lw.qkv_nf4, batch_conv_out_buf_, batch_qkv_buf_, /*forced_mode=*/1, /*reuse=*/false);
+        } else {
+            run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
+            run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+            run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+        }
         dmark(3);
 
         // 3. Batched Q/K RMSNorm + RoPE + GQA Block Attention (Stage 2H: 80->15 launches across 5L!).
@@ -2457,20 +2498,22 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
                 a_slots.kv_capacity[s] = states[static_cast<size_t>(s)]->kv_capacity;
             }
             if (::ops::dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
-                    ctx, batch_q_buf_.data_as<bf16>(), lw.q_norm_w.data_as<bf16>(),
-                    batch_k_cur_buf_.data_as<bf16>(), lw.k_norm_w.data_as<bf16>(),
+                    ctx, q_ptr_b, lw.q_norm_w.data_as<bf16>(),
+                    k_ptr_b, lw.k_norm_w.data_as<bf16>(),
                     c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                    r_slots, cfg_.rope_theta, cfg_.rms_norm_eps)) {
+                    r_slots, cfg_.rope_theta, cfg_.rms_norm_eps,
+                    q_ld_b, kv_ld_b)) {
                 ::ops::dflash2_block_attention_splitk_batch_sycl(
-                    q, batch_q_buf_.data_as<bf16>(),
-                    batch_k_cur_buf_.data_as<bf16>(), batch_v_cur_buf_.data_as<bf16>(),
+                    q, q_ptr_b,
+                    k_ptr_b, v_ptr_b,
                     a_slots, batch_attn_out_buf_.data_as<bf16>(),
                     batch_prefix_lens_dev_.data_as<int32_t>(),
                     batch_attn_partial_o_.data_as<float>(),
                     batch_attn_partial_m_.data_as<float>(),
                     batch_attn_partial_l_.data_as<float>(),
                     c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
+                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window,
+                    q_ld_b, kv_ld_b);
                 df2_batch_attn_done = true;
             }
         }

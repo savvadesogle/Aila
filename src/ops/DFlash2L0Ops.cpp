@@ -1780,6 +1780,8 @@ struct DFlash2BlockAttnSplitKBatchStage1Kernel {
     int num_kv_heads;
     int is_causal;
     int sliding_window;
+    int q_ld;
+    int kv_ld;
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
         constexpr int kElems = HeadDim / 16;
@@ -1792,11 +1794,12 @@ struct DFlash2BlockAttnSplitKBatchStage1Kernel {
         const int total_qth = q_tiles * num_heads;
         if (global_sg >= total_qth * kDFlash2AttnSplitK) return;
 
+        const size_t q_row_stride = static_cast<size_t>(q_ld > 0 ? q_ld : (num_heads * HeadDim));
+        const size_t kv_row_stride = static_cast<size_t>(kv_ld > 0 ? kv_ld : (num_kv_heads * HeadDim));
         const size_t blk_q_off = static_cast<size_t>(s * block_size) * static_cast<size_t>(num_heads);
-        const size_t blk_kv_off = static_cast<size_t>(s * block_size) * static_cast<size_t>(num_kv_heads) * HeadDim;
-        const bf16* q = q_all + blk_q_off * HeadDim;
-        const bf16* k_cur = k_cur_all + blk_kv_off;
-        const bf16* v_cur = v_cur_all + blk_kv_off;
+        const bf16* q = q_all + static_cast<size_t>(s * block_size) * q_row_stride;
+        const bf16* k_cur = k_cur_all + static_cast<size_t>(s * block_size) * kv_row_stride;
+        const bf16* v_cur = v_cur_all + static_cast<size_t>(s * block_size) * kv_row_stride;
         const bf16* k_cache = slots.k_cache[s];
         const bf16* v_cache = slots.v_cache[s];
         const int kv_capacity = slots.kv_capacity[s];
@@ -1868,9 +1871,8 @@ struct DFlash2BlockAttnSplitKBatchStage1Kernel {
             m_val[t] = -1e30f;
             l_val[t] = 0.0f;
             if (t < qt_count) {
-                const int qh = (q_base + t) * num_heads + h;
                 const auto qv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(
-                    q + static_cast<size_t>(qh) * HeadDim + d_lane);
+                    q + static_cast<size_t>(q_base + t) * q_row_stride + static_cast<size_t>(h) * HeadDim + d_lane);
 #pragma unroll
                 for (int e = 0; e < kElems; ++e) {
                     q_reg[t][e] = static_cast<float>(qv[e]) * scale_log2e;
@@ -1952,7 +1954,7 @@ struct DFlash2BlockAttnSplitKBatchStage1Kernel {
         const int cur_beg = (s_beg > prefix_count) ? (s_beg - prefix_count) : 0;
         const int cur_end = (s_end > prefix_count) ? (s_end - prefix_count) : 0;
         if (cur_beg < cur_end) {
-            size_t cur_off = static_cast<size_t>(cur_beg) * kv_stride + kh_off;
+            size_t cur_off = static_cast<size_t>(cur_beg) * kv_row_stride + kh_off;
             for (int b_idx = cur_beg; b_idx < cur_end; ++b_idx) {
                 const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_cur + cur_off);
                 float kf[kElems];
@@ -1988,7 +1990,7 @@ struct DFlash2BlockAttnSplitKBatchStage1Kernel {
                         }
                     }
                 }
-                cur_off += kv_stride;
+                cur_off += kv_row_stride;
             }
         }
 #pragma unroll
@@ -2020,7 +2022,8 @@ void dflash2_block_attention_splitk_batch_sycl(
     const int32_t* d_prefix_lens,
     float* partial_o, float* partial_m, float* partial_l,
     int c, int block_size, int num_heads, int num_kv_heads,
-    int is_causal, int sliding_window) {
+    int is_causal, int sliding_window,
+    int q_ld, int kv_ld) {
     constexpr int kHeadDim = 128;
     constexpr int kQTile = 4;
     const int total_qh = c * block_size * num_heads;
@@ -2034,7 +2037,7 @@ void dflash2_block_attention_splitk_batch_sycl(
         DFlash2BlockAttnSplitKBatchStage1Kernel<kHeadDim, kQTile>{
             q_all, k_cur_all, v_cur_all, slots, d_prefix_lens,
             partial_o, partial_m, partial_l,
-            block_size, num_heads, num_kv_heads, is_causal, sliding_window});
+            block_size, num_heads, num_kv_heads, is_causal, sliding_window, q_ld, kv_ld});
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs2 * 128u), sycl::range<1>(128u)),
         DFlash2BlockAttnSplitKStage2Kernel<kHeadDim>{

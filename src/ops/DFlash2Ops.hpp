@@ -114,7 +114,8 @@ bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
     int c, int block_size,
     int num_heads_q, int num_kv_heads,
     const DFlash2BatchRopeSlots& slots,
-    float rope_theta, float eps);
+    float rope_theta, float eps,
+    int q_ld = 0, int k_ld = 0);
 
 // Row-wise Top-K over [rows, vocab_size] bf16 logits with FP32 comparison and lowest-ID tie-break.
 //   out_ids_host: [rows, k] int32 (pinned host or device accessible)

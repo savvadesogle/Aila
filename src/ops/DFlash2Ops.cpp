@@ -432,7 +432,8 @@ bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
     int c, int block_size,
     int num_heads_q, int num_kv_heads,
     const DFlash2BatchRopeSlots& slots,
-    float rope_theta, float eps) {
+    float rope_theta, float eps,
+    int q_ld, int k_ld) {
     if (!q_all || !k_all || !q_norm_weight || !k_norm_weight) return false;
     if (c < 1 || c > DFlash2BatchRopeSlots::kMaxSlots || block_size <= 0 ||
         num_heads_q <= 0 || num_kv_heads <= 0) {
@@ -445,6 +446,8 @@ bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
         return false;
     }
     const float log2_theta_over_64 = std::log2(rope_theta) * 0.015625f;
+    const size_t q_stride = static_cast<size_t>(q_ld > 0 ? q_ld : (num_heads_q * 128));
+    const size_t k_stride = static_cast<size_t>(k_ld > 0 ? k_ld : (num_kv_heads * 128));
     const int per_row_heads = num_heads_q + num_kv_heads;
     const size_t total_rows = static_cast<size_t>(c) * static_cast<size_t>(block_size);
     const size_t total_groups = total_rows * static_cast<size_t>(per_row_heads);
@@ -466,8 +469,8 @@ bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
             const bool is_k = (local_h >= num_heads_q);
             const int head = is_k ? (local_h - num_heads_q) : local_h;
             bf16* ptr = is_k
-                ? (k_all + (static_cast<size_t>(global_row) * num_kv_heads + head) * kD)
-                : (q_all + (static_cast<size_t>(global_row) * num_heads_q + head) * kD);
+                ? (k_all + static_cast<size_t>(global_row) * k_stride + static_cast<size_t>(head) * kD)
+                : (q_all + static_cast<size_t>(global_row) * q_stride + static_cast<size_t>(head) * kD);
             const bf16* nw = is_k ? k_norm_weight : q_norm_weight;
 
             vec4 x0 = reinterpret_cast<const vec4*>(ptr)[lid];

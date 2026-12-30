@@ -95,7 +95,8 @@ void dflash2_block_attention_splitk_batch_sycl(
     const int32_t* d_prefix_lens,
     float* partial_o, float* partial_m, float* partial_l,
     int c, int block_size, int num_heads, int num_kv_heads,
-    int is_causal, int sliding_window);
+    int is_causal, int sliding_window,
+    int q_ld = 0, int kv_ld = 0);
 
 // Stage 2C: SYCL launcher for the exact zero-barrier SG16 Split-K FlashDecoding kernel (head_dim=128).
 void dflash2_block_attention_splitk_sycl(
