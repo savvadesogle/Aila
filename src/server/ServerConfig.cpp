@@ -2609,9 +2609,25 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             std::string muse_detail;
             const auto muse_backend =
                 InferServerBackendFromModelDir(options.modelDirectory, &muse_detail);
+            bool museVisionEnv = false;
+#ifdef _WIN32
+            char museVisionBuf[16] = {};
+            const DWORD museVisionLen = GetEnvironmentVariableA(
+                "AILA_MUSE_VISION", museVisionBuf, static_cast<DWORD>(sizeof(museVisionBuf)));
+            if (museVisionLen > 0 && museVisionLen < sizeof(museVisionBuf)) {
+                museVisionEnv = (museVisionBuf[0] == '1' ||
+                                 museVisionBuf[0] == 't' || museVisionBuf[0] == 'T' ||
+                                 museVisionBuf[0] == 'y' || museVisionBuf[0] == 'Y');
+            }
+#else
+            if (const char* v = std::getenv("AILA_MUSE_VISION")) {
+                museVisionEnv = (v[0] == '1' || v[0] == 't' || v[0] == 'T' ||
+                                 v[0] == 'y' || v[0] == 'Y');
+            }
+#endif
             if (muse_backend && *muse_backend == "muse_glimmer_nf4" &&
                 muse_detail.find("vision") != std::string::npos &&
-                !aila::env::read_flag("AILA_MUSE_VISION", false)) {
+                !museVisionEnv) {
                 DefaultServerLog().Info(
                     "server",
                     "Muse Glimmer: vision weights available; pass -Vision / AILA_MUSE_VISION=1 to enable image inputs");

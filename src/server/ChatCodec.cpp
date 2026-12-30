@@ -1664,6 +1664,10 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         return false;
     }
     std::string prefix = prepared.renderedPromptTemplate.substr(0, earliestMissPos);
+    const bool museTokens =
+        tokenizer.special_token_id("<|image_start|>") >= 0 &&
+        tokenizer.special_token_id("<|patch|>") >= 0 &&
+        tokenizer.special_token_id("<|image_end|>") >= 0;
     std::vector<std::pair<size_t, uint32_t>> prefixImages; // (imageIdx, tokenCount)
     for (size_t i = 0; i < prepared.images.size(); ++i) {
         const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
@@ -1673,7 +1677,6 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
             return false;
         }
         const uint32_t count = *cachedTokenCounts[i];
-        const bool museTokens = (settings.family == ModelFamily::MuseGlimmer);
         std::string replacement;
         replacement.reserve(32 + static_cast<size_t>(count) * 13);
         replacement += museTokens ? "<|image_start|>" : "<|vision_start|>";
@@ -1695,7 +1698,7 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
     }
     if (!prefixImages.empty()) {
         const int imagePadId = tokenizer.special_token_id(
-            settings.family == ModelFamily::MuseGlimmer ? "<|patch|>" : "<|image_pad|>");
+            museTokens ? "<|patch|>" : "<|image_pad|>");
         if (imagePadId < 0) {
             outPromptIds.clear();
             return false;
