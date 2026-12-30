@@ -39,6 +39,60 @@ void dflash2_grouped_conv_bf16(
         throw std::invalid_argument("dflash2_grouped_conv_bf16: invalid conv parameters");
     }
     const int num_groups = hidden_size / group_size;
+    const bool vec_ok =
+        ((hidden_size & 7) == 0) && ((group_size & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(hidden) |
+          reinterpret_cast<std::uintptr_t>(base) |
+          reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0;
+    if (vec_ok) {
+        const int h8 = hidden_size >> 3;
+        const int gs8 = group_size >> 3;
+        const size_t wg_c = 128;
+        const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+        const size_t base_side_offset =
+            static_cast<size_t>(side) * static_cast<size_t>(taps) * static_cast<size_t>(h8);
+        const auto* hv = reinterpret_cast<const sycl::vec<bf16, 8>*>(hidden);
+        const auto* bv = reinterpret_cast<const sycl::vec<bf16, 8>*>(base);
+        auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(out);
+        ctx.queue().parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), g_c),
+                              sycl::range<2>(1, wg_c)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int row = static_cast<int>(item.get_global_id(0));
+                const int col8 = static_cast<int>(item.get_global_id(1));
+                if (col8 >= h8) return;
+                const int g = col8 / gs8;
+                const int pos = row % block_size;
+                const size_t delta_side_base =
+                    (static_cast<size_t>(row) * 2u + static_cast<size_t>(side)) *
+                    static_cast<size_t>(taps) * static_cast<size_t>(num_groups);
+                float acc[8]{};
+                const auto h0 = hv[static_cast<size_t>(row) * h8 + col8];
+                for (int tap = 0; tap < taps; ++tap) {
+                    const float d = static_cast<float>(
+                        delta[delta_side_base + static_cast<size_t>(tap) * num_groups + g]);
+                    const auto b = bv[base_side_offset + static_cast<size_t>(tap) * h8 + col8];
+                    if (tap == 0) {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(h0[e]);
+                        }
+                    } else if (pos >= tap) {
+                        const auto hp = hv[static_cast<size_t>(row - tap) * h8 + col8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(hp[e]);
+                        }
+                    }
+                }
+                sycl::vec<bf16, 8> res;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) res[e] = bf16(acc[e]);
+                ov[static_cast<size_t>(row) * h8 + col8] = res;
+            });
+        return;
+    }
+
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden_size);
     const size_t wg = 256;
     const size_t global = ((total + wg - 1) / wg) * wg;

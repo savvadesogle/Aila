@@ -4137,10 +4137,12 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         }
         lp_mark(0);
 
-        // 1. QKV + attn_gate (oneDNN mode 1, reusing dynamic INT8 activation quant).
-        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, /*forced_mode=*/1, /*reuse=*/false);
+        // 1. QKV + attn_gate (oneDNN: mode 0 bf16xs4 wins on qkv_4608 at M<=32; mode 1 wins at M>=48).
+        const int qkv_mode = (total_rows <= 32) ? 0 : 1;
+        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, qkv_mode, /*reuse=*/false);
         lp_mark(1);
-        forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*forced_mode=*/1, /*reuse=*/true);
+        forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*forced_mode=*/1,
+                        /*reuse=*/(qkv_mode == 1));
         lp_mark(2);
 
         // 2. Batched QK-norm + RoPE + KV write + verify GQA-16 attention (Stage 2G: 3 launches/layer!).
