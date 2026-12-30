@@ -4992,9 +4992,8 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
     static int s_vb_acc_slots = 0;
     static int s_vb_compact_cnt = 0;
 
-    // Stage 2J: Opt-in batched Aurex ESIMD greedy_stats_bf16 (cuts verify -4 ms, but currently
-    // shows +1.6 ms DF2 fwd5L & c=4 EAL drop without per-slot sync; keep default false pending RCA).
-    static const bool s_vb_batch_greedy = aila::env::read_flag("AILA_MUSE_VB_BATCH_GREEDY", false);
+    // Stage 2M: Batched Aurex ESIMD greedy_stats_bf16 (cuts verify ~-4.5 ms on c=3..4).
+    static const bool s_vb_batch_greedy = aila::env::read_flag("AILA_MUSE_VB_BATCH_GREEDY", true);
     bool all_greedy_batch = s_vb_batch_greedy && (total_rows > 0 && total_rows <= 128);
     for (size_t s = 0; all_greedy_batch && s < c; ++s) {
         const auto* sampling = samplings[s];

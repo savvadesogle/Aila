@@ -2161,14 +2161,23 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         batch_cap_rows_ = cap;
     }
 
-    // Copy session prefix lengths once for the Split-K zero-barrier attention kernel.
-    int32_t pl_host[4]{};
-    for (int s = 0; s < c; ++s) pl_host[s] = static_cast<int32_t>(start_positions[static_cast<size_t>(s)]);
+    // Copy session prefix lengths by value (never async memcpy from a stack buffer, which
+    // becomes dangling once ForwardBlockBatch returns while prior kernels are still queued).
+    const int32_t pl0 = (c > 0) ? static_cast<int32_t>(start_positions[0]) : 0;
+    const int32_t pl1 = (c > 1) ? static_cast<int32_t>(start_positions[1]) : 0;
+    const int32_t pl2 = (c > 2) ? static_cast<int32_t>(start_positions[2]) : 0;
+    const int32_t pl3 = (c > 3) ? static_cast<int32_t>(start_positions[3]) : 0;
+    int32_t* pl_dev = batch_prefix_lens_dev_.data_as<int32_t>();
     // Populate [c * B, H]: for each session, [anchor_embed, mask_embeds[0..B-2]].
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
     const size_t mask_bytes = static_cast<size_t>(proposals) * row_bytes;
     auto& q = ctx.queue();
-    q.memcpy(batch_prefix_lens_dev_.data(), pl_host, sizeof(pl_host));
+    q.single_task([=]() {
+        pl_dev[0] = pl0;
+        pl_dev[1] = pl1;
+        pl_dev[2] = pl2;
+        pl_dev[3] = pl3;
+    });
     for (int s = 0; s < c; ++s) {
         bf16* dst = batch_h_buf_.data_as<bf16>() + static_cast<size_t>(s * B) * static_cast<size_t>(H);
         q.memcpy(dst, anchor_embeds_host[static_cast<size_t>(s)], row_bytes);

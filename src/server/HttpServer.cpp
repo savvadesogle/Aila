@@ -5384,6 +5384,7 @@ int RunHttpServer(const ServerOptions& options,
                 if (loadedTts) loadedTts->Shutdown();
                 if (loadedYolo) loadedYolo->Shutdown();
                 initException = std::current_exception();
+                DefaultServerLog().Error("server", std::string("Initialization failed: ") + error.what());
                 service->SetInitFailed(error.what());
                 finishInitSignal();
                 stopRequested.store(true);
@@ -5400,6 +5401,7 @@ int RunHttpServer(const ServerOptions& options,
                 if (loadedTts) loadedTts->Shutdown();
                 if (loadedYolo) loadedYolo->Shutdown();
                 initException = std::current_exception();
+                DefaultServerLog().Error("server", "Initialization failed: unknown error");
                 service->SetInitFailed("Unknown initialization error");
                 finishInitSignal();
                 stopRequested.store(true);
