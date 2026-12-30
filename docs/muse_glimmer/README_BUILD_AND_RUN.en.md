@@ -2,8 +2,7 @@
 
 > **English translation** of [README_BUILD_AND_RUN.md](README_BUILD_AND_RUN.md) — the Russian original is the source of truth for this branch.
 
-Valid for the pairing **`Aila@be70f701` / `d73a4b36` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
-All earlier branches (`feat/muse-glimmer-15`, `feat/muse-glimmer-15-pp3200`, `fix/mg15-p0`, `feat/mg15-stage1..s7`, `fix/a770-runtime-safety`) have been consolidated into **`feat/mg15-pp3200-opt`**.
+Valid for the pairing **`Aila@be70f701` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
 
 > **Quick start (launcher included in the repo):**
 > [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) auto-locates `build-server/AilaServer.exe` and `build-aot/AilaWorker.exe` and enables all verified flags (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`, `AILA_PP_SHARED_CTX=1`).
@@ -355,115 +354,9 @@ Benchmark: `C:\aila\_research\mg15_pp\bench_4gpu_b32.py`.
 
 ---
 
-## 6. Benchmark and quality-check scripts
+## 6. Key notes
 
-- **Prefill / Decode A/B:** `C:\aila\_research\mg15_pp\bench_real.ps1`
-  ```powershell
-  pwsh -NoProfile -File C:\aila\_research\mg15_pp\bench_real.ps1 `
-    -Tag my_test -Split '30,22' -PpDevices '0,1' `
-    -Model 'T:\models\meta-models\Muse-Glimmer-1.5-30B-INT4Sym' `
-    -Context 32768 -PromptWords 6000 -GenTokens 16 -Runs 3 `
-    -ExtraEnv 'AILA_MUSE_ONEDNN_PREFILL=1;AILA_MUSE_ONEDNN_W4A8=1;AILA_MUSE_RING_PREFILL_INT8=1;AILA_MUSE_I8_DPAS_G16=1'
-  ```
-- **Live chat + `EAL`:** `python C:\aila\_research\mg15_pp\run_live_chat.py --tag my_live --pp-devices 0,1 --split 30,22`
-- **Automatic quality check (6 non-repeating tasks, with `env.ps1`!):**
-  ```powershell
-  . C:\aila\_research\mg15_pp\env.ps1
-  python C:\aila\_research\mg15_pp\eval_quality_suite.py `
-    --configs bf16_ref,w4a8_ptok,w4a8_hyb,gi8_kv,all_i8_g16 --max-tokens 1536
-  ```
-- **Sweep over prefill/decode lengths (`7K/14K/30K`), the PP=2 split and `micro_chunk` (`--reuse-sessions 0`):**
-  ```powershell
-  . C:\aila\_research\mg15_pp\env.ps1
-  python C:\aila\_research\mg15_pp\sweep_c82.py --mode all --gen-tokens 1 --context 36864
-  ```
-- **Push to GitHub (if `GH_TOKEN` has expired):**
-  ```powershell
-  $env:GH_TOKEN = $null
-  git -C C:\aila\Aila -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin feat/muse-glimmer-15-pp3200
-  ```
-
-### Gotchas (important)
-
-- **`--reuse-sessions 0`**: pass `0` for clean cold-prefill benchmarks (`sweep_c82.py`, `llama-benchy`). Normal serving via `tools/server/start_muse_glimmer_2xa770.ps1` works with default `reuse_sessions=1`.
-- **`reasoning_effort`**: the Muse ATEM template has no `enable_thinking`, and its own default is `xhigh` (512), so
-  the server names a level itself: `low` (8) by default, `off`/`none` → `low` (this template cannot switch thinking
-  off), `minimal`/`max` → `low`/`xhigh`. Override the default with `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`
-  (commit `ba97229`, test `Muse Glimmer reasoning_effort default and tier routing`).
-
----
-
-## 7. PP3200: the prefill pipeline (`feat/muse-glimmer-15-pp3200`)
-
-The `feat/muse-glimmer-15-pp3200` branch = code `87e1b3d`, `34cc14b`, `9d7591d`, `7f9ff30`, `ba97229` + docs `46c02f8`, `0963ee0`, `29bcc4d` on top of `361388d` (`feat/muse-glimmer-15`).
-Full reports: [`reports/pp3200-branch.md`](reports/pp3200-branch.md), [`reports/antigravity-a770-review.md`](reports/antigravity-a770-review.md).
-
-### 7.1 Prefill pipeline proof in the log
-
-When PP prefill actually goes through the pipeline, `ForwardPrefillPipelinedHead` (`src/models/MuseGlimmerBnb4Backend.cpp`) writes this line at **INFO** level:
-
-```text
-[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d tail=%d wire_i8=%d
-```
-
-Example: `[MuseGlimmer PP] Prefill pipeline: count=16384 micro_chunk=1024 chunks=16 tail=0 wire_i8=0`.
-
-- `count` — rows in the scheduler step (`--prefill-chunk-size`), `micro_chunk` — the actual chunk size **after** the auto tiers,
-  balancing (`AILA_MUSE_PP_EVEN_CHUNK`) and halving (`count <= micro_chunk`), `chunks` — the number of chunks,
-  `tail` — the active `AILA_MUSE_PP_TAIL_CHUNK` (`0` = off), `wire_i8` — `AILA_MUSE_WIRE_I8` (`1` = active).
-- **No line → the pipeline did not engage:** head-only (`--pp-devices` not set), `AILA_PP_PREFILL_MICRO_CHUNK=0` /
-  `--pp-prefill-micro-chunk 0`, a debug hidden callback, or the step is too small (auto schedule: `count < 1024` → `micro_chunk = 0`;
-  with an explicit `micro_chunk`, halving only works from `count >= 512`) — then both stages run sequentially.
-  That is exactly how the regression with the flags `--prefill-chunk-size 768 --pp-prefill-micro-chunk 768` was caught
-  (`count > micro_chunk` was false → `1829 t/s` instead of `~3030`).
-
-### 7.2 Measurements: `pp4096 / pp8192 / pp16384` + `tg128`
-
-`2× Intel Arc A770`, `Muse-Glimmer-1.5-30B-INT4Sym` + `DFlash-2 assistant`, llama-benchy (`C:\aila\test\run-bench.ps1`, 2 warmup / 1 run):
-
-| configuration | `pp4096` | `pp8192` | `pp16384` | `tg128` |
-|---|---:|---:|---:|---|
-| before: harness flags `768` / `32,20` | 1828.68 | 1795.16 | 1614.71 | — |
-| after the code fix (`87e1b3d` + `34cc14b`), the same old flags | 1862.04 | 1842.50 | 1710.40 | — |
-| canon: `--prefill-chunk-size 16384 --pp-split 26,26`, micro auto | 3038.88 | 3254.63 | 3222.80 | 34.67 / 36.57 / 35.51 |
-| + attention prefetch (`9d7591d`) | **3036.40 ± 4.29** | **3260.09 ± 2.80** | **3241.68 ± 7.42** | 36.16 / 35.72 / 45.82 |
-
-- benchy: `coherence PASSED`, `Event 4101` (TDR) = `0`, no `400`/`error` lines in the log.
-- **`pp4096` = `3036–3039 t/s` — that is ~95 % of 3200 and is NOT claimed as a reached target.** `>= 3200` is taken at `pp8192`
-  and `pp16384` (and at the "native" commit point `566104f`, 7K zero-override `3229–3252`). The drain of the second stage at 4K
-  (the last chunk of `261` rows) is ~8–10 % of the time; the rest is bounded by prefill attention (`12–19 TFLOPS`).
-- The `DFlash-2` drafter is not a factor for TTFT (4K A/B, same flags, stream): `1.625 / 1.593 s` with the drafter, `1.750 / 1.656 s` without.
-- Commits: `87e1b3d` (pipeline for a step `<= micro_chunk`, auto tier `>=6144→1024`, Muse+PP limit/default `16384`, `AILA_MUSE_PP_TAIL_CHUNK`),
-  `34cc14b` (chunk balancing only with an even tail of `< 128`), `9d7591d` (INT8 prefill attention software pipeline).
-
-### 7.3 INT8 prefill attention software pipeline (`9d7591d`)
-
-`GlobalInt8PrefillXmxI8Dpas1BarKernel` (`RowsPerWg == 8`) in `src/ops/MuseGlobalKvInt8.cpp` — it is called by both the
-global and the ring/sliding dispatchers — is restructured into a software pipeline: **issue** (global reads of the next
-32-key tile into registers) → **compute** (`dpas`/softmax of the previous tile) → **commit** (transpose/pack + write to SLM)
-instead of `load → barrier → compute`. The single barrier per tile and the two-SLM-bank invariant are unchanged; the code is written inline,
-because the `oneAPI 2026.1` ESIMD front end forbids calls to `sycl_explicit_simd` functions (lambdas) inside `SYCL_ESIMD_KERNEL`.
-
-- **Bit-exactness:** the greedy output of `96` tokens on the real `INT4Sym` 30B model matched bit for bit before/after.
-- Profile: `attn_sdpa 0.0749 → 0.0704 ms/row` (chunk `768`, pos `3072`); benchy `pp8192 3254 → 3260`, `pp16384 3223 → 3242 t/s`.
-
-### 7.4 `reasoning_effort` defaults to `low` (`ba97229`)
-
-The Muse Glimmer ATEM template has no `enable_thinking` at all (0 occurrences in `chat_template.jinja`): it always writes
-`Reasoning strength: N.` into the system prompt from `reasoning_effort` (map `{'low': 8, 'medium': 32, 'high': 256,
-'xhigh': 512}`) and falls back to `xhigh` (512). A request without `reasoning_effort` and a small `max_tokens` spent the
-whole budget on reasoning (`finish_reason=length`, empty `content`); `reasoning_effort=off` behaved the same, because the
-level was simply dropped.
-
-- `src/server/ChatCodec.cpp`: for `ModelFamily::MuseGlimmer` the server names the template level itself — the caller's
-  own; the lowest tier `low` for `off`/`none` (this template cannot switch thinking off); otherwise
-  `AILA_DEFAULT_REASONING_EFFORT` (default `low`). `minimal`/`max` still resolve to the nearest template tier
-  (`low`/`xhigh`).
-- `src/chat/ChatFormatter.cpp`: the level is no longer dropped when `enable_thinking=false` and the template has no
-  `enable_thinking` gate (Qwen4/Qwen3.8 do have the gate — their behaviour is unchanged).
-- Tests: `AilaServerChatTests` — new `Muse Glimmer reasoning_effort default and tier routing` (default->8, `low`/
-  `medium`/`high`/`xhigh`->8/32/256/512, `minimal`->8, `max`->512, `off`/`none`->8, `enable_thinking=false`+`high`->256);
-  `AilaChatTests` — a case on the real Muse template.
-- Smoke (`2x A770`, `INT4Sym`, question "17 * 23", `max_tokens 64`): no `reasoning_effort` — `35` tokens / `stop` /
-  `1.58 s` (before the fix `64` / `length` / empty `content`); `low` — `35` / `2.0 s`; `xhigh` — `97` / `3.9 s`
-  (`max_tokens 128`).
+- **`--reuse-sessions 0`**: pass `0` for clean cold-prefill benchmarks. Normal serving via `tools/server/start_muse_glimmer_2xa770.ps1` runs with default `reuse_sessions=1`.
+- **`reasoning_effort`**: the Muse ATEM template has no `enable_thinking` gate and defaults to `xhigh` (512), so the server injects `low` (8) by default (`off`/`none` → `low`, `minimal`/`max` → `low`/`xhigh`). Override via `AILA_DEFAULT_REASONING_EFFORT=medium|high|xhigh`.
+- **Prefill pipeline log line**: when active, `AilaWorker` logs `[MuseGlimmer PP] Prefill pipeline: count=%d micro_chunk=%d chunks=%d tail=%d wire_i8=%d`. Keep `-MicroChunk 768` (or auto tiers) for both `4K–16K` and long `KVQSA` prompts.
+- **Stability check**: after heavy runs, check Windows `System` log for `Event ID 4101` (`igfxnd` TDR) — expected delta is `0`.
