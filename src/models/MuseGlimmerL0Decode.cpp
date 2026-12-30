@@ -1096,7 +1096,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                                 kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
                                 kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
                                 plan.attn_partials, plan.d_ctrl,
-                                rows, nHeads, nKv, kvLayer.rows)) {
+                                rows, nHeads, nKv, kvLayer.rows, plan.d_tree)) {
                             throw std::runtime_error("MuseKvqsa13Global::AppendVerifyL0 returned false");
                         }
                         l0_barrier(cl);

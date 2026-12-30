@@ -2,6 +2,7 @@
 // adapter for Intel Arc A770 (DG2, SYCL). Reuses exact 4x128 block-size-4 math
 // (rope_theta=0, rms_eps=1e-5, ReLU-sum block score, 1024-bin deterministic cutoff).
 #include "MuseKvqsa13Global.hpp"
+#include "MuseGlimmerL0Ops.hpp"
 #include "../profile/Profiling.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -2157,6 +2158,121 @@ struct KvqsaVerifyStage1EsimdDp4aCtrlKernel {
     }
 };
 
+struct KvqsaVerifyStage1EsimdDp4aTreeCtrlKernel {
+    const bf16* q_ptr;
+    const int8_t* k_i8;
+    const int8_t* v_i8;
+    const float* k_scale;
+    const float* v_scale;
+    const int32_t* active_blocks;
+    const int32_t* active_count;
+    float* partial_o;
+    float* partial_m;
+    float* partial_l;
+    const aurex::GraphControl* d_ctrl;
+    int num_heads;
+    int num_kv_heads;
+    int cache_rows;
+    float scale_log2e;
+    const MuseTreeVerifyCtrl* d_tree;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int split = gid % kKvqsaSplitK;
+        const int tmp = gid / kKvqsaSplitK;
+        const int kv_h = tmp % num_kv_heads;
+        const int r = tmp / num_kv_heads;
+        const int head = kv_h * 16 + tid;
+        const int pos0 = d_ctrl->step;
+        const int my_hi = pos0 + r;
+        const bool use_tree = (d_tree != nullptr && d_tree->active != 0);
+        const uint16_t anc = use_tree ? d_tree->anc_mask[r] : static_cast<uint16_t>(0xFFFFu);
+
+        const bf16* qp = q_ptr + (static_cast<size_t>(r) * static_cast<size_t>(num_heads) + head) * kKvqsaD;
+        esimd::simd<float, 128> qf = esimd::convert<float>(esimd::block_load<bf16, 128>(qp, kKvqsaA16));
+        const float amax = esimd::hmax<float>(esimd::abs<float>(qf));
+        const float q_sc = ((amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 1.0f) * scale_log2e;
+        const float q_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        esimd::simd<int8_t, 128> q_s8 = esimd::convert<int8_t>(
+            esimd::max<float>(-127.0f, esimd::min<float>(127.0f, esimd::rnde<float>(qf * q_inv))));
+        const esimd::simd<int32_t, 32> q_i32 = q_s8.template bit_cast_view<int32_t>().read();
+        const esimd::simd<int32_t, 32> zero32(0);
+
+        const size_t kv_base = static_cast<size_t>(kv_h) * static_cast<size_t>(cache_rows);
+        const int8_t* k_h = k_i8 + kv_base * kKvqsaD;
+        const int8_t* v_h = v_i8 + kv_base * kKvqsaD;
+        const float* ks_h = k_scale + kv_base;
+        const float* vs_h = v_scale + kv_base;
+
+        esimd::simd<float, 128> acc(0.0f);
+        float m = -1.0e30f;
+        float l = 0.0f;
+
+        auto visit_tok = [&](int t) SYCL_ESIMD_FUNCTION {
+            const esimd::simd<int32_t, 32> ki = esimd::block_load<int32_t, 32>(
+                reinterpret_cast<const int32_t*>(k_h + static_cast<size_t>(t) * kKvqsaD), kKvqsaA16);
+            const esimd::simd<int32_t, 32> dp = esimd::dp4a<int32_t>(zero32, q_i32, ki);
+            const float s = static_cast<float>(esimd::reduce<int32_t>(dp, std::plus<>{})) * ks_h[t] * q_sc;
+            const float nm = (l == 0.0f) ? s : ((s > m) ? s : m);
+            const float alpha = (l == 0.0f) ? 0.0f : esimd::exp2(m - nm);
+            const float p = esimd::exp2(esimd::max<float>(s - nm, -126.0f));
+            l = l * alpha + p;
+            m = nm;
+            const float pv = p * vs_h[t];
+            esimd::simd<int32_t, 32> vi = esimd::block_load<int32_t, 32>(
+                reinterpret_cast<const int32_t*>(v_h + static_cast<size_t>(t) * kKvqsaD), kKvqsaA16);
+            const esimd::simd<int8_t, 128> vq = vi.template bit_cast_view<int8_t>().read();
+            acc = acc * alpha + pv * esimd::convert<float>(vq);
+        };
+
+        const int nb = *active_count;
+        if (nb >= 0) {
+            const int per = (nb + kKvqsaSplitK - 1) / kKvqsaSplitK;
+            const int b0 = split * per;
+            const int b1 = (b0 + per < nb) ? (b0 + per) : nb;
+            for (int i = b0; i < b1; ++i) {
+                const int tok0 = active_blocks[i] * kBlockSize;
+                visit_tok(tok0 + 0);
+                visit_tok(tok0 + 1);
+                visit_tok(tok0 + 2);
+                visit_tok(tok0 + 3);
+            }
+            if (split == kKvqsaSplitK - 1) {
+                const int tail_start = ((pos0 + 1) / kBlockSize) * kBlockSize;
+                for (int t = tail_start; t <= my_hi; ++t) {
+                    if (!use_tree || t < pos0 || (((anc >> (t - pos0)) & 1u) != 0u)) {
+                        visit_tok(t);
+                    }
+                }
+            }
+        } else {
+            const int total_keys = my_hi + 1;
+            const int per = (total_keys + kKvqsaSplitK - 1) / kKvqsaSplitK;
+            const int t0 = split * per;
+            const int t1 = (t0 + per < total_keys) ? (t0 + per) : total_keys;
+            for (int t = t0; t < t1; ++t) {
+                if (!use_tree || t < pos0 || (((anc >> (t - pos0)) & 1u) != 0u)) {
+                    visit_tok(t);
+                }
+            }
+        }
+
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kKvqsaSplitK;
+        const size_t ml_idx = static_cast<size_t>(r) * ml_stride +
+                              static_cast<size_t>(head) * kKvqsaSplitK + split;
+        partial_m[ml_idx] = m;
+        partial_l[ml_idx] = l;
+        esimd::block_store<float, 64>(partial_o + ml_idx * kKvqsaD, acc.template select<64, 1>(0).read(), kKvqsaA16);
+        esimd::block_store<float, 64>(partial_o + ml_idx * kKvqsaD + 64, acc.template select<64, 1>(64).read(), kKvqsaA16);
+    }
+};
+
 } // namespace
 
 bool MuseKvqsa13Global::AppendVerifyL0(
@@ -2175,7 +2291,8 @@ bool MuseKvqsa13Global::AppendVerifyL0(
     int rows,
     int num_heads,
     int num_kv_heads,
-    int cache_rows) const {
+    int cache_rows,
+    const MuseTreeVerifyCtrl* d_tree) const {
     if (gi < 0 || gi >= n_global_ || rows < 1 || rows > 16 || num_heads != num_kv_heads * 16) return false;
     if (false) {
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyProjQkVec8CtrlKernel{});
@@ -2184,6 +2301,7 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaVerifyScoreHistCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaCompactCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyStage1EsimdDp4aCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyStage1EsimdDp4aTreeCtrlKernel{});
     }
 
     const bf16* wqk = w_qk_[static_cast<size_t>(gi)];
@@ -2288,7 +2406,9 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         float* partial_m = partials + total_qh * kKvqsaSplitK * kKvqsaD;
         float* partial_l = partial_m + total_qh * kKvqsaSplitK;
         const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
-        ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyStage1EsimdDp4aCtrlKernel>(actx, "kvqsa_v_s1_dp4a", 15);
+        ze_kernel_handle_t zk = d_tree
+            ? get_or_load_kvqsa_l0<KvqsaVerifyStage1EsimdDp4aTreeCtrlKernel>(actx, "kvqsa_v_s1_dp4a_tree", 16)
+            : get_or_load_kvqsa_l0<KvqsaVerifyStage1EsimdDp4aCtrlKernel>(actx, "kvqsa_v_s1_dp4a", 15);
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_ptr), &q_ptr), "vk6 a0");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_i8), &k_i8), "vk6 a1");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_i8), &v_i8), "vk6 a2");
@@ -2304,6 +2424,9 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_kv_heads), &num_kv_heads), "vk6 a12");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(cache_rows), &cache_rows), "vk6 a13");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 14, sizeof(scale_log2e), &scale_log2e), "vk6 a14");
+        if (d_tree) {
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 15, sizeof(d_tree), &d_tree), "vk6 a15");
+        }
         kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk6 gs");
         ze_group_count_t g{static_cast<uint32_t>(rows * num_kv_heads * kKvqsaSplitK), 1, 1};
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk6 launch");

@@ -11,6 +11,8 @@
 
 namespace ops {
 
+struct MuseTreeVerifyCtrl;
+
 using bf16 = sycl::ext::oneapi::bfloat16;
 
 // Clean-room Apache-2.0 Muse Glimmer 1.5-30B 13-Global-Layer KVQSA Sparse Attention
@@ -176,7 +178,8 @@ public:
         int rows,
         int num_heads,
         int num_kv_heads,
-        int cache_rows) const;
+        int cache_rows,
+        const MuseTreeVerifyCtrl* d_tree = nullptr) const;
 
 private:
     MuseKvqsa13Global() = default;

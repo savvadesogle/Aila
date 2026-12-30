@@ -12,6 +12,8 @@ param(
     [int]$DecodeBatch = 4,
     [int]$Port = 8080,
     [string]$HostAddr = '127.0.0.1',
+    [switch]$KvQsa,
+    [string]$KvQsaDir = '',
     [switch]$NoDFlash2
 )
 
@@ -90,8 +92,26 @@ $env:AILA_MUSE_VERIFY_BATCH_MIN_C = '3'   # Hybrid: c<=2 SpecPP+Tree, c>=3 VB+Tr
 $env:AILA_MUSE_SPECPP_DRAFT_TREES = '1'   # 16-node DFlash-2 trees on c=1/c=2 L0VerifyPlan (XMX+dp4a)
 $env:AILA_MUSE_DRAFT_TREES        = '1'   # 16-node DFlash-2 branching trees on VerifyBatch (EAL 3.01->3.74)
 $env:AILA_MUSE_DRAFT_TREE_CHILDREN = '6'  # Best c=1..4 balance
+$env:AILA_PP_SHARED_CTX          = '1'   # Shared SYCL/L0 relay (+0.6..+2.4% across c=1..4, 100.3 t/s @ 256t)
 $env:AILA_MUSE_VB_BATCH_GREEDY    = '1'   # Stage 2M: batched ESIMD greedy (verify -5.4 ms)
 $env:AILA_DFLASH2_FUSED_QKV       = '1'   # Stage 2N: fused df_qkv_6144 m1 in ForwardBlockBatch (qkv 3.07->1.75 ms)
+if ($KvQsa) {
+    if ([string]::IsNullOrWhiteSpace($KvQsaDir)) {
+        $KvQsaDir = Resolve-FirstExisting @(
+            $env:AILA_MUSE_KVQSA_MODEL,
+            (Join-Path $repoRoot 'models/Muse-Glimmer-1.5-30B-KVQSA-13Global'),
+            'T:\models\meta-models\Muse-Glimmer-1.5-30B-KVQSA-13Global'
+        )
+    }
+    if ([string]::IsNullOrWhiteSpace($KvQsaDir) -or -not (Test-Path -LiteralPath $KvQsaDir)) {
+        throw "KVQSA adapter directory not found. Download savvadesogle/Muse-Glimmer-1.5-30B-KVQSA-13Global and pass -KvQsaDir <path>."
+    }
+    $env:AILA_MUSE_KVQSA_MODEL    = $KvQsaDir
+    $env:AILA_MUSE_KVQSA_PREFILL  = '1'   # O(T) sparse 13-global prefill (>=16K) & verify (>=4K): 93K TTFT -13.3%, verify -30.5%
+} else {
+    $env:AILA_MUSE_KVQSA_MODEL    = ''
+    $env:AILA_MUSE_KVQSA_PREFILL  = '0'
+}
 $env:AILA_DEFAULT_REASONING_EFFORT = 'low'
 
 $argsList = @(
