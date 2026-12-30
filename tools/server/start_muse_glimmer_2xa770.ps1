@@ -13,6 +13,7 @@ param(
     [int]$Port = 8080,
     [string]$HostAddr = '127.0.0.1',
     [switch]$KvQsa,
+    [int]$KvQsaTopK = 512,
     [string]$KvQsaDir = '',
     [switch]$NoDFlash2
 )
@@ -107,10 +108,12 @@ if ($KvQsa) {
         throw "KVQSA adapter directory not found. Download savvadesogle/Muse-Glimmer-1.5-30B-KVQSA-13Global and pass -KvQsaDir <path>."
     }
     $env:AILA_MUSE_KVQSA_MODEL    = $KvQsaDir
-    $env:AILA_MUSE_KVQSA_PREFILL  = '1'   # O(T) sparse 13-global prefill (>=16K) & verify (>=4K): 93K TTFT -13.3%, verify -30.5%
+    $env:AILA_MUSE_KVQSA_PREFILL  = '1'   # O(T) sparse 13-global prefill (>=16K) & verify (>=4K)
+    $env:AILA_MUSE_KVQSA_TOPK     = "$KvQsaTopK" # 512: 93K 50.4s / 1,842 t/s; 256: 42.9s / 2,168 t/s (+67.6% @ 64-80K)
 } else {
     $env:AILA_MUSE_KVQSA_MODEL    = ''
     $env:AILA_MUSE_KVQSA_PREFILL  = '0'
+    $env:AILA_MUSE_KVQSA_TOPK     = ''
 }
 $env:AILA_DEFAULT_REASONING_EFFORT = 'low'
 
