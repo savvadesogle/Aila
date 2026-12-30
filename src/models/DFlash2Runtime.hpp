@@ -414,6 +414,8 @@ private:
     std::vector<std::unique_ptr<MuseStageState>> muse_stages_;
     Tensor muse_head_ids_dev_;
     Tensor muse_head_embeds_dev_;
+    Tensor muse_vb_pred_hidden_; // Stage 2C: [4*(B-1), H] bf16
+    Tensor muse_vb_logits_;      // Stage 2C: [4*(B-1), V] bf16
     bool muse_mask_embeds_cached_ = false;
     bool muse_embed_via_host_ = false;
 };

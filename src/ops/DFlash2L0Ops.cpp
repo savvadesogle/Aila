@@ -1736,6 +1736,33 @@ void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
         block_size, kv_capacity, num_heads, num_kv_heads, head_dim, is_causal, sliding_window);
 }
 
+void dflash2_block_attention_splitk_sycl(
+    sycl::queue& q,
+    const bf16* q_buf, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window) {
+    constexpr int kHeadDim = 128;
+    constexpr int kQTile = 4;
+    const int total_qh = block_size * num_heads;
+    const int q_tiles = (block_size + kQTile - 1) / kQTile;
+    const int total_qth = q_tiles * num_heads;
+    const size_t wgs1 = static_cast<size_t>((total_qth * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    const size_t wgs2 = static_cast<size_t>((total_qh + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs1 * 128u), sycl::range<1>(128u)),
+        DFlash2BlockAttnSplitKStage1Kernel<kHeadDim, kQTile>{
+            q_buf, k_cur, v_cur, k_cache, v_cache, d_prefix_len,
+            partial_o, partial_m, partial_l,
+            block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window});
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs2 * 128u), sycl::range<1>(128u)),
+        DFlash2BlockAttnSplitKStage2Kernel<kHeadDim>{
+            partial_o, partial_m, partial_l, out, total_qh});
+}
+
 
 // --- Write context K (with RMSNorm + RoPE) and V into ring KV cache reading *d_start_pos ---
 struct DFlash2WriteCtxKvCtrlL0Kernel {

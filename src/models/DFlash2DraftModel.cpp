@@ -1,4 +1,5 @@
 #include "DFlash2DraftModel.hpp"
+#include "MuseGlimmerOneDnnPrefill.hpp"
 #include "../ops/DFlash2L0Ops.hpp"
 #include "../ops/DFlash2Ops.hpp"
 #include "../utils/EnvUtils.hpp"
@@ -1464,6 +1465,15 @@ bool DFlash2DraftModel::Load(Context& ctx,
     hidden_norm_w_ = upload_tensor("hidden_norm.weight");
     final_norm_w_ = upload_tensor("norm.weight");
 
+    auto maybe_repack_s4_ba = [&](Nf4LinearWeight& w) {
+        if (!use_int4sym || !options.nf4_bf16_scales || !w.valid() || !w.is_int4sym) return;
+        if (!aila::muse::onednn_s4_inplace_enabled()) return;
+        if ((w.in_features % 64) != 0 || (w.out_features % 16) != 0) return;
+        if (aila::muse::repack_aurex_to_onednn_s4_inplace(ctx, w.packed, w.out_features, w.in_features)) {
+            w.s4_ba = true;
+        }
+    };
+
     layers_.clear();
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -1493,6 +1503,10 @@ bool DFlash2DraftModel::Load(Context& ctx,
             lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj.weight", kv_dim, H);
             lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj.weight", kv_dim, H);
             lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj.weight", H, q_dim);
+            maybe_repack_s4_ba(lw.q_proj_nf4);
+            maybe_repack_s4_ba(lw.k_proj_nf4);
+            maybe_repack_s4_ba(lw.v_proj_nf4);
+            maybe_repack_s4_ba(lw.o_proj_nf4);
         } else {
             lw.q_proj_w = upload_tensor(p + "self_attn.q_proj.weight");
             lw.k_proj_w = upload_tensor(p + "self_attn.k_proj.weight");
@@ -1509,6 +1523,8 @@ bool DFlash2DraftModel::Load(Context& ctx,
         if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
             lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H);
             lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj.weight", H, I);
+            maybe_repack_s4_ba(lw.gate_up_nf4);
+            maybe_repack_s4_ba(lw.down_proj_nf4);
         } else {
             lw.gate_proj_w = upload_tensor(p + "mlp.gate_proj.weight");
             lw.up_proj_w = upload_tensor(p + "mlp.up_proj.weight");
@@ -1637,11 +1653,11 @@ void DFlash2DraftModel::RunLinear(Context& ctx, Linear& lin, const Tensor&,
                 const auto y_v = (rows == 1)
                     ? aurex::TensorView::make_1d(out.data_as<bf16>(), out_dim, aurex::DType::BF16)
                     : aurex::TensorView::make_2d(out.data_as<bf16>(), rows, out_dim, aurex::DType::BF16);
-                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nf4_w.s4_ba);
             } else {
                 const auto x_v = aurex::TensorView::make_2d(in.data(), rows, in_dim, aurex::DType::BF16);
                 const auto y_v = aurex::TensorView::make_2d(out.data(), rows, out_dim, aurex::DType::BF16);
-                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nf4_w.s4_ba);
             }
             return;
         }
@@ -2077,6 +2093,228 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
     return draft_hidden_out_;
 }
 
+bool DFlash2DraftModel::SupportsBatchDraft() const noexcept {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_DFLASH2_BATCH", true);
+    if (!s_en || !loaded_ || !aila::muse::onednn_int4sym_prefill_enabled()) return false;
+    if (cfg_.block_size < 8 || cfg_.block_size > 16) return false;
+    for (const auto& lw : layers_) {
+        if (!lw.q_proj_nf4.valid() || !lw.q_proj_nf4.is_int4sym || !lw.q_proj_nf4.s4_ba ||
+            !lw.k_proj_nf4.valid() || !lw.k_proj_nf4.s4_ba ||
+            !lw.v_proj_nf4.valid() || !lw.v_proj_nf4.s4_ba ||
+            !lw.o_proj_nf4.valid() || !lw.o_proj_nf4.s4_ba ||
+            !lw.gate_up_nf4.valid() || !lw.gate_up_nf4.s4_ba ||
+            !lw.down_proj_nf4.valid() || !lw.down_proj_nf4.s4_ba) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
+                                          const std::vector<const State*>& states,
+                                          const std::vector<const bf16*>& anchor_embeds_host,
+                                          const bf16* mask_embeds_dev,
+                                          const std::vector<int>& start_positions,
+                                          bf16* out_pred_hidden_dev) {
+    if (!SupportsBatchDraft()) return false;
+    const int c = static_cast<int>(states.size());
+    if (c < 2 || c > 4 || static_cast<int>(anchor_embeds_host.size()) != c ||
+        static_cast<int>(start_positions.size()) != c || !mask_embeds_dev || !out_pred_hidden_dev) {
+        return false;
+    }
+    WaitPendingL0ContextSync();
+
+    const int B = cfg_.block_size;
+    const int M = c * B;
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.intermediate_size;
+    const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const int conv_out = cfg_.conv_proj_out_dim();
+    const int proposals = B - 1;
+
+    if (batch_cap_rows_ < M) {
+        ctx.synchronize();
+        const int cap = std::max(M, 64);
+        batch_h_buf_          = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_normed_buf_     = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_conv_delta_buf_ = Tensor::allocate(ctx, {cap, conv_out}, aila::DType::bf16);
+        batch_conv_out_buf_   = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_q_buf_          = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
+        batch_k_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
+        batch_v_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
+        batch_attn_out_buf_   = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
+        batch_o_out_buf_      = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_gate_buf_       = Tensor::allocate(ctx, {cap, I}, aila::DType::bf16);
+        batch_up_buf_         = Tensor::allocate(ctx, {cap, I}, aila::DType::bf16);
+        batch_gu_buf_         = Tensor::allocate(ctx, {cap, 2 * I}, aila::DType::bf16);
+        batch_mlp_out_buf_    = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_hidden_out_     = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        const int64_t part_qh = static_cast<int64_t>(B) * static_cast<int64_t>(cfg_.num_attention_heads) *
+                                static_cast<int64_t>(::ops::kDFlash2AttnSplitK);
+        batch_attn_partial_o_ = Tensor::allocate(ctx, {part_qh * cfg_.head_dim}, aila::DType::f32);
+        batch_attn_partial_m_ = Tensor::allocate(ctx, {part_qh}, aila::DType::f32);
+        batch_attn_partial_l_ = Tensor::allocate(ctx, {part_qh}, aila::DType::f32);
+        batch_prefix_lens_dev_ = Tensor::allocate(ctx, {4}, aila::DType::s32);
+        batch_cap_rows_ = cap;
+    }
+
+    // Copy session prefix lengths once for the Split-K zero-barrier attention kernel.
+    int32_t pl_host[4]{};
+    for (int s = 0; s < c; ++s) pl_host[s] = static_cast<int32_t>(start_positions[static_cast<size_t>(s)]);
+    // Populate [c * B, H]: for each session, [anchor_embed, mask_embeds[0..B-2]].
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+    const size_t mask_bytes = static_cast<size_t>(proposals) * row_bytes;
+    auto& q = ctx.queue();
+    q.memcpy(batch_prefix_lens_dev_.data(), pl_host, sizeof(pl_host));
+    for (int s = 0; s < c; ++s) {
+        bf16* dst = batch_h_buf_.data_as<bf16>() + static_cast<size_t>(s * B) * static_cast<size_t>(H);
+        q.memcpy(dst, anchor_embeds_host[static_cast<size_t>(s)], row_bytes);
+        q.memcpy(dst + H, mask_embeds_dev, mask_bytes);
+    }
+
+    auto run_onednn_proj = [&](const Nf4LinearWeight& w, Tensor& in, Tensor& out,
+                               int forced_mode, bool reuse_q_src = false) {
+        if (!aila::muse::try_onednn_int4sym_verify_batch(
+                ctx, in, w.packed, w.absmax, out,
+                M, w.out_features, w.in_features, 64,
+                w.s4_ba, forced_mode, reuse_q_src)) {
+            const aurex::DType sc_dt = (w.absmax.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(w.packed.data()), w.out_features, w.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(w.absmax.data()), w.out_features, w.in_features / 64, sc_dt);
+            const auto x_v = aurex::TensorView::make_2d(in.data(), M, w.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), M, w.out_features, aurex::DType::BF16);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, w.s4_ba);
+        }
+    };
+
+    const size_t mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        auto& lw = layers_[static_cast<size_t>(l)];
+
+        // 1. Input RMSNorm -> Attention Grouped Conv prepare
+        ::ops::rms_norm(ctx, batch_h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
+                  lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+        for (int s = 0; s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_normed_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
+                lw.attn_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        }
+
+        // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3!)
+        run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
+        run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+        run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+
+        // 3. Per-session Q/K RMSNorm + RoPE + GQA Block Attention
+        for (int s = 0; s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            const auto& kv = states[static_cast<size_t>(s)]->layers[static_cast<size_t>(l)];
+            const int sp = start_positions[static_cast<size_t>(s)];
+            bf16* qp = batch_q_buf_.data_as<bf16>() + off * static_cast<size_t>(q_dim);
+            bf16* kp = batch_k_cur_buf_.data_as<bf16>() + off * static_cast<size_t>(kv_dim);
+            bf16* vp = batch_v_cur_buf_.data_as<bf16>() + off * static_cast<size_t>(kv_dim);
+            bf16* op = batch_attn_out_buf_.data_as<bf16>() + off * static_cast<size_t>(q_dim);
+
+            ::ops::dflash2_head_rmsnorm_rope_bf16(
+                ctx, qp, lw.q_norm_w.data_as<bf16>(), qp,
+                B, cfg_.num_attention_heads, cfg_.head_dim, sp, cfg_.rope_theta, cfg_.rms_norm_eps);
+            ::ops::dflash2_head_rmsnorm_rope_bf16(
+                ctx, kp, lw.k_norm_w.data_as<bf16>(), kp,
+                B, cfg_.num_key_value_heads, cfg_.head_dim, sp, cfg_.rope_theta, cfg_.rms_norm_eps);
+            if (cfg_.head_dim == 128 && B >= 4) {
+                ::ops::dflash2_block_attention_splitk_sycl(
+                    q, qp, kp, vp, kv.k.data_as<bf16>(), kv.v.data_as<bf16>(), op,
+                    batch_prefix_lens_dev_.data_as<int32_t>() + s,
+                    batch_attn_partial_o_.data_as<float>(),
+                    batch_attn_partial_m_.data_as<float>(),
+                    batch_attn_partial_l_.data_as<float>(),
+                    B, states[static_cast<size_t>(s)]->kv_capacity,
+                    cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
+            } else {
+                ::ops::dflash2_block_attention_bf16(
+                    ctx, qp, kp, vp, kv.k.data_as<bf16>(), kv.v.data_as<bf16>(), op,
+                    B, sp, states[static_cast<size_t>(s)]->kv_capacity,
+                    cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                    cfg_.is_causal, cfg_.sliding_window);
+            }
+        }
+
+        // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish -> Residual Add
+        run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
+        for (int s = 0; s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_o_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
+                lw.attn_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
+        }
+        ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                              batch_h_buf_.data_as<bf16>(), mh);
+
+        // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare
+        ::ops::rms_norm(ctx, batch_h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
+                  lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+        for (int s = 0; s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_normed_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
+                lw.mlp_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        }
+
+        // 6. MLP gate_up (oneDNN m0: bf16 x s4) -> fused SwiGLU+quant+down (oneDNN m1)
+        run_onednn_proj(lw.gate_up_nf4, batch_conv_out_buf_, batch_gu_buf_, /*forced_mode=*/0);
+        if (!aila::muse::try_onednn_int4sym_swiglu_down_prefill(
+                ctx, batch_gu_buf_, lw.down_proj_nf4.packed, lw.down_proj_nf4.absmax,
+                batch_mlp_out_buf_, M, H, I, 64, lw.down_proj_nf4.s4_ba, /*allow_small_m=*/true)) {
+            ::ops::split_gate_up(ctx, batch_gu_buf_, batch_gate_buf_, batch_up_buf_, M, I);
+            ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
+            run_onednn_proj(lw.down_proj_nf4, batch_gate_buf_, batch_mlp_out_buf_, /*forced_mode=*/1);
+        }
+
+        for (int s = 0; s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_mlp_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
+                lw.mlp_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
+                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
+        }
+        ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                              batch_h_buf_.data_as<bf16>(), mh);
+    }
+
+    ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
+    // Pack the c * (B - 1) prediction rows contiguously for a single lm_head call.
+    const size_t pred_bytes = static_cast<size_t>(proposals) * row_bytes;
+    for (int s = 0; s < c; ++s) {
+        const bf16* src = batch_hidden_out_.data_as<bf16>() + static_cast<size_t>(s * B + 1) * static_cast<size_t>(H);
+        bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * proposals) * static_cast<size_t>(H);
+        q.memcpy(dst, src, pred_bytes);
+    }
+    return true;
+}
+
 void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
                                              const bf16* pred_hidden_dev,
                                              const int32_t* cand_ids_dev,
@@ -2353,7 +2591,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
                         if (aurex::detail::append_gemm_int4_16x128_splitk_l0(
                                 actx, cl, w_v, s_v, x_v, y_v,
-                                plan.splitk_part_scratch, plan.splitk_part_bytes, 64)) {
+                                plan.splitk_part_scratch, plan.splitk_part_bytes, 64, nf4_w.s4_ba)) {
                             return;
                         }
                     }
@@ -2365,7 +2603,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const auto y_v = (chunk == 1)
                             ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                             : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nf4_w.s4_ba);
                     }
                     return;
                 }
@@ -2488,8 +2726,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const_cast<void*>(lw.k_proj_nf4.absmax.data()), kv_dim, H / 64, ksc_dt);
                     const auto ck_v = aurex::TensorView::make_2d(k_cur_buf_.data_as<bf16>(), B, kv_dim, aurex::DType::BF16);
                     const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
-                    used_qk_dual = aurex::detail::append_gemm_int4_dual_16x256_l0(
-                        actx, cl, wq_v, sq_v, cq_v, wk_v, sk_v, ck_v, x_v, 64);
+                    used_qk_dual = (lw.q_proj_nf4.s4_ba == lw.k_proj_nf4.s4_ba) &&
+                        aurex::detail::append_gemm_int4_dual_16x256_l0(
+                            actx, cl, wq_v, sq_v, cq_v, wk_v, sk_v, ck_v, x_v, 64, lw.q_proj_nf4.s4_ba);
                 }
                 if (!used_qk_dual) {
                     append_linear(lw.q_proj_w, lw.q_proj_nf4, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
@@ -2568,7 +2807,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             if (gu_scratch_buf_.valid() && (I % 16) == 0 && (H % 256) == 0) {
                                 const auto gu_v = aurex::TensorView::make_2d(
                                     gu_scratch_buf_.data_as<bf16>(), B, 2 * I, aurex::DType::BF16);
-                                if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, 64)) {
+                                if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, 64, lw.gate_up_nf4.s4_ba)) {
                                     barrier();
                                     used_gu_fast = aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, y_v);
                                     if (!used_gu_fast) {
@@ -2578,7 +2817,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             }
                             if (!used_gu_fast) {
                                 used_gu_fast = aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
-                                    actx, cl, w_v, s_v, x_v, y_v, 64);
+                                    actx, cl, w_v, s_v, x_v, y_v, 64, lw.gate_up_nf4.s4_ba);
                             }
                         } else {
                             used_gu_fast = aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(
@@ -2602,7 +2841,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                 ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
                                 : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
                             if (lw.gate_up_nf4.is_int4sym) {
-                                aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                                aurex::detail::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, lw.gate_up_nf4.s4_ba);
                             } else {
                                 aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                             }

@@ -245,6 +245,17 @@ public:
                                 const DFlash2DraftSamplingParams* sample_params = nullptr,
                                 DFlash2DraftDist* out_dist = nullptr);
 
+    // Stage 2C: Batched draft forward across c=2..4 sessions (M = c * block_size <= 64).
+    // Reads the 5 drafter layers ONCE through oneDNN 3.13.2 (in-place s4_ba, 0 extra weight VRAM)
+    // and writes the c * (block_size - 1) prediction hidden rows contiguously into out_pred_hidden.
+    bool SupportsBatchDraft() const noexcept;
+    bool ForwardBlockBatch(Context& ctx,
+                           const std::vector<const State*>& states,
+                           const std::vector<const bf16*>& anchor_embeds_host,
+                           const bf16* mask_embeds_dev,
+                           const std::vector<int>& start_positions,
+                           bf16* out_pred_hidden_dev);
+
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
     void WaitPendingL0ContextSync();
@@ -270,6 +281,7 @@ private:
         int out_features = 0;
         int in_features = 0;
         bool is_int4sym = false;
+        bool s4_ba = false;
         bool valid() const noexcept { return packed.valid() && absmax.valid(); }
     };
 
@@ -355,6 +367,26 @@ private:
     Tensor topk_vals_dev_;     // [B-1, K] f32
     Tensor selected_toks_dev_; // [B-1] s32
     Tensor selected_margins_dev_; // [B-1] f32
+    // Stage 2C lazy batch draft scratch (M = c * B <= 64).
+    int batch_cap_rows_ = 0;
+    Tensor batch_h_buf_;
+    Tensor batch_normed_buf_;
+    Tensor batch_conv_delta_buf_;
+    Tensor batch_conv_out_buf_;
+    Tensor batch_q_buf_;
+    Tensor batch_k_cur_buf_;
+    Tensor batch_v_cur_buf_;
+    Tensor batch_attn_out_buf_;
+    Tensor batch_o_out_buf_;
+    Tensor batch_gate_buf_;
+    Tensor batch_up_buf_;
+    Tensor batch_gu_buf_;
+    Tensor batch_mlp_out_buf_;
+    Tensor batch_hidden_out_;
+    Tensor batch_attn_partial_o_;
+    Tensor batch_attn_partial_m_;
+    Tensor batch_attn_partial_l_;
+    Tensor batch_prefix_lens_dev_;
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;

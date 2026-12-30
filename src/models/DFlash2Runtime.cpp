@@ -4739,6 +4739,9 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
         slot_map[static_cast<size_t>(lt)] = st0.stage_tap_global_slots[static_cast<size_t>(lt)];
     }
 
+    std::vector<size_t> draft_indices;
+    draft_indices.reserve(c);
+
     for (size_t s = 0; s < c; ++s) {
         auto& sctx = *ctxs[s];
         const int ch = chunks[s];
@@ -4840,16 +4843,148 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
         sctx.has_draft = false;
         sctx.used_prompt_lookup = false;
         if (draft_next_flags[s] && !res.stopped_eos && !res.stopped_budget && res.next_anchor >= 0) {
-            DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
-                                  res.next_anchor, next_samplings[s], sctx);
+            draft_indices.push_back(s);
         }
         if (run_prof) {
-            const auto tv3 = Clock::now();
             acc_verify += elapsed_ms(tv0, tv1);
             acc_ctx += elapsed_ms(tv1, tv2);
-            acc_draft += elapsed_ms(tv2, tv3);
         }
     }
+
+    // Stage 2C: Batched DFlash-2 draft across all continuing sessions (reads 5 drafter layers
+    // + shared lm_head 1x instead of c x!). Prompt Lookup hits are handled at 0 ms first.
+    const auto td0 = run_prof ? Clock::now() : Clock::time_point{};
+    if (!draft_indices.empty()) {
+        const int B = cfg.block_size;
+        const int prop = B - 1;
+        const bool can_batch_draft = draft_.SupportsBatchDraft() && muse_embed_via_host_ &&
+                                     muse_mask_embeds_cached_ && head_target.embed_host_.valid();
+        static const int s_pl_en = aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+        static const int s_pl_min = std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
+        static const int s_pl_max = std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MAX_NGRAM", 8), s_pl_min, 32);
+        static const int s_pl_win = std::max(64, aila::env::read_int_raw("AILA_MUSE_LOOKUP_WINDOW", 4096));
+
+        std::vector<size_t> need_gpu_draft;
+        need_gpu_draft.reserve(draft_indices.size());
+        for (size_t s : draft_indices) {
+            auto& sctx = *ctxs[s];
+            const auto& res = results[s];
+            const auto* ns = next_samplings[s];
+            const bool do_sample = (ns != nullptr && ns->do_sample && ns->rng != nullptr);
+            bool hit_lookup = false;
+            if (can_batch_draft && draft_indices.size() >= 2 && s_pl_en > 0 && !do_sample && B >= 5) {
+                const int sp = sctx.muse_session->PipelineTailLength();
+                const auto& hist = sctx.state->lookup_tokens;
+                if (sctx.state->lookup_cooldown <= 0 &&
+                    hist.size() >= static_cast<size_t>(s_pl_min) &&
+                    sp > 0 && static_cast<size_t>(sp) <= hist.size()) {
+                    const int lo = std::max(s_pl_min - 1, sp - s_pl_win);
+                    for (int p = sp - 1 - 4; p >= lo; --p) {
+                        if (hist[static_cast<size_t>(p)] != res.next_anchor) continue;
+                        int mlen = 1;
+                        const int max_m = std::min({s_pl_max, p + 1, sp});
+                        while (mlen < max_m &&
+                               hist[static_cast<size_t>(p - mlen)] == hist[static_cast<size_t>(sp - mlen)]) {
+                            ++mlen;
+                        }
+                        if (mlen >= s_pl_min) { hit_lookup = true; break; }
+                    }
+                }
+            }
+            if (hit_lookup) {
+                DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
+                                      res.next_anchor, ns, sctx);
+            } else {
+                need_gpu_draft.push_back(s);
+            }
+        }
+
+        if (can_batch_draft && need_gpu_draft.size() >= 2) {
+            const int cd = static_cast<int>(need_gpu_draft.size());
+            const int total_prop = cd * prop;
+            if (!muse_vb_pred_hidden_.valid() || muse_vb_pred_hidden_.shape(0) < 4 * prop) {
+                muse_vb_pred_hidden_ = Tensor::allocate(dctx, {4 * prop, H}, aila::DType::bf16);
+                muse_vb_logits_ = Tensor::allocate(dctx, {4 * prop, V}, aila::DType::bf16);
+            }
+            std::vector<const DFlash2DraftModel::State*> d_states(need_gpu_draft.size());
+            std::vector<const bf16*> d_anchors(need_gpu_draft.size());
+            std::vector<int> d_pos(need_gpu_draft.size());
+            const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+            for (size_t i = 0; i < need_gpu_draft.size(); ++i) {
+                const size_t s = need_gpu_draft[i];
+                const int anchor = results[s].next_anchor;
+                d_states[i] = ctxs[s]->state;
+                d_anchors[i] = reinterpret_cast<const bf16*>(
+                    head_target.embed_host_.ptr + static_cast<size_t>(anchor) * row_bytes);
+                d_pos[i] = ctxs[s]->muse_session->PipelineTailLength();
+            }
+            const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
+            const auto tb0 = run_prof ? Clock::now() : Clock::time_point{};
+            if (draft_.ForwardBlockBatch(dctx, d_states, d_anchors, mask_dev, d_pos,
+                                         muse_vb_pred_hidden_.data_as<bf16>())) {
+                if (run_prof) dctx.synchronize();
+                const auto tb1 = run_prof ? Clock::now() : Clock::time_point{};
+                MuseGlimmerBnb4Backend& lm_target = muse_tail_target_ ? *muse_tail_target_ : head_target;
+                Tensor pred_view = Tensor::view(dctx, muse_vb_pred_hidden_.data_as<bf16>(), {total_prop, H}, aila::DType::bf16);
+                Tensor logits_view = Tensor::view(dctx, muse_vb_logits_.data_as<bf16>(), {total_prop, V}, aila::DType::bf16);
+                lm_target.ForwardLmHead(dctx, pred_view, logits_view, total_prop);
+                if (run_prof) dctx.synchronize();
+                const auto tb2 = run_prof ? Clock::now() : Clock::time_point{};
+
+                for (size_t i = 0; i < need_gpu_draft.size(); ++i) {
+                    const size_t s = need_gpu_draft[i];
+                    auto& sctx = *ctxs[s];
+                    const int anchor = results[s].next_anchor;
+                    const auto* ns = next_samplings[s];
+                    const bool do_sample = (ns != nullptr && ns->do_sample && ns->rng != nullptr);
+                    const std::vector<int>* banned = (ns && ns->banned_tokens && !ns->banned_tokens->empty())
+                        ? ns->banned_tokens : nullptr;
+                    const DFlash2DraftSamplingParams* sel_s = (do_sample || banned) ? ns : nullptr;
+                    std::vector<int32_t> props;
+                    sctx.draft_margins.clear();
+                    sctx.draft_dist = {};
+                    const bf16* ph_i = muse_vb_pred_hidden_.data_as<bf16>() + i * static_cast<size_t>(prop) * H;
+                    const bf16* lg_i = muse_vb_logits_.data_as<bf16>() + i * static_cast<size_t>(prop) * V;
+                    draft_.SelectTokensFromLogits(dctx, ph_i, lg_i, anchor, props, sel_s,
+                                                  do_sample ? &sctx.draft_dist : nullptr, &sctx.draft_margins);
+                    sctx.anchor_token = anchor;
+                    sctx.verify_ids.resize(static_cast<size_t>(B));
+                    sctx.verify_ids[0] = anchor;
+                    for (int j = 0; j < prop; ++j) sctx.verify_ids[static_cast<size_t>(j + 1)] = props[static_cast<size_t>(j)];
+                    sctx.block_off = 0;
+                    sctx.used_l0_draft = false;
+                    sctx.used_prompt_lookup = false;
+                    sctx.has_draft = true;
+                }
+                if (run_prof) {
+                    const auto tb3 = Clock::now();
+                    static double s_db[3]{};
+                    static int s_dbn = 0;
+                    s_db[0] += elapsed_ms(tb0, tb1);
+                    s_db[1] += elapsed_ms(tb1, tb2);
+                    s_db[2] += elapsed_ms(tb2, tb3);
+                    s_dbn += 1;
+                    if (s_dbn == 5 || s_dbn % 25 == 0) {
+                        const double inv = 1.0 / s_dbn;
+                        AILA_LOG_INFO("[DF2BatchProf] cd=%d n=%d fwd5L=%.2f lm_head=%.2f sel=%.2f tot=%.2f ms (lookup=%zu)",
+                                      cd, s_dbn, s_db[0]*inv, s_db[1]*inv, s_db[2]*inv,
+                                      (s_db[0]+s_db[1]+s_db[2])*inv, draft_indices.size() - need_gpu_draft.size());
+                    }
+                }
+            } else {
+                for (size_t s : need_gpu_draft) {
+                    DraftMuseSpecPingPong(head_target, *ctxs[s]->muse_session, *ctxs[s]->state,
+                                          results[s].next_anchor, next_samplings[s], *ctxs[s]);
+                }
+            }
+        } else {
+            for (size_t s : need_gpu_draft) {
+                DraftMuseSpecPingPong(head_target, *ctxs[s]->muse_session, *ctxs[s]->state,
+                                      results[s].next_anchor, next_samplings[s], *ctxs[s]);
+            }
+        }
+    }
+    if (run_prof) acc_draft = elapsed_ms(td0, Clock::now());
 
     if (run_prof) {
         const auto t3 = Clock::now();
