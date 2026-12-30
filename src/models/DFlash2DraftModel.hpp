@@ -219,7 +219,9 @@ public:
                                 std::vector<int32_t>& out_tokens,
                                 const DFlash2DraftSamplingParams* sample_params = nullptr,
                                 DFlash2DraftDist* out_dist = nullptr,
-                                std::vector<float>* out_margins = nullptr);
+                                std::vector<float>* out_margins = nullptr,
+                                ::ops::DFlash2DraftTree* out_tree = nullptr,
+                                int tree_max_children = 6);
 
     // Direct entry point from precomputed Top-K candidates (for unit testing & InferRef alignment).
     void SelectTokensFromTopK(Context& ctx,
@@ -246,7 +248,9 @@ public:
                                 std::vector<int32_t>& out_tokens,
                                 std::vector<float>* out_margins = nullptr,
                                 const DFlash2DraftSamplingParams* sample_params = nullptr,
-                                DFlash2DraftDist* out_dist = nullptr);
+                                DFlash2DraftDist* out_dist = nullptr,
+                                ::ops::DFlash2DraftTree* out_tree = nullptr,
+                                int tree_max_children = 6);
 
     // Stage 2C: Batched draft forward across c=2..4 sessions (M = c * block_size <= 64).
     // Reads the 5 drafter layers ONCE through oneDNN 3.13.2 (in-place s4_ba, 0 extra weight VRAM)

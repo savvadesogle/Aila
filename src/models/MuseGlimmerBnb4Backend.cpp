@@ -2783,7 +2783,8 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
     if (!decode && rows >= 2 && rows <= 16 && !g_debug_hidden_callback &&
         (emit_all_rows_logits || !emit_logits)) {
         if (TryForwardL0VerifyStage(ctx, session, token_ids_device, rows, input_is_hidden,
-                                    emit_logits, emit_all_rows_logits, start_pos, host_token_ids)) {
+                                    emit_logits, emit_all_rows_logits, start_pos, host_token_ids,
+                                    pending_tree_ctrl_)) {
             if (used_l0) *used_l0 = true;
             if (advance_session) {
                 session.advance(rows);
@@ -3927,7 +3928,8 @@ void MuseGlimmerBnb4Backend::ForwardVerifyStage0(
     Context& ctx, Session& session,
     const int* tokenIdsDevice, const int* hostTokenIds,
     int count, uint32_t slot,
-    const void* auxSrcDev, size_t auxBytes) {
+    const void* auxSrcDev, size_t auxBytes,
+    const ops::MuseTreeVerifyCtrl* treeCtrl) {
     if (!SupportsPipelinePingPong()) {
         throw std::runtime_error("MuseGlimmer PP Spec Ping-Pong requires 2-stage pipeline head");
     }
@@ -3941,6 +3943,8 @@ void MuseGlimmerBnb4Backend::ForwardVerifyStage0(
         throw std::invalid_argument("MuseGlimmer ForwardVerifyStage0: context window exceeded");
     }
     const int head_start = session.CurrentLength();
+    struct TreeGuard { const ops::MuseTreeVerifyCtrl** p; ~TreeGuard() { *p = nullptr; } } tg{&pending_tree_ctrl_};
+    pending_tree_ctrl_ = (treeCtrl && treeCtrl->active) ? treeCtrl : nullptr;
     ForwardStage(ctx, session, tokenIdsDevice, count,
                  /*input_is_hidden=*/false,
                  /*emit_logits=*/false,
@@ -3964,7 +3968,8 @@ void MuseGlimmerBnb4Backend::ForwardVerifyStage0(
 
 Tensor& MuseGlimmerBnb4Backend::ForwardVerifyStageTail(
     Session& session, int count, uint32_t slot,
-    void* auxDstDev, size_t auxDstCap) {
+    void* auxDstDev, size_t auxDstCap,
+    const ops::MuseTreeVerifyCtrl* treeCtrl) {
     if (!SupportsPipelinePingPong()) {
         throw std::runtime_error("MuseGlimmer PP Spec Ping-Pong requires 2-stage pipeline head");
     }
@@ -3988,6 +3993,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyStageTail(
     // Recv wrote via tail.ctx->queue().memcpy; L0 verify must drain it before reading hidden.
     tail.backend->mark_sycl_dirty();
     const int tail_start = peer_sess.CurrentLength();
+    struct TreeGuard { const ops::MuseTreeVerifyCtrl** p; ~TreeGuard() { *p = nullptr; } } tg{&tail.backend->pending_tree_ctrl_};
+    tail.backend->pending_tree_ctrl_ = (treeCtrl && treeCtrl->active) ? treeCtrl : nullptr;
     tail.backend->ForwardStage(*tail.ctx, peer_sess, nullptr, count,
                                /*input_is_hidden=*/true,
                                /*emit_logits=*/true,
@@ -4538,6 +4545,14 @@ void MuseGlimmerBnb4Backend::CompactTreeKvLocalStage(
     }
     if (i8_desc.num_layers > 0 && !ops::compact_kv_tree_int8(session.context_->queue(), i8_desc)) {
         throw std::runtime_error("CompactTreeKvLocalStage: INT8 compaction failed");
+    }
+    mark_sycl_dirty();
+}
+
+void MuseGlimmerBnb4Backend::SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept {
+    pending_tree_ctrl_ = (ctrl && ctrl->active) ? ctrl : nullptr;
+    for (auto& p : pp_peers_) {
+        if (p.backend) p.backend->pending_tree_ctrl_ = pending_tree_ctrl_;
     }
 }
 

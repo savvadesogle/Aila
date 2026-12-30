@@ -2614,7 +2614,9 @@ void DFlash2DraftModel::SelectTokensFromLogits(Context& ctx,
                                                std::vector<int32_t>& out_tokens,
                                                const DFlash2DraftSamplingParams* sample_params,
                                                DFlash2DraftDist* out_dist,
-                                               std::vector<float>* out_margins) {
+                                               std::vector<float>* out_margins,
+                                               ::ops::DFlash2DraftTree* out_tree,
+                                               int tree_max_children) {
     const int proposals = cfg_.num_proposals();
     ::ops::dflash2_row_topk_bf16(
         ctx,
@@ -2653,7 +2655,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                                std::vector<int32_t>& out_tokens,
                                                std::vector<float>* out_margins,
                                                const DFlash2DraftSamplingParams* sample_params,
-                                               DFlash2DraftDist* out_dist) {
+                                               DFlash2DraftDist* out_dist,
+                                               ::ops::DFlash2DraftTree* out_tree,
+                                               int tree_max_children) {
     static const bool s_l0_draft = aila::env::read_flag("AILA_DFLASH2_L0_DRAFT", true);
     if (!s_l0_draft || !loaded_) return false;
     if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::None || !lm_head.weight_ptr || !logits_dev) return false;
@@ -3277,6 +3281,27 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             if (out_margins) {
                 if (out_dist) *out_margins = out_dist->confidences;
                 else out_margins->clear();
+            }
+        } else if (out_tree != nullptr) {
+            ::ops::dflash2_selector_tree_host(
+                plan.h_selector_proj,
+                plan.h_topk_ids,
+                plan.h_topk_vals,
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, V, anchor_token_id,
+                cfg_.block_size, *out_tree,
+                sample_params ? sample_params->banned_tokens : nullptr,
+                tree_max_children);
+            const int copy_n = std::min(proposals, std::max(0, out_tree->num_nodes - 1));
+            for (int j = 0; j < copy_n; ++j) {
+                out_tokens[static_cast<size_t>(j)] = out_tree->tokens[static_cast<size_t>(j + 1)];
+            }
+            if (out_margins) {
+                out_margins->resize(static_cast<size_t>(proposals));
+                for (int j = 0; j < copy_n; ++j) {
+                    (*out_margins)[static_cast<size_t>(j)] = out_tree->margins[static_cast<size_t>(j + 1)];
+                }
             }
         } else {
             if (out_margins) out_margins->resize(static_cast<size_t>(proposals));

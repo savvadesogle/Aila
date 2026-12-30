@@ -3363,6 +3363,7 @@ struct GlobalInt8Stage1EsimdDp4a2RCtrlKernel {
     float* partial_m;
     float* partial_l;
     const aurex::GraphControl* d_ctrl;
+    const MuseTreeVerifyCtrl* d_tree;
     int rows;
     int num_heads;
     int num_kv_heads;
@@ -3373,9 +3374,18 @@ struct GlobalInt8Stage1EsimdDp4a2RCtrlKernel {
             sycl::ext::intel::experimental::grf_size<128>};
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        gi8_s1_esimd_dp4a_body<true, true>(
-            it, q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
-            d_ctrl, rows, 0, num_heads, num_kv_heads, cache_rows, scale_log2e);
+        const int gid = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int tmp = gid / kSplitK;
+        const int q_chunk = tmp / num_kv_heads;
+        const int q_base = q_chunk * 2;
+        const bool tree_on = (d_tree != nullptr && d_tree->active != 0u);
+        const uint16_t anc0 = tree_on ? d_tree->anc_mask[q_base] : 0u;
+        const uint16_t anc1 = (tree_on && (q_base + 1 < rows)) ? d_tree->anc_mask[q_base + 1] : 0u;
+        gi8_s1_esimd_dp4a_body_ids<true, true>(
+            tid, gid, q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
+            d_ctrl, rows, 0, num_heads, num_kv_heads, cache_rows, scale_log2e,
+            tree_on, anc0, anc1);
     }
 };
 
@@ -4365,7 +4375,8 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     const float* k_scale, const float* v_scale,
     const bf16* gate_ptr, bf16* out_ptr, float* partials,
     const aurex::GraphControl* d_ctrl,
-    int rows, int num_heads, int num_kv_heads, int cache_rows) {
+    int rows, int num_heads, int num_kv_heads, int cache_rows,
+    const MuseTreeVerifyCtrl* d_tree) {
     if (!q_ptr || !k_i8 || !v_i8 || !k_scale || !v_scale || !out_ptr || !partials || !d_ctrl) return false;
     if (rows < 1 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) return false;
     static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", true);
@@ -4398,12 +4409,13 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
 
     const bool dp4a_1r = use_dp4a && (rows == 1);
+    const bool dp4a_2r = use_dp4a && (rows > 1);
     ze_kernel_handle_t z1 = use_dp4a
         ? (dp4a_1r
                ? get_or_load_g8<GlobalInt8Stage1EsimdDp4a1RCtrlKernel>(
                      actx, "muse_attn_gi8_s1_dp4a_1r_ctrl", 13)
                : get_or_load_g8<GlobalInt8Stage1EsimdDp4a2RCtrlKernel>(
-                     actx, "muse_attn_gi8_s1_dp4a_2r_ctrl", 14))
+                     actx, "muse_attn_gi8_s1_dp4a_2r_ctrl", 15))
         : get_or_load_g8<GlobalInt8Stage1Kernel<true>>(
               actx, "muse_attn_gi8_s1_ctrl", 14);
     l0_check_g8(zeKernelSetArgumentValue(z1, 0, sizeof(q_ptr), &q_ptr), "gi8_s1 a0");
@@ -4420,6 +4432,13 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
         l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a10");
         l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(cache_rows), &cache_rows), "gi8_s1 a11");
         l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a12");
+    } else if (dp4a_2r) {
+        l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(d_tree), &d_tree), "gi8_s1 a9");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(rows), &rows), "gi8_s1 a10");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 11, sizeof(num_heads), &num_heads), "gi8_s1 a11");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 12, sizeof(num_kv_heads), &num_kv_heads), "gi8_s1 a12");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 13, sizeof(cache_rows), &cache_rows), "gi8_s1 a13");
+        l0_check_g8(zeKernelSetArgumentValue(z1, 14, sizeof(scale_log2e), &scale_log2e), "gi8_s1 a14");
     } else {
         l0_check_g8(zeKernelSetArgumentValue(z1, 9, sizeof(rows), &rows), "gi8_s1 a9");
         l0_check_g8(zeKernelSetArgumentValue(z1, 10, sizeof(num_heads), &num_heads), "gi8_s1 a10");

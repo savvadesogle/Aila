@@ -1085,6 +1085,7 @@ struct MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel {
     float* partial_m;
     float* partial_l;
     const aurex::GraphControl* d_ctrl;
+    const MuseTreeVerifyCtrl* d_tree;
     int rows;
     int num_heads;
     int cache_rows;
@@ -1120,9 +1121,11 @@ struct MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel {
         const int kv_h = h0 / 16;
         const int mask = cache_rows - 1;
 
+        const int tree_on = (d_tree != nullptr && d_tree->active != 0u) ? 1 : 0;
         const int abs_q0 = start_pos + row0;
         const int abs_ql = start_pos + row_last;
-        const int win_lo = (window > 0 && abs_q0 - window + 1 > 0) ? (abs_q0 - window + 1) : 0;
+        const int win_base_q = tree_on ? start_pos : abs_q0;
+        const int win_lo = (window > 0 && win_base_q - window + 1 > 0) ? (win_base_q - window + 1) : 0;
         const int win_hi = abs_ql;
         const int total_vis = win_hi - win_lo + 1;
         // Align chunk to 16 keys so all splits keep full XMX tiles where possible.
@@ -1146,9 +1149,12 @@ struct MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel {
         }
 
         const int my_abs_q = row_valid ? (start_pos + my_row) : abs_q0;
-        const int my_lo_raw = (window > 0 && my_abs_q - window + 1 > 0) ? (my_abs_q - window + 1) : 0;
+        const int my_depth = (tree_on && row_valid) ? static_cast<int>(d_tree->depth[my_row]) : my_row;
+        const int my_lo_raw = (window > 0 && start_pos + my_depth - window + 1 > 0)
+            ? (start_pos + my_depth - window + 1) : 0;
         const int my_tile_lo = (my_lo_raw > t_lo) ? my_lo_raw : t_lo;
         const int my_tile_hi = (my_abs_q < t_hi) ? my_abs_q : t_hi;
+        const uint32_t my_anc = (tree_on && row_valid) ? static_cast<uint32_t>(d_tree->anc_mask[my_row]) : 0u;
 
         esimd::simd<bf16, kAElems> Q_reg[4];
         if (row_valid) {
@@ -1275,8 +1281,17 @@ struct MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel {
                     esimd::slm_block_load<float, kAccElems>(row_s_base + s_stride_bytes + h1_off_bytes);
 
                 const esimd::simd<int, 16> abs_k_vec = iota16 + t0;
-                const esimd::simd_mask<16> invalid_mask = (abs_k_vec < my_tile_lo) | (abs_k_vec > my_tile_hi);
-                const bool full_valid = (t0 >= my_tile_lo) && (t0 + 15 <= my_tile_hi);
+                esimd::simd_mask<16> invalid_mask = (abs_k_vec < my_tile_lo) | (abs_k_vec > my_tile_hi);
+                bool full_valid = (t0 >= my_tile_lo) && (t0 + 15 <= my_tile_hi);
+                if (tree_on && t0 + 15 >= start_pos) {
+                    const esimd::simd_mask<16> is_draft = (abs_k_vec >= start_pos);
+                    const esimd::simd<uint32_t, 16> rel = esimd::convert<uint32_t>(
+                        esimd::max<int>(0, esimd::min<int>(15, abs_k_vec - start_pos)));
+                    const esimd::simd_mask<16> anc_miss =
+                        ((esimd::simd<uint32_t, 16>(my_anc) >> rel) & 1u) == 0u;
+                    invalid_mask |= (is_draft & anc_miss);
+                    full_valid = false;
+                }
 
                 esimd::simd<bf16, kAElems> P_hi;
                 esimd::simd<bf16, kAElems> P_lo;
@@ -1361,12 +1376,13 @@ void launch_verify_xmx_s1_l0(
     const bf16* q_ptr, const bf16* k_cache, const bf16* v_cache,
     float* partial_o, float* partial_m, float* partial_l,
     const aurex::GraphControl* d_ctrl,
-    int rows, int num_heads, int cache_rows, int window, float scale_log2e) {
+    int rows, int num_heads, int cache_rows, int window, float scale_log2e,
+    const MuseTreeVerifyCtrl* d_tree) {
     using K = MuseAttnVerifyGqa16Xmx4RowStage1CtrlKernel<Pow2Ring, IsRing>;
     if (false) {
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(K::kWg, K::kWg), K{});
     }
-    ze_kernel_handle_t zk = get_or_load_xmx_v_l0<K>(actx, name, 12);
+    ze_kernel_handle_t zk = get_or_load_xmx_v_l0<K>(actx, name, 13);
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_ptr), &q_ptr), "vx1 a0");
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_cache), &k_cache), "vx1 a1");
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_cache), &v_cache), "vx1 a2");
@@ -1374,11 +1390,12 @@ void launch_verify_xmx_s1_l0(
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(partial_m), &partial_m), "vx1 a4");
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(partial_l), &partial_l), "vx1 a5");
     xmx_v_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "vx1 a6");
-    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(rows), &rows), "vx1 a7");
-    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "vx1 a8");
-    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(cache_rows), &cache_rows), "vx1 a9");
-    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(window), &window), "vx1 a10");
-    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(scale_log2e), &scale_log2e), "vx1 a11");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_tree), &d_tree), "vx1 a7");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "vx1 a8");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads), &num_heads), "vx1 a9");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(cache_rows), &cache_rows), "vx1 a10");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(window), &window), "vx1 a11");
+    xmx_v_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(scale_log2e), &scale_log2e), "vx1 a12");
     xmx_v_l0_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "vx1 gs");
     const uint32_t row_groups = static_cast<uint32_t>((rows + K::kRowsPerWg - 1) / K::kRowsPerWg);
     const uint32_t gpr = static_cast<uint32_t>(num_heads / K::kGTile);
@@ -1394,7 +1411,8 @@ bool append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
     float* partial_o, float* partial_m, float* partial_l,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads, int num_kv_heads,
-    int cache_rows, int window, bool is_ring, float scale_log2e) {
+    int cache_rows, int window, bool is_ring, float scale_log2e,
+    const MuseTreeVerifyCtrl* d_tree) {
     if (!q_ptr || !k_cache || !v_cache || !partial_o || !partial_m || !partial_l || !d_ctrl) return false;
     if (rows < 2 || rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16 || cache_rows <= 0) return false;
     if (((reinterpret_cast<std::uintptr_t>(q_ptr) |
@@ -1408,16 +1426,16 @@ bool append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
         if (pow2) {
             launch_verify_xmx_s1_l0<true, true>(actx, cl, "muse_va1_xmx_rp", q_ptr, k_cache, v_cache,
                                                 partial_o, partial_m, partial_l, d_ctrl,
-                                                rows, num_heads, cache_rows, window, scale_log2e);
+                                                rows, num_heads, cache_rows, window, scale_log2e, d_tree);
         } else {
             launch_verify_xmx_s1_l0<false, true>(actx, cl, "muse_va1_xmx_rg", q_ptr, k_cache, v_cache,
                                                  partial_o, partial_m, partial_l, d_ctrl,
-                                                 rows, num_heads, cache_rows, window, scale_log2e);
+                                                 rows, num_heads, cache_rows, window, scale_log2e, d_tree);
         }
     } else {
         launch_verify_xmx_s1_l0<false, false>(actx, cl, "muse_va1_xmx_lin", q_ptr, k_cache, v_cache,
                                               partial_o, partial_m, partial_l, d_ctrl,
-                                              rows, num_heads, cache_rows, window, scale_log2e);
+                                              rows, num_heads, cache_rows, window, scale_log2e, d_tree);
     }
     return true;
 }

@@ -185,6 +185,8 @@ void append_muse_gi8_stage2_l0(
     float* partials, const bf16* gate_ptr, bf16* out_ptr,
     int rows, int num_heads);
 
+struct MuseTreeVerifyCtrl;
+
 bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* q_ptr,
@@ -193,7 +195,8 @@ bool append_muse_attention_verify_global_int8_d128_ctrl_l0(
     const bf16* gate_ptr, bf16* out_ptr,
     float* partials,
     const aurex::GraphControl* d_ctrl,
-    int rows, int num_heads, int num_kv_heads, int cache_rows);
+    int rows, int num_heads, int num_kv_heads, int cache_rows,
+    const MuseTreeVerifyCtrl* d_tree = nullptr);
 
 // Batched D=128 global INT8 KV helpers for L0BatchPlan (mixed sequence lengths per row).
 void append_muse_decode_prepare_qkv_global_int8_batch_ctrl_l0(

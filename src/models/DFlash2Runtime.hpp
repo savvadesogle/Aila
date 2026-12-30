@@ -91,6 +91,8 @@ struct DFlash2PendingStage0Rollback {
     int commit_len = 0;
     int restore_idxk_slots = 0;
     bool stage0_was_l0 = true;
+    bool need_tree_compact = false;
+    std::array<int8_t, 16> accept_path{};
 };
 
 class DFlash2Runtime {

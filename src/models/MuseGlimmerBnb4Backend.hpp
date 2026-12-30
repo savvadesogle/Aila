@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+namespace ops { struct MuseTreeVerifyCtrl; }
+
 namespace aila { class DFlash2Runtime; }
 
 // Per-layer bindings of the Muse Glimmer 1.5 dense NF4 text stack.
@@ -359,9 +361,11 @@ public:
     void ForwardVerifyStage0(Context& ctx, Session& session,
                              const int* tokenIdsDevice, const int* hostTokenIds,
                              int count, uint32_t slot,
-                             const void* auxSrcDev = nullptr, size_t auxBytes = 0);
+                             const void* auxSrcDev = nullptr, size_t auxBytes = 0,
+                             const ops::MuseTreeVerifyCtrl* treeCtrl = nullptr);
     Tensor& ForwardVerifyStageTail(Session& session, int count, uint32_t slot,
-                                   void* auxDstDev = nullptr, size_t auxDstCap = 0);
+                                   void* auxDstDev = nullptr, size_t auxDstCap = 0,
+                                   const ops::MuseTreeVerifyCtrl* treeCtrl = nullptr);
     // Stage 2K: Optional per-slot draft tree metadata for VerifyBatch (node 0 = anchor, parent[n] < n).
     struct MuseVerifyTreeMeta {
         static constexpr int kMaxSlots = 4;
@@ -386,6 +390,7 @@ public:
                                         void* auxDstDev = nullptr, size_t auxDstCap = 0,
                                         const MuseVerifyTreeMeta* treeMeta = nullptr);
     void CompactTreeKvLocalStage(Session& session, int startPos, int commitLen, const int8_t* path);
+    void SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept;
     int TruncateLocalStage(Session& session, int newLength);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
@@ -550,7 +555,9 @@ private:
                                  int rows, bool input_is_hidden,
                                  bool emit_logits, bool emit_all_rows_logits,
                                  int start_pos,
-                                 const int* host_token_ids = nullptr);
+                                 const int* host_token_ids = nullptr,
+                                 const ops::MuseTreeVerifyCtrl* tree_ctrl = nullptr);
+    const ops::MuseTreeVerifyCtrl* pending_tree_ctrl_ = nullptr;
     static void InvalidateL0DecodePlan(Session& session) noexcept;
 
     MuseGlimmerTextConfig cfg_{};

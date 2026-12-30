@@ -1,5 +1,6 @@
 #include "DFlash2Runtime.hpp"
 #include "../ops/DFlash2Ops.hpp"
+#include "../ops/MuseGlimmerL0Ops.hpp"
 #include <aurex/ops_hc_moe.hpp>
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
@@ -1514,6 +1515,12 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     // 1-4. Try monolithic Level Zero Draft + LM Head + TopK + Selector fast path on tail GPU.
     // This also activates the QTile=4 Split-K block attention kernel (C1e-dflash-attn) and
     // skips eager SYCL launch overhead for all 5 draft layers.
+    static const bool s_c1_trees = aila::env::read_flag("AILA_MUSE_SPECPP_DRAFT_TREES", true);
+    static const int s_c1_tree_k = std::clamp(
+        aila::env::read_int_raw("AILA_MUSE_DRAFT_TREE_CHILDREN", 6), 1, 16);
+    const bool want_c1_tree = s_c1_trees && !used_prompt_lookup && !do_sample && !sel_sampling && !force_reject_all_;
+    ::ops::DFlash2DraftTree c1_tree{};
+    bool has_c1_tree = false;
     if (!used_prompt_lookup) {
         DFlash2LmHeadL0Desc lm_desc{};
         if (lm_target.lm_head_nf4_enabled_) {
@@ -1546,8 +1553,10 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             used_l0_draft = draft_.TryRunDraftAndSelectL0(
                 dctx, state, anchor_host_src, mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
-                proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr);
+                proposals, &draft_margins, sel_sampling, do_sample ? &draft_dist : nullptr,
+                want_c1_tree ? &c1_tree : nullptr, s_c1_tree_k);
             if (used_l0_draft) {
+                has_c1_tree = (want_c1_tree && c1_tree.num_nodes >= B);
                 t2 = Clock::now();
                 t3 = t2;
                 t4 = t2;
@@ -1617,7 +1626,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         aila::env::read_flag("AILA_MUSE_LOG_MARGINS", false);
 
     int verify_rows = B;
-    if (s_muse_adaptive_verify > 0 && static_cast<int>(draft_margins.size()) == B - 1) {
+    if (!has_c1_tree && s_muse_adaptive_verify > 0 && static_cast<int>(draft_margins.size()) == B - 1) {
         const int min_rows = std::min(s_muse_adaptive_min_rows, B);
         int chosen = min_rows;
         int low_streak = 0;
@@ -1651,9 +1660,15 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     }
 
     std::vector<int32_t> verify_ids_host(static_cast<size_t>(verify_rows));
-    verify_ids_host[0] = anchor_token;
-    for (int j = 0; j < verify_rows - 1; ++j) {
-        verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
+    if (has_c1_tree && verify_rows == B) {
+        for (int j = 0; j < B; ++j) {
+            verify_ids_host[static_cast<size_t>(j)] = c1_tree.tokens[static_cast<size_t>(j)];
+        }
+    } else {
+        verify_ids_host[0] = anchor_token;
+        for (int j = 0; j < verify_rows - 1; ++j) {
+            verify_ids_host[static_cast<size_t>(j + 1)] = proposals[static_cast<size_t>(j)];
+        }
     }
 
     // C10-2 fast path: when in a confident 15/15 Prompt Lookup streak on PP=2 greedy,
@@ -1763,14 +1778,25 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     ctx.memcpy_h2d(head_ids_ptr, verify_ids_host.data(), static_cast<size_t>(verify_rows) * sizeof(int32_t));
 
     Tensor* verify_logits = nullptr;
+    const bool use_c1_tree = has_c1_tree && (verify_rows == B);
+    ops::MuseTreeVerifyCtrl c1_tree_ctrl{};
+    if (use_c1_tree) {
+        c1_tree_ctrl.active = 1;
+        for (int j = 0; j < B; ++j) {
+            c1_tree_ctrl.depth[j] = c1_tree.depth[static_cast<size_t>(j)];
+            c1_tree_ctrl.anc_mask[j] = c1_tree.anc_mask[static_cast<size_t>(j)];
+        }
+    }
     {
         struct CaptureGuard {
             DFlash2Runtime& rt;
             MuseGlimmerBnb4Backend& b;
-            ~CaptureGuard() { rt.EndMuseCapture(b); }
+            ~CaptureGuard() { b.SetTreeVerifyCtrlAllStages(nullptr); rt.EndMuseCapture(b); }
         } guard{*this, target};
         BeginMuseCapture(target, aux_capture_buf_.data_as<bf16>(), aux_cap);
+        if (use_c1_tree) target.SetTreeVerifyCtrlAllStages(&c1_tree_ctrl);
         verify_logits = &target.ForwardLegacyLogits(ctx, session, head_ids_ptr, verify_rows, verify_ids_host.data());
+        target.SetTreeVerifyCtrlAllStages(nullptr);
         if (is_pp) {
             MergeMusePeerAuxTapsToTail(target, aux_capture_buf_.data_as<bf16>(), verify_rows);
         }
@@ -1779,6 +1805,8 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     if (banned) {
         ::ops::mask_banned_logits_bf16(dctx, *verify_logits, verify_rows, V, *banned);
     }
+    std::array<int8_t, 16> c1_accept_path{};
+    for (int j = 0; j < 16; ++j) c1_accept_path[static_cast<size_t>(j)] = static_cast<int8_t>(j);
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
@@ -1791,6 +1819,49 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         evaluate_sampled_block_verify(
             proposals, draft_dist, target_topk_ids_host_, target_topk_probs_host_,
             sample_ids_host_, verify_rows, eff_k, max_emit_tokens, sampling, is_eos, res);
+    } else if (use_c1_tree) {
+        std::vector<int32_t> target_top1;
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), verify_rows, V, target_top1);
+        int cur = 0;
+        int depth = 0;
+        c1_accept_path[0] = 0;
+        while (depth + 1 < verify_rows && !res.stopped_eos && !res.stopped_budget) {
+            const int32_t pred = target_top1[static_cast<size_t>(cur)];
+            if (is_eos && is_eos(pred)) {
+                res.emitted_tokens.push_back(pred);
+                res.stopped_eos = true;
+                res.next_anchor = pred;
+                break;
+            }
+            int match = -1;
+            for (int nid = cur + 1; nid < verify_rows; ++nid) {
+                if (c1_tree.parent[static_cast<size_t>(nid)] == cur &&
+                    c1_tree.tokens[static_cast<size_t>(nid)] == pred) {
+                    match = nid;
+                    break;
+                }
+            }
+            res.emitted_tokens.push_back(pred);
+            if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                res.stopped_budget = true;
+                res.next_anchor = pred;
+                break;
+            }
+            res.next_anchor = pred;
+            if (match < 0) break;
+            res.accept_len += 1;
+            depth += 1;
+            c1_accept_path[static_cast<size_t>(depth)] = static_cast<int8_t>(match);
+            cur = match;
+        }
+        if (!res.stopped_eos && !res.stopped_budget && depth + 1 == verify_rows) {
+            const int32_t bonus = target_top1[static_cast<size_t>(cur)];
+            res.emitted_tokens.push_back(bonus);
+            res.next_anchor = bonus;
+            if (is_eos && is_eos(bonus)) res.stopped_eos = true;
+            else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+        }
+        res.commit_len = res.accept_len + 1;
     } else {
         std::vector<int32_t> target_top1;
         GreedyRows(dctx, verify_logits->data_as<bf16>(), verify_rows, V, target_top1);
@@ -1809,6 +1880,19 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const auto t5 = Clock::now();
 
     const auto t6 = Clock::now();
+    bool c1_need_compact = false;
+    if (use_c1_tree && res.commit_len > 1) {
+        for (int d = 1; d < res.commit_len; ++d) {
+            if (c1_accept_path[static_cast<size_t>(d)] != d) { c1_need_compact = true; break; }
+        }
+    }
+    if (c1_need_compact) {
+        if (is_pp && session.PipelineTailSession()) {
+            target.PipelineTailBackend().CompactTreeKvLocalStage(
+                *session.PipelineTailSession(), start_pos, res.commit_len, c1_accept_path.data());
+        }
+        target.CompactTreeKvLocalStage(session, start_pos, res.commit_len, c1_accept_path.data());
+    }
     if (res.commit_len < verify_rows) {
         // Muse KV is pure attention cache with a windowed ring per layer;
         // Truncate rewinds within one sliding window (block_size <= window),
@@ -1819,6 +1903,28 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     const auto t7 = Clock::now();
 
     if (res.commit_len > 0) {
+        if (c1_need_compact) {
+            const int total_taps = cfg.num_taps();
+            const int h_vec8 = H / 8;
+            using vec8 = sycl::vec<bf16, 8>;
+            const size_t total_items = static_cast<size_t>(total_taps) * static_cast<size_t>(h_vec8);
+            vec8* aux8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>());
+            const auto p_arr = c1_accept_path;
+            const int clen = res.commit_len;
+            dctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t v = i % static_cast<size_t>(h_vec8);
+                    const size_t t = i / static_cast<size_t>(h_vec8);
+                    for (int d = 1; d < clen; ++d) {
+                        const int src_r = static_cast<int>(p_arr[static_cast<size_t>(d)]);
+                        if (src_r == d) continue;
+                        aux8[(static_cast<size_t>(d) * static_cast<size_t>(total_taps) + t) * static_cast<size_t>(h_vec8) + v] =
+                            aux8[(static_cast<size_t>(src_r) * static_cast<size_t>(total_taps) + t) * static_cast<size_t>(h_vec8) + v];
+                    }
+                });
+            });
+        }
         draft_.AppendTargetContext(dctx, state, aux_capture_buf_.data_as<bf16>(),
                                    start_pos, res.commit_len);
         state.RecordTokens(start_pos, &anchor_token, 1);
@@ -4327,6 +4433,10 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
         }
     }
 
+    static const bool s_specpp_trees = aila::env::read_flag("AILA_MUSE_SPECPP_DRAFT_TREES", true);
+    static const int s_specpp_tree_k = std::clamp(
+        aila::env::read_int_raw("AILA_MUSE_DRAFT_TREE_CHILDREN", 6), 1, 16);
+    const bool want_tree = s_specpp_trees && !used_prompt_lookup && !do_sample && !sel_sampling;
     if (!used_prompt_lookup) {
         DFlash2LmHeadL0Desc lm_desc{};
         if (lm_target.lm_head_nf4_enabled_) {
@@ -4359,7 +4469,8 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
                 dctx, state, anchor_host_src, mask_dev, nullptr,
                 start_pos, anchor_token, lm_desc, draft_logits_dev_.data_as<bf16>(),
                 proposals, &out_ctx.draft_margins, sel_sampling,
-                do_sample ? &out_ctx.draft_dist : nullptr);
+                do_sample ? &out_ctx.draft_dist : nullptr,
+                want_tree ? &out_ctx.draft_tree : nullptr, s_specpp_tree_k);
         }
 
         if (!used_l0_draft) {
@@ -4395,7 +4506,7 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
     out_ctx.used_l0_draft = used_l0_draft;
     out_ctx.used_prompt_lookup = used_prompt_lookup;
     out_ctx.has_draft = true;
-    out_ctx.has_tree = false;
+    out_ctx.has_tree = (want_tree && used_l0_draft && out_ctx.draft_tree.num_nodes >= B);
 }
 
 void DFlash2Runtime::FlushMuseSpecStage0Rollback(
@@ -4404,10 +4515,15 @@ void DFlash2Runtime::FlushMuseSpecStage0Rollback(
         rb.valid = false;
         return;
     }
+    if (rb.need_tree_compact && rb.commit_len > 1) {
+        head_target.CompactTreeKvLocalStage(*rb.muse_session, rb.chunk_start_pos,
+                                            rb.commit_len, rb.accept_path.data());
+    }
     if (rb.commit_len < rb.chunk) {
         (void)head_target.TruncateLocalStage(*rb.muse_session, rb.chunk_start_pos + rb.commit_len);
     }
     rb.valid = false;
+    rb.need_tree_compact = false;
 }
 
 void DFlash2Runtime::RunMuseSpecStage0(
@@ -4455,9 +4571,21 @@ void DFlash2Runtime::RunMuseSpecStage0(
 
     const bool run_prof = aila::env::read_flag("AILA_MUSE_SPEC_PP_PROF", false);
     const auto t_s0_a = run_prof ? Clock::now() : Clock::time_point{};
+    static const bool s_specpp_trees_s0 = aila::env::read_flag("AILA_MUSE_SPECPP_DRAFT_TREES", true);
+    const bool use_tree_s0 = s_specpp_trees_s0 && sctx.has_tree && sctx.draft_tree.num_nodes >= chunk;
+    ops::MuseTreeVerifyCtrl tree_ctrl_s0{};
+    const int* s0_ids_host = sctx.verify_ids.data();
+    if (use_tree_s0) {
+        tree_ctrl_s0.active = 1;
+        for (int j = 0; j < chunk; ++j) {
+            tree_ctrl_s0.depth[j] = sctx.draft_tree.depth[static_cast<size_t>(j)];
+            tree_ctrl_s0.anc_mask[j] = sctx.draft_tree.anc_mask[static_cast<size_t>(j)];
+        }
+        s0_ids_host = sctx.draft_tree.tokens.data();
+    }
     head_target.ForwardVerifyStage0(
-        head_ctx, *sctx.muse_session, head_ids_ptr, sctx.verify_ids.data(),
-        chunk, slot, aux_src, aux_bytes);
+        head_ctx, *sctx.muse_session, head_ids_ptr, s0_ids_host,
+        chunk, slot, aux_src, aux_bytes, use_tree_s0 ? &tree_ctrl_s0 : nullptr);
     if (run_prof) {
         static double s_s0_sum = 0.0;
         static int s_s0_cnt = 0;
@@ -4520,8 +4648,19 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
         st_tail.backend->dflash2_capture_.aux_max_rows = aux_cap;
         st_tail.backend->dflash2_capture_.aux_row_offset = 0;
 
+        static const bool s_specpp_trees_s1 = aila::env::read_flag("AILA_MUSE_SPECPP_DRAFT_TREES", true);
+        const bool use_tree_s1 = s_specpp_trees_s1 && sctx.has_tree && sctx.draft_tree.num_nodes >= chunk;
+        ops::MuseTreeVerifyCtrl tree_ctrl_s1{};
+        if (use_tree_s1) {
+            tree_ctrl_s1.active = 1;
+            for (int j = 0; j < chunk; ++j) {
+                tree_ctrl_s1.depth[j] = sctx.draft_tree.depth[static_cast<size_t>(j)];
+                tree_ctrl_s1.anc_mask[j] = sctx.draft_tree.anc_mask[static_cast<size_t>(j)];
+            }
+        }
         verify_logits = &head_target.ForwardVerifyStageTail(
-            *sctx.muse_session, chunk, slot, tail_aux_dst, tail_aux_cap);
+            *sctx.muse_session, chunk, slot, tail_aux_dst, tail_aux_cap,
+            use_tree_s1 ? &tree_ctrl_s1 : nullptr);
     }
     const auto t_p1 = run_prof ? Clock::now() : Clock::time_point{};
 
@@ -4533,6 +4672,10 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     if (banned) {
         ::ops::mask_banned_logits_bf16(dctx, *verify_logits, chunk, V, *banned);
     }
+    static const bool s_specpp_trees_ev = aila::env::read_flag("AILA_MUSE_SPECPP_DRAFT_TREES", true);
+    const bool use_tree_ev = s_specpp_trees_ev && sctx.has_tree && sctx.draft_tree.num_nodes >= chunk;
+    std::array<int8_t, 16> accept_path{};
+    for (int j = 0; j < 16; ++j) accept_path[static_cast<size_t>(j)] = static_cast<int8_t>(j);
     if (do_sample) {
         const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
         std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
@@ -4545,6 +4688,50 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
         evaluate_sampled_block_verify(
             proposals, sctx.draft_dist, target_topk_ids_host_, target_topk_probs_host_,
             sample_ids_host_, chunk, eff_k, max_emit_tokens, sampling, is_eos, res);
+    } else if (use_tree_ev) {
+        std::vector<int32_t> target_top1;
+        GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, target_top1);
+        const auto& tree = sctx.draft_tree;
+        int cur = 0;
+        int depth = 0;
+        accept_path[0] = 0;
+        while (depth + 1 < chunk && !res.stopped_eos && !res.stopped_budget) {
+            const int32_t pred = target_top1[static_cast<size_t>(cur)];
+            if (is_eos(pred)) {
+                res.emitted_tokens.push_back(pred);
+                res.stopped_eos = true;
+                res.next_anchor = pred;
+                break;
+            }
+            int match = -1;
+            for (int nid = cur + 1; nid < chunk; ++nid) {
+                if (tree.parent[static_cast<size_t>(nid)] == cur &&
+                    tree.tokens[static_cast<size_t>(nid)] == pred) {
+                    match = nid;
+                    break;
+                }
+            }
+            res.emitted_tokens.push_back(pred);
+            if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) {
+                res.stopped_budget = true;
+                res.next_anchor = pred;
+                break;
+            }
+            res.next_anchor = pred;
+            if (match < 0) break;
+            res.accept_len += 1;
+            depth += 1;
+            accept_path[static_cast<size_t>(depth)] = static_cast<int8_t>(match);
+            cur = match;
+        }
+        if (!res.stopped_eos && !res.stopped_budget && depth + 1 == chunk) {
+            const int32_t bonus = target_top1[static_cast<size_t>(cur)];
+            res.emitted_tokens.push_back(bonus);
+            res.next_anchor = bonus;
+            if (is_eos(bonus)) res.stopped_eos = true;
+            else if (static_cast<int>(res.emitted_tokens.size()) >= max_emit_tokens) res.stopped_budget = true;
+        }
+        res.commit_len = res.accept_len + 1;
     } else {
         std::vector<int32_t> target_top1;
         GreedyRows(dctx, verify_logits->data_as<bf16>(), chunk, V, target_top1);
@@ -4552,18 +4739,52 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     }
     const auto t_p2 = run_prof ? Clock::now() : Clock::time_point{};
 
-    // Rewind Tail Stage locally; defer Stage 0 rewind to Stage 0's thread!
-    if (res.commit_len < chunk) {
-        (void)st_tail.backend->TruncateLocalStage(peer_sess, chunk_start_pos + res.commit_len);
+    bool need_compact = false;
+    if (use_tree_ev && res.commit_len > 1) {
+        for (int d = 1; d < res.commit_len; ++d) {
+            if (accept_path[static_cast<size_t>(d)] != d) { need_compact = true; break; }
+        }
+    }
+    if (need_compact) {
+        st_tail.backend->CompactTreeKvLocalStage(peer_sess, chunk_start_pos, res.commit_len, accept_path.data());
+    }
+    // Rewind Tail Stage locally; defer Stage 0 compact/rewind to Stage 0's thread!
+    if (res.commit_len < chunk || need_compact) {
+        if (res.commit_len < chunk) {
+            (void)st_tail.backend->TruncateLocalStage(peer_sess, chunk_start_pos + res.commit_len);
+        }
         out_stage0_rb.valid = true;
         out_stage0_rb.muse_session = sctx.muse_session;
         out_stage0_rb.chunk_start_pos = chunk_start_pos;
         out_stage0_rb.chunk = chunk;
         out_stage0_rb.commit_len = res.commit_len;
+        out_stage0_rb.need_tree_compact = need_compact;
+        if (need_compact) out_stage0_rb.accept_path = accept_path;
     }
 
     // Scatter already-received Stage 0 aux taps (only committed rows!) into aux_capture_buf_.
     if (res.commit_len > 0) {
+        const int h_vec8 = H / 8;
+        using vec8 = sycl::vec<bf16, 8>;
+        if (need_compact) {
+            const size_t total_items = static_cast<size_t>(total_taps) * static_cast<size_t>(h_vec8);
+            vec8* aux8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>());
+            const auto p_arr = accept_path;
+            const int clen = res.commit_len;
+            dctx.queue().submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const size_t v = i % static_cast<size_t>(h_vec8);
+                    const size_t t = i / static_cast<size_t>(h_vec8);
+                    for (int d = 1; d < clen; ++d) {
+                        const int src_r = static_cast<int>(p_arr[static_cast<size_t>(d)]);
+                        if (src_r == d) continue;
+                        aux8[(static_cast<size_t>(d) * static_cast<size_t>(total_taps) + t) * static_cast<size_t>(h_vec8) + v] =
+                            aux8[(static_cast<size_t>(src_r) * static_cast<size_t>(total_taps) + t) * static_cast<size_t>(h_vec8) + v];
+                    }
+                });
+            });
+        }
         if (local_taps > 0) {
             if (local_taps > 16 || (H % 8) != 0) {
                 throw std::runtime_error(
@@ -4573,12 +4794,12 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
             for (int lt = 0; lt < local_taps; ++lt) {
                 slot_map[static_cast<size_t>(lt)] = st0.stage_tap_global_slots[static_cast<size_t>(lt)];
             }
-            const int h_vec8 = H / 8;
             const size_t total_items = static_cast<size_t>(res.commit_len) *
                                        static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
-            using vec8 = sycl::vec<bf16, 8>;
             const vec8* src8 = reinterpret_cast<const vec8*>(st0.tail_aux_recv_buf.data_as<bf16>());
             vec8* dst8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>());
+            const auto p_arr = accept_path;
+            const bool use_p = need_compact;
             dctx.queue().submit([&](sycl::handler& cgh) {
                 cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
                     const size_t i = idx[0];
@@ -4587,7 +4808,9 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
                     const size_t lt = rl % static_cast<size_t>(local_taps);
                     const size_t r = rl / static_cast<size_t>(local_taps);
                     const size_t gt = static_cast<size_t>(slot_map[lt]);
-                    dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+                    const size_t sr = use_p ? static_cast<size_t>(p_arr[r]) : r;
+                    dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] =
+                        src8[(sr * static_cast<size_t>(local_taps) + lt) * static_cast<size_t>(h_vec8) + v];
                 });
             });
         }

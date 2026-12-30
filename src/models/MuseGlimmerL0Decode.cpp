@@ -758,6 +758,8 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
     ze_event_handle_t ev_done = nullptr;
     aurex::GraphControl* d_ctrl = nullptr;
     aurex::GraphControl* h_ctrl = nullptr;
+    ops::MuseTreeVerifyCtrl* d_tree = nullptr;
+    ops::MuseTreeVerifyCtrl* h_tree = nullptr;
     bf16* h_embed_rows = nullptr; // [16, H] pinned host staging
     size_t embed_row_bytes = 0;
     float* attn_partials = nullptr;
@@ -784,6 +786,8 @@ struct MuseGlimmerBnb4Backend::L0VerifyPlan {
             auto zctx = actx->ze_context();
             if (d_ctrl) { zeMemFree(zctx, d_ctrl); d_ctrl = nullptr; }
             if (h_ctrl) { zeMemFree(zctx, h_ctrl); h_ctrl = nullptr; }
+            if (d_tree) { zeMemFree(zctx, d_tree); d_tree = nullptr; }
+            if (h_tree) { zeMemFree(zctx, h_tree); h_tree = nullptr; }
             if (h_embed_rows) { zeMemFree(zctx, h_embed_rows); h_embed_rows = nullptr; }
             if (attn_partials) { zeMemFree(zctx, attn_partials); attn_partials = nullptr; }
             if (splitk_part_scratch) { zeMemFree(zctx, splitk_part_scratch); splitk_part_scratch = nullptr; }
@@ -802,7 +806,8 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                                                      int rows, bool input_is_hidden,
                                                      bool emit_logits, bool emit_all_rows_logits,
                                                      int start_pos,
-                                                     const int* host_token_ids) {
+                                                     const int* host_token_ids,
+                                                     const ops::MuseTreeVerifyCtrl* tree_ctrl) {
     static const bool s_enabled = aila::env::read_flag("AILA_MUSE_VERIFY_GRAPH", true);
     if (!s_enabled) return false;
     if (!is_int4sym_ || rows < 2 || rows > 16) return false;
@@ -865,6 +870,9 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
         };
         plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(sizeof(aurex::GraphControl)));
         plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(sizeof(aurex::GraphControl)));
+        plan->d_tree = static_cast<ops::MuseTreeVerifyCtrl*>(alloc_dev(sizeof(ops::MuseTreeVerifyCtrl)));
+        plan->h_tree = static_cast<ops::MuseTreeVerifyCtrl*>(alloc_host(sizeof(ops::MuseTreeVerifyCtrl)));
+        if (plan->h_tree) *plan->h_tree = ops::MuseTreeVerifyCtrl{};
         std::memset(plan->h_ctrl, 0, sizeof(aurex::GraphControl));
         if (!input_is_hidden) {
             plan->h_embed_rows = static_cast<bf16*>(alloc_host(16u * plan->embed_row_bytes));
@@ -1010,6 +1018,9 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
             l0_check(zeCommandListAppendMemoryCopy(
                          cl, plan.d_ctrl, plan.h_ctrl, sizeof(aurex::GraphControl), nullptr, 0, nullptr),
                      "L0Verify copy d_ctrl");
+            l0_check(zeCommandListAppendMemoryCopy(
+                         cl, plan.d_tree, plan.h_tree, sizeof(ops::MuseTreeVerifyCtrl), nullptr, 0, nullptr),
+                     "L0Verify copy d_tree");
             if (!input_is_hidden) {
                 l0_check(zeCommandListAppendMemoryCopy(
                              cl, normed_ptr, plan.h_embed_rows,
@@ -1096,7 +1107,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                             kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
                             kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
                             attn_gate_ptr, attn_out_ptr, plan.attn_partials, plan.d_ctrl,
-                            rows, nHeads, nKv, kvLayer.rows)) {
+                            rows, nHeads, nKv, kvLayer.rows, plan.d_tree)) {
                         throw std::runtime_error("append_muse_attention_verify_global_int8_d128_ctrl_l0 returned false");
                     }
                     l0_barrier(cl);
@@ -1108,14 +1119,14 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                         layer.k_norm_weight->data_as<bf16>(),
                         k_cache, v_cache, plan.d_ctrl,
                         rows, nHeads, nKv, kvLayer.rows, kvLayer.ring,
-                        cfg_.rms_norm_eps, layer.ropeTheta);
+                        cfg_.rms_norm_eps, layer.ropeTheta, plan.d_tree);
                     l0_barrier(cl);
                     if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
 
                     if (!ops::append_muse_attention_verify_gqa16_ctrl_l0(
                             actx, cl, q_ptr, k_cache, v_cache, attn_gate_ptr, attn_out_ptr,
                             plan.attn_partials, plan.d_ctrl,
-                            rows, nHeads, nKv, 128, kvLayer.rows, window, kvLayer.ring)) {
+                            rows, nHeads, nKv, 128, kvLayer.rows, window, kvLayer.ring, plan.d_tree)) {
                         throw std::runtime_error("append_muse_attention_verify_gqa16_ctrl_l0 returned false");
                     }
                     l0_barrier(cl);
@@ -1289,6 +1300,10 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
     active.last_used = ++plan.clock;
     plan.h_ctrl->step = start_pos;
     plan.h_ctrl->seq_len = start_pos + rows;
+    if (plan.h_tree) {
+        if (tree_ctrl && tree_ctrl->active) *plan.h_tree = *tree_ctrl;
+        else plan.h_tree->active = 0;
+    }
 
     bool drained_sycl = false;
     if (!input_is_hidden) {

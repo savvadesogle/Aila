@@ -2655,6 +2655,7 @@ struct MuseVerifyPrepareQkvD128CtrlKernel {
     bf16* k_cache;
     bf16* v_cache;
     const aurex::GraphControl* d_ctrl;
+    const MuseTreeVerifyCtrl* d_tree;
     int ring_rows;
     int is_ring;
     float eps;
@@ -2684,7 +2685,9 @@ struct MuseVerifyPrepareQkvD128CtrlKernel {
         const int slot = is_ring
             ? (((ring_rows & (ring_rows - 1)) == 0) ? (pos & (ring_rows - 1)) : (pos % ring_rows))
             : pos;
-        const float pos_val = static_cast<float>(pos);
+        const int rope_pos = (d_tree != nullptr && d_tree->active != 0u)
+            ? (d_ctrl->step + static_cast<int>(d_tree->depth[row])) : pos;
+        const float pos_val = static_cast<float>(rope_pos);
         const bool do_rope = (theta > 0.0f);
         const float log2_theta_over_64 = do_rope ? (sycl::log2(theta) * 0.015625f) : 0.0f;
 
@@ -2790,6 +2793,7 @@ struct MuseAttnVerifyGqa16Stage1CtrlKernel {
     float* partial_m;
     float* partial_l;
     const aurex::GraphControl* d_ctrl;
+    const MuseTreeVerifyCtrl* d_tree;
     int rows;
     int num_heads;
     int num_kv_heads;
@@ -2813,9 +2817,16 @@ struct MuseAttnVerifyGqa16Stage1CtrlKernel {
         const int head = kv_h * kHeadsPerKv + sg_id;
         const int d_base = lane * kDPerLane;
 
+        const int tree_on = (d_tree != nullptr && d_tree->active != 0u) ? 1 : 0;
+        const int d0 = tree_on ? static_cast<int>(d_tree->depth[q_base]) : q_base;
+        const int d1 = (tree_on && q_cnt > 1) ? static_cast<int>(d_tree->depth[q_base + 1]) : (q_base + 1);
+        const uint16_t anc0 = tree_on ? d_tree->anc_mask[q_base] : 0u;
+        const uint16_t anc1 = (tree_on && q_cnt > 1) ? d_tree->anc_mask[q_base + 1] : 0u;
         const int q_pos0 = start_pos + q_base;
         const int q_pos1 = q_pos0 + 1;
-        const int first_pos = (window > 0 && q_pos0 - window + 1 > 0) ? (q_pos0 - window + 1) : 0;
+        const int win_min0 = (window > 0 && start_pos + d0 - window + 1 > 0) ? (start_pos + d0 - window + 1) : 0;
+        const int win_min1 = (window > 0 && start_pos + d1 - window + 1 > 0) ? (start_pos + d1 - window + 1) : 0;
+        const int first_pos = (q_cnt > 1 && win_min1 < win_min0) ? win_min1 : win_min0;
         const int end_pos = start_pos + q_base + q_cnt;
         const int total_vis = end_pos - first_pos;
         const int chunk = (total_vis + kSplitK - 1) / kSplitK;
@@ -2857,12 +2868,15 @@ struct MuseAttnVerifyGqa16Stage1CtrlKernel {
             ? (Pow2Ring ? ((first_pos + t_beg) & mask) : ((first_pos + t_beg) % cache_rows))
             : (first_pos + t_beg);
 
-        const int win_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
         for (int t = t_beg; t < t_end; ++t) {
             const int k_pos = first_pos + t;
             const vec8 kv = *reinterpret_cast<const vec8*>(k_head + static_cast<size_t>(slot) * kHeadDim);
             const vec8 vv = *reinterpret_cast<const vec8*>(v_head + static_cast<size_t>(slot) * kHeadDim);
-            if (k_pos <= q_pos0) {
+            const bool vis0 = tree_on
+                ? ((k_pos < start_pos) ? (k_pos >= win_min0)
+                                       : (k_pos <= q_pos0 && ((anc0 >> (k_pos - start_pos)) & 1u) != 0u))
+                : (k_pos <= q_pos0 && k_pos >= win_min0);
+            if (vis0) {
                 float dot0 = 0.0f;
                 #pragma unroll
                 for (int e = 0; e < kDPerLane; ++e) dot0 = sycl::fma(static_cast<float>(q_bf0[e]), static_cast<float>(kv[e]), dot0);
@@ -2880,7 +2894,11 @@ struct MuseAttnVerifyGqa16Stage1CtrlKernel {
                     for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc0[e]);
                 }
             }
-            if (q_cnt > 1 && k_pos >= win_min1 && k_pos <= q_pos1) {
+            const bool vis1 = (q_cnt > 1) && (tree_on
+                ? ((k_pos < start_pos) ? (k_pos >= win_min1)
+                                       : (k_pos <= q_pos1 && ((anc1 >> (k_pos - start_pos)) & 1u) != 0u))
+                : (k_pos >= win_min1 && k_pos <= q_pos1));
+            if (vis1) {
                 float dot1 = 0.0f;
                 #pragma unroll
                 for (int e = 0; e < kDPerLane; ++e) dot1 = sycl::fma(static_cast<float>(q_bf1[e]), static_cast<float>(kv[e]), dot1);
@@ -3021,17 +3039,18 @@ void append_muse_verify_prepare_qkv_d128_ctrl_l0(
     bf16* k_cache, bf16* v_cache,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads_q, int num_kv_heads,
-    int ring_rows, bool is_ring, float eps, float theta) {
+    int ring_rows, bool is_ring, float eps, float theta,
+    const MuseTreeVerifyCtrl* d_tree) {
     const int is_ring_i = is_ring ? 1 : 0;
     if (false) {
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
             MuseVerifyPrepareQkvD128CtrlKernel{
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 1, 0, 0.0f, 0.0f, 0, 0});
     }
     ze_kernel_handle_t zk = get_or_load_l0_kernel<MuseVerifyPrepareQkvD128CtrlKernel>(
-        actx, "muse_verify_prep_qkv_d128_ctrl", 13);
+        actx, "muse_verify_prep_qkv_d128_ctrl", 14);
     l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkv_rows), &qkv_rows), "muse_vpqkv arg0");
     l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(q_out), &q_out), "muse_vpqkv arg1");
     l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(q_norm), &q_norm), "muse_vpqkv arg2");
@@ -3039,12 +3058,13 @@ void append_muse_verify_prepare_qkv_d128_ctrl_l0(
     l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_cache), &k_cache), "muse_vpqkv arg4");
     l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(v_cache), &v_cache), "muse_vpqkv arg5");
     l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "muse_vpqkv arg6");
-    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(ring_rows), &ring_rows), "muse_vpqkv arg7");
-    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(is_ring_i), &is_ring_i), "muse_vpqkv arg8");
-    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(eps), &eps), "muse_vpqkv arg9");
-    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(theta), &theta), "muse_vpqkv arg10");
-    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(num_heads_q), &num_heads_q), "muse_vpqkv arg11");
-    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_kv_heads), &num_kv_heads), "muse_vpqkv arg12");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_tree), &d_tree), "muse_vpqkv arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(ring_rows), &ring_rows), "muse_vpqkv arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(is_ring_i), &is_ring_i), "muse_vpqkv arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(eps), &eps), "muse_vpqkv arg10");
+    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(theta), &theta), "muse_vpqkv arg11");
+    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_heads_q), &num_heads_q), "muse_vpqkv arg12");
+    l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(num_kv_heads), &num_kv_heads), "muse_vpqkv arg13");
     l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "muse_vpqkv setGroupSize");
     ze_group_count_t d{static_cast<uint32_t>(rows * (num_heads_q + num_kv_heads)), 1, 1};
     l0_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "muse_vpqkv launch");
@@ -3056,14 +3076,15 @@ static void append_verify_attn_stage1_ctrl_impl(
     const bf16* q_ptr, const bf16* k_cache, const bf16* v_cache,
     float* partial_o, float* partial_m, float* partial_l,
     const aurex::GraphControl* d_ctrl,
-    int rows, int num_heads, int num_kv_heads, int cache_rows, int window, float scale_log2e) {
+    int rows, int num_heads, int num_kv_heads, int cache_rows, int window, float scale_log2e,
+    const MuseTreeVerifyCtrl* d_tree) {
     using K = MuseAttnVerifyGqa16Stage1CtrlKernel<Pow2Ring, IsRing>;
     if (false) {
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
-            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f});
+            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0.0f});
     }
-    ze_kernel_handle_t zk = get_or_load_l0_kernel<K>(actx, key, 13);
+    ze_kernel_handle_t zk = get_or_load_l0_kernel<K>(actx, key, 14);
     l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_ptr), &q_ptr), "muse_va1 arg0");
     l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_cache), &k_cache), "muse_va1 arg1");
     l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(v_cache), &v_cache), "muse_va1 arg2");
@@ -3071,12 +3092,13 @@ static void append_verify_attn_stage1_ctrl_impl(
     l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(partial_m), &partial_m), "muse_va1 arg4");
     l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(partial_l), &partial_l), "muse_va1 arg5");
     l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "muse_va1 arg6");
-    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(rows), &rows), "muse_va1 arg7");
-    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "muse_va1 arg8");
-    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "muse_va1 arg9");
-    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(cache_rows), &cache_rows), "muse_va1 arg10");
-    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(window), &window), "muse_va1 arg11");
-    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(scale_log2e), &scale_log2e), "muse_va1 arg12");
+    l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_tree), &d_tree), "muse_va1 arg7");
+    l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "muse_va1 arg8");
+    l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads), &num_heads), "muse_va1 arg9");
+    l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(num_kv_heads), &num_kv_heads), "muse_va1 arg10");
+    l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(cache_rows), &cache_rows), "muse_va1 arg11");
+    l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(window), &window), "muse_va1 arg12");
+    l0_check(zeKernelSetArgumentValue(zk, 13, sizeof(scale_log2e), &scale_log2e), "muse_va1 arg13");
     l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "muse_va1 setGroupSize");
     const uint32_t q_chunks = static_cast<uint32_t>((rows + 1) / 2);
     const uint32_t wgs1 = q_chunks * static_cast<uint32_t>(num_kv_heads) * static_cast<uint32_t>(kMuseAttnVerifySplitK);
@@ -3090,7 +3112,8 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
     const bf16* gate_ptr, bf16* out_ptr, float* partials,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads, int num_kv_heads, int head_dim,
-    int cache_rows, int window, bool is_ring) {
+    int cache_rows, int window, bool is_ring,
+    const MuseTreeVerifyCtrl* d_tree) {
     if (!q_ptr || !k_cache || !v_cache || !out_ptr || !partials || !d_ctrl) return false;
     if (rows < 2 || rows > 16 || head_dim != 128 || num_kv_heads <= 0) return false;
     if (num_heads != num_kv_heads * 16 || cache_rows <= 0) return false;
@@ -3110,22 +3133,22 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
         append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
             actx, cl, q_ptr, k_cache, v_cache,
             partial_o, partial_m, partial_l, d_ctrl,
-            rows, num_heads, num_kv_heads, cache_rows, window, is_ring, scale_log2e);
+            rows, num_heads, num_kv_heads, cache_rows, window, is_ring, scale_log2e, d_tree);
     if (!used_xmx) {
         if (is_ring) {
             if (pow2) {
                 append_verify_attn_stage1_ctrl_impl<true, true>(
                     actx, cl, "muse_va1_ring_pow2", q_ptr, k_cache, v_cache,
-                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e, d_tree);
             } else {
                 append_verify_attn_stage1_ctrl_impl<false, true>(
                     actx, cl, "muse_va1_ring_gen", q_ptr, k_cache, v_cache,
-                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+                    partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e, d_tree);
             }
         } else {
             append_verify_attn_stage1_ctrl_impl<false, false>(
                 actx, cl, "muse_va1_lin", q_ptr, k_cache, v_cache,
-                partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e);
+                partial_o, partial_m, partial_l, d_ctrl, rows, num_heads, num_kv_heads, cache_rows, window, scale_log2e, d_tree);
         }
     }
     l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "muse_va barrier");

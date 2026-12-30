@@ -257,6 +257,14 @@ bool prepare_qkv_d128_bf16(
     int rows, int start_pos, int num_heads_q, int num_kv_heads,
     int cache_rows, bool is_ring, float eps, float theta);
 
+// Stage 2K-B: Compact 56-byte per-step tree control block for c=1 L0VerifyPlan.
+struct MuseTreeVerifyCtrl {
+    uint32_t active = 0;
+    uint32_t pad = 0;
+    int8_t depth[16]{};
+    uint16_t anc_mask[16]{};
+};
+
 // Fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store.
 // Reads interleaved [rows, (nQ + 2*nKv) * 128] qkv_rows, writes contiguous [rows, nQ * 128] q_out,
 // and writes K/V directly to k_cache/v_cache slots starting at d_ctrl->step.
@@ -267,7 +275,8 @@ void append_muse_verify_prepare_qkv_d128_ctrl_l0(
     bf16* k_cache, bf16* v_cache,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads_q, int num_kv_heads,
-    int ring_rows, bool is_ring, float eps, float theta);
+    int ring_rows, bool is_ring, float eps, float theta,
+    const MuseTreeVerifyCtrl* d_tree = nullptr);
 
 // L0 command-list version of attention_verify_gqa16_bf16 reading start_pos from d_ctrl->step.
 bool append_muse_attention_verify_gqa16_ctrl_l0(
@@ -276,7 +285,8 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
     const bf16* gate_ptr, bf16* out_ptr, float* partials,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads, int num_kv_heads, int head_dim,
-    int cache_rows, int window, bool is_ring);
+    int cache_rows, int window, bool is_ring,
+    const MuseTreeVerifyCtrl* d_tree = nullptr);
 
 // C13-1: XMX dpas<8,8> BF16 SplitK=16 4-row Stage-1 kernel for sliding/full verify attention.
 // Writes partial_o/m/l in exact MuseAttnVerifyGqa16Stage2Kernel layout.
@@ -286,7 +296,8 @@ bool append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
     float* partial_o, float* partial_m, float* partial_l,
     const aurex::GraphControl* d_ctrl,
     int rows, int num_heads, int num_kv_heads,
-    int cache_rows, int window, bool is_ring, float scale_log2e);
+    int cache_rows, int window, bool is_ring, float scale_log2e,
+    const MuseTreeVerifyCtrl* d_tree = nullptr);
 
 // L0 command-list DFlash-2 tap scatter: [rows, H] -> [rows, num_taps * H] at tap_idx.
 void append_muse_dflash2_scatter_tap_bf16_l0(
