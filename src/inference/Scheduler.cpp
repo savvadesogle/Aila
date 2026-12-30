@@ -471,6 +471,47 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 return false;
             };
 
+            // Stage 2B (opt-in AILA_MUSE_VERIFY_BATCH=1): batch c=2..4 DFlash-2 verify
+            // passes (M = 16*c) through oneDNN 3.13.2 so target weights are read 1x per round.
+            if (anchorReq->SupportsPipelineSpecBatchVerify()) {
+                for (;;) {
+                    std::vector<size_t> batchIdx;
+                    std::vector<std::shared_ptr<RequestState>> batchReqs;
+                    std::vector<size_t> batchSlots;
+                    std::vector<bool> batchDraftNext;
+                    std::deque<size_t> kept;
+                    while (!readyQueue.empty()) {
+                        const size_t idx = readyQueue.front();
+                        readyQueue.pop_front();
+                        if (!entrySpecCanContinue(allEntries[idx])) continue;
+                        if (batchIdx.size() < 4) {
+                            const size_t avail = freeOutputSlots(allEntries[idx]);
+                            batchIdx.push_back(idx);
+                            batchReqs.push_back(allReqs[idx]);
+                            batchSlots.push_back(avail);
+                            batchDraftNext.push_back((avail >= 4) && !hasExternalWork());
+                        } else {
+                            kept.push_back(idx);
+                        }
+                    }
+                    readyQueue = std::move(kept);
+                    if (batchIdx.size() < 2) {
+                        for (size_t idx : batchIdx) readyQueue.push_front(idx);
+                        break;
+                    }
+                    const auto allSteps = RequestState::StepPipelineSpecBatchVerify(
+                        anchorReq, pool.get(), batchReqs, batchSlots, batchDraftNext, 0u);
+                    for (size_t b = 0; b < batchIdx.size(); ++b) {
+                        const bool finished = publishBeatSteps(batchIdx[b], allSteps[b]);
+                        if (!finished && entrySpecCanContinue(allEntries[batchIdx[b]])) {
+                            readyQueue.push_back(batchIdx[b]);
+                        }
+                    }
+                    if (hasExternalWork()) break;
+                }
+                return completedMask;
+            }
+
             // Prelude (Beat 0): GPU 0 runs Stage 0 of session 0 while GPU 1 drafts sessions 1..c-1 in parallel!
             std::array<RequestState::SpecPingPongInflightState, 2> states{};
             const size_t idx0 = readyQueue.front();

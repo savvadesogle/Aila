@@ -3983,6 +3983,401 @@ Tensor& MuseGlimmerBnb4Backend::ForwardVerifyStageTail(
     return tail.backend->verifyLogitsView_;
 }
 
+bool MuseGlimmerBnb4Backend::SupportsVerifyBatch() const noexcept {
+    static const bool s_vb_en = aila::env::read_flag("AILA_MUSE_VERIFY_BATCH", false);
+    return s_vb_en && SupportsPipelinePingPong() && is_int4sym_ && embed_host_.valid() &&
+           cfg_.head_dim == 128 && cfg_.num_attention_heads == 16 * cfg_.num_key_value_heads;
+}
+
+void MuseGlimmerBnb4Backend::run_verify_batch_stage(
+    Context& ctx, const std::vector<Session*>& sessions, const std::vector<int>& counts,
+    const int* host_token_ids, bool input_is_hidden, bool emit_logits) {
+    const int c = static_cast<int>(sessions.size());
+    if (c < 2 || c > 4 || static_cast<int>(counts.size()) != c) {
+        throw std::invalid_argument("MuseGlimmer verify batch: sessions/counts size must be in 2..4");
+    }
+    int total_rows = 0;
+    std::array<int, 4> positions{};
+    for (int s = 0; s < c; ++s) {
+        ValidateSession(*sessions[static_cast<size_t>(s)]);
+        const int cnt = counts[static_cast<size_t>(s)];
+        if (cnt < 2 || cnt > 16) {
+            throw std::invalid_argument("MuseGlimmer verify batch: each count must be in 2..16");
+        }
+        const int start_pos = sessions[static_cast<size_t>(s)]->CurrentLength();
+        if (cnt > sessions[static_cast<size_t>(s)]->Capacity() - start_pos) {
+            throw std::invalid_argument("MuseGlimmer verify batch: context window exceeded");
+        }
+        positions[static_cast<size_t>(s)] = start_pos;
+        total_rows += cnt;
+    }
+    if (total_rows > 64) {
+        throw std::invalid_argument("MuseGlimmer verify batch: total rows exceeds 64");
+    }
+    const bool dflash_capture = dflash2_capture_.aux_hidden_concat_dev &&
+                                dflash2_capture_.capture_layer_indices;
+    if (dflash_capture && dflash2_capture_.aux_row_offset + total_rows > dflash2_capture_.aux_max_rows) {
+        throw std::invalid_argument("MuseGlimmer verify batch: DFlash2 aux buffer too small");
+    }
+    if (emit_logits && !final_norm_weight_) {
+        throw std::logic_error("MuseGlimmer verify batch: missing final norm");
+    }
+
+    ensure_runtime_buffers(ctx, total_rows, total_rows);
+    mark_sycl_dirty();
+
+    const int H = hidden_size_;
+    const int V = cfg_.vocab_size;
+    const int FF = ff_dim_;
+    const int headDim = cfg_.head_dim;
+    const int nHeads = cfg_.num_attention_heads;
+    const int nKv = cfg_.num_key_value_heads;
+
+    if (!input_is_hidden) {
+        if (!host_token_ids || !embed_host_.valid()) {
+            throw std::invalid_argument("MuseGlimmer verify batch: host_token_ids and host embed required");
+        }
+        const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+        const int64_t vocab_rows = embed_host_.shape[0];
+        bf16* dst_base = buf_.normed.data_as<bf16>();
+        for (int off = 0; off < total_rows; off += embed_host_cap_) {
+            if (embed_h2d_event_ != sycl::event{}) embed_h2d_event_.wait();
+            const int chunk = std::min(embed_host_cap_, total_rows - off);
+            for (int t = 0; t < chunk; ++t) {
+                const int id = host_token_ids[off + t];
+                if (id < 0 || id >= vocab_rows) {
+                    throw std::runtime_error("MuseGlimmer verify batch: token id outside vocab");
+                }
+                std::memcpy(embed_host_rows_ + static_cast<size_t>(t) * row_bytes,
+                            embed_host_.ptr + static_cast<size_t>(id) * row_bytes,
+                            row_bytes);
+            }
+            embed_h2d_event_ = ctx.memcpy_h2d_async(
+                dst_base + static_cast<size_t>(off) * static_cast<size_t>(H),
+                embed_host_rows_, static_cast<size_t>(chunk) * row_bytes);
+        }
+        ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, total_rows, H);
+    }
+
+    auto forward_proj_vb = [&](MuseGlimmerLayer::Int4SymProj& p,
+                               Tensor& in, Tensor& out,
+                               int forced_mode, bool reuse_q_src = false) {
+        if (!aila::muse::try_onednn_int4sym_verify_batch(
+                ctx, in, p.packed, p.scales, out,
+                total_rows, p.out_features, p.in_features, p.group_size,
+                p.s4_ba, forced_mode, reuse_q_src)) {
+            const auto w_v = aurex::TensorView::make_2d(
+                p.packed.data(), p.out_features, p.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                p.scales.data(), p.out_features, p.in_features / p.group_size,
+                p.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = aurex::TensorView::make_2d(in.data(), total_rows, p.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), total_rows, p.out_features, aurex::DType::BF16);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, p.group_size, p.s4_ba);
+        }
+    };
+
+    static const bool s_fused_norm = aila::env::read_flag("AILA_MUSE_FUSED_NORM", true);
+    static const bool s_vb_fused_swiglu = aila::env::read_flag("AILA_MUSE_VB_FUSED_SWIGLU", true);
+    static const bool s_fused_prep = aila::env::read_flag("AILA_MUSE_FUSED_PREFILL_PREP", true);
+    static const bool s_vb_lprof = aila::env::read_flag("AILA_MUSE_VB_LAYER_PROF", false);
+    using VbClk = std::chrono::steady_clock;
+    auto vb_ms = [](VbClk::time_point a, VbClk::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    double lp[9]{}; // 0:norm 1:qkv 2:gate 3:attn 4:o_proj 5:mlp_gu 6:mlp_down 7:tap 8:lm_head
+    VbClk::time_point lt0{}, lt1{};
+    auto lp_mark = [&](int slot_idx) {
+        if (!s_vb_lprof) return;
+        ctx.synchronize();
+        lt1 = VbClk::now();
+        if (slot_idx >= 0) lp[slot_idx] += vb_ms(lt0, lt1);
+        lt0 = lt1;
+    };
+
+    if (verify_attn_partials_rows_ < 16) {
+        const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+        verify_attn_partials_ = Tensor::allocate(
+            ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
+        verify_attn_partials_rows_ = 16;
+    }
+
+    const int l_begin = stage_layer_begin();
+    const int l_end = stage_layer_end();
+    if (s_vb_lprof) { ctx.synchronize(); lt0 = VbClk::now(); }
+    for (int layerIndex = l_begin; layerIndex < l_end; ++layerIndex) {
+        auto& layer = layers_[static_cast<std::size_t>(layerIndex)];
+        const bool can_fused_norm = s_fused_norm &&
+                                    layer.post_attn_ln_weight && layer.pre_ff_ln_weight &&
+                                    layer.post_ff_ln_weight;
+        const bool skip_in = can_fused_norm && (layerIndex > l_begin);
+        if (!skip_in) {
+            ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
+                          buf_.normed, total_rows, H);
+        }
+        lp_mark(0);
+
+        // 1. QKV + attn_gate (oneDNN mode 1, reusing dynamic INT8 activation quant).
+        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, /*forced_mode=*/1, /*reuse=*/false);
+        lp_mark(1);
+        forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*forced_mode=*/1, /*reuse=*/true);
+        lp_mark(2);
+
+        // 2. Per-session QK-norm + RoPE + KV write + verify GQA-16 attention.
+        const int cacheIndex = layerIndex - l_begin;
+        int row_off = 0;
+        for (int s = 0; s < c; ++s) {
+            const int cnt = counts[static_cast<size_t>(s)];
+            const int start_pos = positions[static_cast<size_t>(s)];
+            auto& sess = *sessions[static_cast<size_t>(s)];
+            Session::KvLayer& kvLayer = sess.kv(static_cast<std::size_t>(cacheIndex));
+            Tensor& k_cache = kvLayer.k;
+            Tensor& v_cache = kvLayer.v;
+            const int cacheCapacity = kvLayer.rows;
+            const bool ringLayer = kvLayer.ring;
+            const int window = kvLayer.window;
+
+            bf16* qkv_p = buf_.qkv.data_as<bf16>() + static_cast<size_t>(row_off) * fused_qkv_dim_;
+            bf16* q_p = buf_.q.data_as<bf16>() + static_cast<size_t>(row_off) * q_dim_;
+            bf16* k_p = buf_.k.data_as<bf16>() + static_cast<size_t>(row_off) * kv_dim_;
+            bf16* v_p = buf_.v.data_as<bf16>() + static_cast<size_t>(row_off) * kv_dim_;
+            bf16* gate_p = buf_.attn_gate.data_as<bf16>() + static_cast<size_t>(row_off) * q_dim_;
+            bf16* out_p = buf_.attn_out.data_as<bf16>() + static_cast<size_t>(row_off) * q_dim_;
+
+            Tensor qkv_s = Tensor::view(ctx, qkv_p, {cnt, static_cast<int64_t>(fused_qkv_dim_)});
+            Tensor q_s = Tensor::view(ctx, q_p, {cnt, static_cast<int64_t>(q_dim_)});
+            Tensor k_s = Tensor::view(ctx, k_p, {cnt, static_cast<int64_t>(kv_dim_)});
+            Tensor v_s = Tensor::view(ctx, v_p, {cnt, static_cast<int64_t>(kv_dim_)});
+
+            const bool can_direct_kv = s_fused_prep && !kvLayer.int8_kv &&
+                ((!ringLayer && start_pos + cnt <= cacheCapacity) ||
+                 (ringLayer && cnt <= cacheCapacity && (window <= 0 || cnt <= window)));
+            bool kv_stored = false;
+            if (can_direct_kv) {
+                kv_stored = ops::prepare_qkv_d128_bf16(
+                    ctx.queue(), qkv_p, q_p,
+                    layer.q_norm_weight->data_as<bf16>(), layer.k_norm_weight->data_as<bf16>(),
+                    k_cache.data_as<bf16>(), v_cache.data_as<bf16>(),
+                    cnt, start_pos, nHeads, nKv, cacheCapacity, ringLayer,
+                    cfg_.rms_norm_eps, layer.ropeTheta);
+            }
+            if (!kv_stored) {
+                ops::split_qkv(ctx, qkv_s, q_s, k_s, v_s, cnt, q_dim_, kv_dim_);
+                ops::head_rms_norm(ctx, q_s, *layer.q_norm_weight, cfg_.rms_norm_eps, cnt, nHeads, headDim);
+                ops::head_rms_norm(ctx, k_s, *layer.k_norm_weight, cfg_.rms_norm_eps, cnt, nKv, headDim);
+                ops::apply_rope_partial(ctx, q_s, k_s, cnt, start_pos, nHeads, nKv,
+                                        headDim, headDim, layer.ropeTheta, /*interleaved=*/false);
+            }
+
+            if (ringLayer) {
+                if (!kv_stored) {
+                    ring_store_rows(ctx, k_s, k_cache, cnt, start_pos, nKv, headDim, cacheCapacity);
+                    ring_store_rows(ctx, v_s, v_cache, cnt, start_pos, nKv, headDim, cacheCapacity);
+                }
+                ops::attention_verify_gqa16_bf16(
+                    ctx.queue(), q_p, k_cache.data_as<bf16>(), v_cache.data_as<bf16>(),
+                    gate_p, out_p, verify_attn_partials_.data_as<float>(),
+                    cnt, start_pos, nHeads, nKv, headDim, cacheCapacity, window, /*is_ring=*/true);
+            } else if (kvLayer.int8_kv) {
+                ops::store_global_kv_int8_d128(
+                    ctx.queue(), k_p, v_p,
+                    k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                    kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                    cnt, start_pos, nKv, cacheCapacity);
+                if (!ops::attention_verify_global_int8_d128(
+                        ctx.queue(), q_p,
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        gate_p, out_p, verify_attn_partials_.data_as<float>(),
+                        cnt, start_pos, nHeads, nKv, cacheCapacity)) {
+                    throw std::runtime_error("MuseGlimmer verify batch: attention_verify_global_int8_d128 failed");
+                }
+            } else {
+                if (!kv_stored) {
+                    ops::copy_to_cache(ctx, k_s, k_cache, cnt, start_pos, nKv, headDim, cacheCapacity);
+                    ops::copy_to_cache(ctx, v_s, v_cache, cnt, start_pos, nKv, headDim, cacheCapacity);
+                }
+                ops::attention_verify_gqa16_bf16(
+                    ctx.queue(), q_p, k_cache.data_as<bf16>(), v_cache.data_as<bf16>(),
+                    gate_p, out_p, verify_attn_partials_.data_as<float>(),
+                    cnt, start_pos, nHeads, nKv, headDim, cacheCapacity,
+                    layer.sliding ? cfg_.sliding_window : 0, /*is_ring=*/false);
+            }
+            row_off += cnt;
+        }
+        lp_mark(3);
+
+        // 3. o_proj + fused post_attn_norm / pre_ff_norm.
+        forward_proj_vb(layer.int4_o_proj, buf_.attn_out, buf_.proj_out, /*forced_mode=*/1);
+        lp_mark(4);
+        if (!can_fused_norm ||
+            !ops::post_norm_residual_and_rmsnorm_rows_bf16(
+                ctx.queue(),
+                buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                layer.post_attn_ln_weight->data_as<bf16>(),
+                layer.pre_ff_ln_weight->data_as<bf16>(),
+                buf_.normed.data_as<bf16>(),
+                total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+            ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
+                                    cfg_.post_norm_eps, buf_.norm_scratch, total_rows, H);
+            ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
+                          buf_.normed, total_rows, H);
+        }
+        lp_mark(0);
+
+        // 4. mlp_gu (oneDNN mode 0: bf16 x s4 — faster and higher precision than mode 1!)
+        forward_proj_vb(layer.int4_gate_up_proj, buf_.normed, buf_.gate_up, /*forced_mode=*/0);
+        lp_mark(5);
+
+        // 5. SwiGLU + mlp_down (fused split+silu+quant+s8xs4 mode 1 when enabled).
+        bool down_done = false;
+        if (s_vb_fused_swiglu) {
+            down_done = aila::muse::try_onednn_int4sym_swiglu_down_prefill(
+                ctx, buf_.gate_up,
+                layer.int4_down_proj.packed, layer.int4_down_proj.scales,
+                buf_.proj_out, total_rows, H, FF,
+                layer.int4_down_proj.group_size, layer.int4_down_proj.s4_ba,
+                /*allow_small_m=*/true);
+        }
+        if (!down_done) {
+            ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, total_rows, FF);
+            ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, total_rows * FF);
+            forward_proj_vb(layer.int4_down_proj, buf_.gate, buf_.proj_out, /*forced_mode=*/1);
+        }
+        lp_mark(6);
+
+        // 6. post_ff_norm + residual (+ fused next input_ln_weight).
+        const bool has_next = (layerIndex + 1 < l_end);
+        const Tensor* next_in_ln =
+            (can_fused_norm && has_next) ? layers_[static_cast<size_t>(layerIndex + 1)].input_ln_weight : nullptr;
+        const bool fused_post_ff =
+            can_fused_norm &&
+            (next_in_ln
+                 ? ops::post_norm_residual_and_rmsnorm_rows_bf16(
+                       ctx.queue(),
+                       buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                       layer.post_ff_ln_weight->data_as<bf16>(),
+                       next_in_ln->data_as<bf16>(),
+                       buf_.normed.data_as<bf16>(),
+                       total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)
+                 : ops::post_norm_residual_rows_bf16(
+                       ctx.queue(),
+                       buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                       layer.post_ff_ln_weight->data_as<bf16>(),
+                       total_rows, H, cfg_.post_norm_eps));
+        if (!fused_post_ff) {
+            ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
+                                    cfg_.post_norm_eps, buf_.norm_scratch, total_rows, H);
+        }
+        lp_mark(0);
+
+        // 7. DFlash-2 aux tap capture over all total_rows.
+        if (dflash_capture) {
+            const auto& caps = *dflash2_capture_.capture_layer_indices;
+            for (int tap = 0; tap < static_cast<int>(caps.size()); ++tap) {
+                if (caps[static_cast<size_t>(tap)] == layerIndex + 1) {
+                    bf16* tap_dst = dflash2_capture_.aux_hidden_concat_dev +
+                        static_cast<size_t>(dflash2_capture_.aux_row_offset) *
+                            static_cast<size_t>(caps.size()) * static_cast<size_t>(H);
+                    ops::dflash2_scatter_tap_bf16(
+                        ctx, buf_.hidden.data_as<bf16>(), tap_dst,
+                        total_rows, H, static_cast<int>(caps.size()), tap);
+                    break;
+                }
+            }
+        }
+        lp_mark(7);
+    }
+
+    if (emit_logits) {
+        ops::rms_norm(ctx, buf_.hidden, *final_norm_weight_, cfg_.rms_norm_eps,
+                      buf_.normed, total_rows, H);
+        lp_mark(0);
+        ensure_verify_logits(ctx, total_rows);
+        Tensor all_logits = Tensor::view(
+            ctx, verify_logits_bf16_.data_as<bf16>(),
+            {total_rows, static_cast<int64_t>(V)});
+        run_lm_head(ctx, buf_.normed, all_logits, total_rows);
+        apply_logits_epilogue_tensors(ctx, verify_logits_bf16_, verify_logits_f32_, total_rows);
+        lp_mark(8);
+    }
+    if (s_vb_lprof) {
+        static int s_lpn = 0;
+        ++s_lpn;
+        if (s_lpn == 4 || s_lpn % 20 == 0) {
+            const double tot = lp[0]+lp[1]+lp[2]+lp[3]+lp[4]+lp[5]+lp[6]+lp[7]+lp[8];
+            AILA_LOG_INFO("[VB LayerProf] stage=[%d,%d) c=%d M=%d norm=%.2f qkv=%.2f gate=%.2f attn=%.2f o=%.2f gu=%.2f dn=%.2f tap=%.2f head=%.2f sum=%.2f ms",
+                          l_begin, l_end, c, total_rows,
+                          lp[0], lp[1], lp[2], lp[3], lp[4], lp[5], lp[6], lp[7], lp[8], tot);
+        }
+    }
+}
+
+void MuseGlimmerBnb4Backend::ForwardVerifyBatchStage0(
+    Context& ctx, const std::vector<Session*>& sessions, const std::vector<int>& counts,
+    const int* hostTokenIds, uint32_t slot,
+    const void* auxSrcDev, size_t auxBytes) {
+    if (!SupportsVerifyBatch()) {
+        throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStage0: verify batch not enabled");
+    }
+    int total_rows = 0;
+    for (int cnt : counts) total_rows += cnt;
+    for (auto* sess : sessions) {
+        if (sess->peer_sessions_.size() != pp_peers_.size()) {
+            throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStage0: peer session mismatch");
+        }
+    }
+    run_verify_batch_stage(ctx, sessions, counts, hostTokenIds,
+                           /*input_is_hidden=*/false, /*emit_logits=*/false);
+    const std::size_t hidden_bytes = StageHiddenBytes(total_rows);
+    aila::multigpu::TransferMeta meta{};
+    meta.rows = total_rows;
+    meta.start_pos = 0;
+    meta.hidden_bytes = hidden_bytes;
+    meta.aux_bytes = auxBytes;
+    meta.sequence_id = 0;
+    mark_sycl_dirty();
+    pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
+                        auxSrcDev, auxBytes, meta);
+    for (size_t s = 0; s < sessions.size(); ++s) {
+        sessions[s]->advance(counts[s]);
+    }
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardVerifyBatchStageTail(
+    const std::vector<Session*>& sessions, const std::vector<int>& counts,
+    uint32_t slot, void* auxDstDev, size_t auxDstCap) {
+    if (!SupportsVerifyBatch()) {
+        throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStageTail: verify batch not enabled");
+    }
+    auto& tail = pp_peers_.back();
+    std::vector<Session*> peer_sessions;
+    peer_sessions.reserve(sessions.size());
+    int total_rows = 0;
+    for (size_t s = 0; s < sessions.size(); ++s) {
+        if (sessions[s]->peer_sessions_.empty() || !sessions[s]->peer_sessions_.back()) {
+            throw std::runtime_error("MuseGlimmer ForwardVerifyBatchStageTail: missing peer session");
+        }
+        peer_sessions.push_back(sessions[s]->peer_sessions_.back().get());
+        total_rows += counts[s];
+    }
+    const std::size_t hidden_bytes = StageHiddenBytes(total_rows);
+    tail.backend->ensure_runtime_buffers(*tail.ctx, total_rows, total_rows);
+    tail.backend->ensure_verify_logits(*tail.ctx, total_rows);
+    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHiddenData(),
+                              hidden_bytes, auxDstDev, auxDstCap);
+    tail.backend->mark_sycl_dirty();
+    tail.backend->run_verify_batch_stage(*tail.ctx, peer_sessions, counts, nullptr,
+                                         /*input_is_hidden=*/true, /*emit_logits=*/true);
+    for (size_t s = 0; s < peer_sessions.size(); ++s) {
+        peer_sessions[s]->advance(counts[s]);
+    }
+    tail.backend->verifyLogitsView_ = Tensor::view(
+        *tail.ctx, tail.backend->verify_logits_bf16_.data_as<bf16>(),
+        {total_rows, static_cast<int64_t>(cfg_.vocab_size)});
+    return tail.backend->verifyLogitsView_;
+}
+
 int MuseGlimmerBnb4Backend::TruncateLocalStage(Session& session, int newLength) {
     validate_truncate(session, newLength);
     truncate_local(session, newLength);

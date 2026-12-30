@@ -1487,6 +1487,136 @@ public:
         }
     }
 
+    bool SupportsPipelineSpecBatchVerify() const noexcept override {
+        if constexpr (std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            return ModelBackend().SupportsVerifyBatch() && model->dflash2 != nullptr;
+        } else {
+            return false;
+        }
+    }
+
+    std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& inputs,
+        uint32_t slot) override {
+        if constexpr (!std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {
+            (void)poolHandle; (void)inputs; (void)slot;
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec batch verify");
+        } else {
+            auto* pool = static_cast<SpecPingPongPool*>(poolHandle);
+            if (!pool || pool->model.get() != model.get() || !pool->isDFlash2 || !model->dflash2) {
+                throw Error(ErrorCode::InvalidArgument, "Invalid Muse PP spec batch verify pool handle");
+            }
+            const size_t c = inputs.size();
+            if (c < 2 || c > 4) {
+                throw Error(ErrorCode::InvalidArgument, "Muse PP spec batch verify size must be in 2..4");
+            }
+            aila::ScopedLogDeferral deferLogs;
+            auto& device = *model->device;
+            DeviceState::StepLock lock(device);
+            device.CheckUsable();
+
+            auto buildDfSample = [&](const SamplingInput* sampling, aila::DFlash2DraftSamplingParams& out)
+                -> const aila::DFlash2DraftSamplingParams* {
+                if (!sampling) return nullptr;
+                const bool hasSample = sampling->config.do_sample;
+                const bool canSample = hasSample &&
+                    !sampling->config.has_penalties() &&
+                    !sampling->forceHost &&
+                    ops::can_use_device_sampling(VocabSize(), sampling->config);
+                out = aila::DFlash2DraftSamplingParams{};
+                out.do_sample = canSample;
+                out.inv_temperature = canSample ? (1.0f / std::max(sampling->config.temperature, 1e-6f)) : 1.0f;
+                out.top_k = canSample ? sampling->config.top_k : 0;
+                out.top_p = canSample ? std::clamp(sampling->config.top_p, 1e-6f, 1.0f) : 1.0f;
+                out.banned_tokens = (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty())
+                    ? sampling->bannedTokenIds : nullptr;
+                out.rng = canSample ? &sampling->rng : nullptr;
+                return (out.do_sample || out.banned_tokens) ? &out : nullptr;
+            };
+
+            try {
+                // Ensure zero stale deferred rollbacks before running synchronous batch verify.
+                pool->FlushAllStage0Rollbacks();
+                auto& df = *model->dflash2;
+                const int cap = model->options.maxSequenceLength;
+                const int B = df.Config().block_size;
+
+                std::vector<aila::DFlash2SpecSessionCtx*> ctxs(c, nullptr);
+                std::vector<int> chunks(c, 0);
+                std::vector<int> maxEmits(c, 0);
+                std::vector<std::function<bool(int32_t)>> isEosFns(c);
+                std::vector<aila::DFlash2DraftSamplingParams> sampBuf(c), nextSampBuf(c);
+                std::vector<const aila::DFlash2DraftSamplingParams*> sampPtrs(c, nullptr), nextSampPtrs(c, nullptr);
+                std::vector<bool> draftNextFlags(c, false);
+
+                for (size_t s = 0; s < c; ++s) {
+                    auto* m = dynamic_cast<ModelSessionBackend*>(inputs[s].backend);
+                    if (!m || m->model.get() != model.get()) {
+                        throw Error(ErrorCode::InvalidArgument, "Muse PP spec batch verify session mismatch");
+                    }
+                    auto& sctx = pool->dfCtxs[m];
+                    sampPtrs[s] = buildDfSample(inputs[s].sampling, sampBuf[s]);
+                    nextSampPtrs[s] = buildDfSample(inputs[s].nextSampling, nextSampBuf[s]);
+                    if (!sctx.has_draft) {
+                        df.DraftMuseSpecPingPong(
+                            ModelBackend(), *m->cache, *m->dflash2State,
+                            inputs[s].pendingToken, sampPtrs[s], sctx);
+                    }
+                    const int curLen = m->cache->CurrentLength();
+                    const int ch = std::min(B, std::max(0, cap - curLen));
+                    if (ch < 2) {
+                        throw Error(ErrorCode::InvalidArgument, "Muse PP spec batch verify context window full");
+                    }
+                    ctxs[s] = &sctx;
+                    chunks[s] = ch;
+                    maxEmits[s] = std::min(inputs[s].maxEmitTokens, std::min(B, std::max(0, cap - curLen)));
+                    auto acceptCb = inputs[s].acceptToken;
+                    isEosFns[s] = [acceptCb](int32_t tok) {
+                        return acceptCb ? !acceptCb(static_cast<int>(tok)) : false;
+                    };
+                    draftNextFlags[s] = inputs[s].draftNextIfContinuing;
+                }
+
+                const auto steps = df.RunMuseVerifyBatchRound(
+                    device.context, ModelBackend(), ctxs, chunks, maxEmits,
+                    isEosFns, sampPtrs, draftNextFlags, nextSampPtrs, slot);
+
+                std::vector<std::optional<DecodeWindowResult>> out(c);
+                for (size_t s = 0; s < c; ++s) {
+                    auto* m = static_cast<ModelSessionBackend*>(inputs[s].backend);
+                    const auto& step = steps[s];
+                    if (!step.emitted_tokens.empty()) {
+                        const int em = static_cast<int>(step.emitted_tokens.size());
+                        DecodeWindowResult r{};
+                        r.tokenId = step.emitted_tokens[0];
+                        if (em >= 2) {
+                            r.bonusTokenId = step.emitted_tokens[1];
+                            r.firstTokenCached = true;
+                            r.extraBonusCount = em - 2;
+                            for (int i = 0; i < r.extraBonusCount; ++i) {
+                                r.extraBonusTokenIds[static_cast<size_t>(i)] =
+                                    step.emitted_tokens[static_cast<size_t>(2 + i)];
+                            }
+                        }
+                        r.consumedInputs = em;
+                        r.cacheLength = m->cache->PipelineTailLength();
+                        out[s] = r;
+                    }
+                }
+                return out;
+            } catch (const Error&) {
+                throw;
+            } catch (const std::exception& error) {
+                device.RecordFaultNoThrow(error.what()); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            } catch (...) {
+                device.RecordFaultNoThrow("Unknown Muse PP spec batch verify failure"); device.DrainNoThrow();
+                throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+            }
+        }
+    }
+
     bool IsSpecWindowValid() const noexcept override {
         if constexpr (!std::is_same_v<Backend, Qwen4ExpBnb4Backend> &&
                       !std::is_same_v<Backend, MuseGlimmerBnb4Backend>) {

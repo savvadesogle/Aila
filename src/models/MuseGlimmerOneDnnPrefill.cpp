@@ -867,6 +867,121 @@ bool try_onednn_int4sym_prefill(
     return true;
 }
 
+bool try_onednn_int4sym_verify_batch(
+    Context& ctx,
+    const Tensor& in_bf16,
+    const Tensor& w_packed_aurex,
+    const Tensor& scales_bf16,
+    Tensor& out_bf16,
+    int rows,
+    int out_features,
+    int in_features,
+    int group_size,
+    bool w_is_s4_ba,
+    int forced_mode,
+    bool reuse_quantized_src) {
+    if (!onednn_int4sym_prefill_enabled()) return false;
+    if (rows < 16 || rows > 128 || group_size != 64) return false;
+    if ((in_features % 64) != 0 || (out_features % 16) != 0) return false;
+    if (in_bf16.dtype() != aila::DType::bf16 || out_bf16.dtype() != aila::DType::bf16) return false;
+    if (scales_bf16.dtype() != aila::DType::bf16) return false;
+
+    const int M = rows;
+    const int N = out_features;
+    const int K = in_features;
+    const int G = K / group_size;
+    const size_t w_bytes = static_cast<size_t>(N) * static_cast<size_t>(K / 2);
+    const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
+    if ((w_bytes & 3u) != 0) return false;
+
+    int mode = (forced_mode == 1) ? 1 : 0;
+    if (mode != 0 && (reinterpret_cast<std::uintptr_t>(in_bf16.data()) & 15u) != 0) {
+        mode = 0;
+    }
+    const size_t s8_bytes = (mode != 0) ? (static_cast<size_t>(M) * static_cast<size_t>(K)) : 0u;
+    const size_t ss_elems = (mode == 1) ? static_cast<size_t>(M) : 0u;
+
+    auto& st = get_state(ctx);
+    std::lock_guard<std::mutex> slk(st.mu);
+    auto& entry = st.get_matmul(M, N, K, group_size, mode);
+    st.ensure_scratch(w_is_s4_ba ? 0u : w_bytes, mode == 0 ? s_elems : 0u, entry.sp_bytes, s8_bytes, ss_elems);
+    auto& q = ctx.queue();
+
+    void* wei_ptr = const_cast<void*>(w_packed_aurex.data());
+    if (!w_is_s4_ba) {
+        wei_ptr = st.w_s4_scratch;
+        const auto w_addr = reinterpret_cast<std::uintptr_t>(w_packed_aurex.data());
+        if ((w_bytes & 15u) == 0 && (w_addr & 15u) == 0) {
+            const size_t n_u4 = w_bytes >> 4;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u4 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Vec4Kernel{
+                               reinterpret_cast<const sycl::uint4*>(w_packed_aurex.data()),
+                               reinterpret_cast<sycl::uint4*>(st.w_s4_scratch),
+                               n_u4});
+        } else {
+            const size_t n_u32 = w_bytes >> 2;
+            const size_t wg1 = 256;
+            const size_t g1 = ((n_u32 + wg1 - 1) / wg1) * wg1;
+            q.parallel_for(sycl::nd_range<1>(g1, wg1),
+                           RepackAurexToOneDnnS4Kernel{
+                               reinterpret_cast<const uint32_t*>(w_packed_aurex.data()),
+                               reinterpret_cast<uint32_t*>(st.w_s4_scratch),
+                               n_u32});
+        }
+    }
+
+    void* scales_ptr = (mode == 0)
+        ? static_cast<void*>(st.get_or_transpose_scales(scales_bf16.data(), N, G))
+        : static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
+
+    const bool can_reuse = (mode != 0) && reuse_quantized_src && st.last_q_valid &&
+                           st.last_q_src_ptr == in_bf16.data() &&
+                           st.last_q_M == M && st.last_q_K == K && st.last_q_mode == mode;
+    if (mode != 0 && !can_reuse) {
+        const size_t wg = 256;
+        const int k8 = K >> 3;
+        if (k8 <= 2 * 256) {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantBf16ToS8PerRowGrfKernel<2>{
+                               reinterpret_cast<const bf16*>(in_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else if (k8 <= 4 * 256) {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantBf16ToS8PerRowGrfKernel<4>{
+                               reinterpret_cast<const bf16*>(in_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else if (k8 <= 5 * 512) {
+            const size_t wg512 = 512;
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg512, wg512),
+                           QuantBf16ToS8PerRowGrfKernel<5>{
+                               reinterpret_cast<const bf16*>(in_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        } else {
+            q.parallel_for(sycl::nd_range<1>(static_cast<size_t>(M) * wg, wg),
+                           QuantBf16ToS8PerRowKernel{
+                               reinterpret_cast<const bf16*>(in_bf16.data()),
+                               st.src_s8_scratch, st.src_scale_scratch, M, K});
+        }
+        st.last_q_valid = true;
+        st.last_q_src_ptr = in_bf16.data();
+        st.last_q_M = M;
+        st.last_q_K = K;
+        st.last_q_mode = mode;
+    }
+
+    entry.sm.set_data_handle((mode == 0) ? const_cast<void*>(in_bf16.data())
+                                         : static_cast<void*>(st.src_s8_scratch));
+    entry.wm.set_data_handle(wei_ptr);
+    entry.dm.set_data_handle(out_bf16.data());
+    entry.wsm.set_data_handle(scales_ptr);
+    if (entry.has_ssm) entry.ssm.set_data_handle(st.src_scale_scratch);
+    if (entry.has_spm) entry.spm.set_data_handle(st.dnnl_scratch);
+    entry.mm.execute(st.strm, entry.args);
+    return true;
+}
+
 bool try_onednn_int4sym_swiglu_down_prefill(
     Context& ctx,
     const Tensor& gate_up_bf16,
@@ -877,16 +992,17 @@ bool try_onednn_int4sym_swiglu_down_prefill(
     int out_features,
     int ff_dim,
     int group_size,
-    bool w_is_s4_ba) {
+    bool w_is_s4_ba,
+    bool allow_small_m) {
     static const bool s_en = aila::env::read_flag("AILA_MUSE_FUSED_SWIGLU_QUANT", true);
     if (!s_en || !onednn_int4sym_prefill_enabled()) return false;
-    if (rows < 64 || group_size != 64) return false;
+    if ((allow_small_m ? (rows < 16) : (rows < 64)) || group_size != 64) return false;
     if ((ff_dim % 64) != 0 || (out_features % 16) != 0) return false;
     if (gate_up_bf16.dtype() != aila::DType::bf16 || out_bf16.dtype() != aila::DType::bf16) return false;
     if (scales_bf16.dtype() != aila::DType::bf16) return false;
     if ((reinterpret_cast<std::uintptr_t>(gate_up_bf16.data()) & 15u) != 0) return false;
 
-    int mode = onednn_w4a8_mode();
+    int mode = allow_small_m ? 1 : onednn_w4a8_mode();
     if (mode == 3) mode = (ff_dim == 6656) ? 1 : 2;
     if (mode != 1 && mode != 2) return false;
 
@@ -906,7 +1022,7 @@ bool try_onednn_int4sym_swiglu_down_prefill(
     // (e.g. M=372 from a 4212-token prompt chunked by 768) by routing them to
     // Aurex AOT kernels. Override with AILA_MUSE_ONEDNN_TAIL_MIN_M (0 = disable).
     static const int tail_min_m = aila::env::read_int("AILA_MUSE_ONEDNN_TAIL_MIN_M", 384);
-    if (tail_min_m > 0 && M < tail_min_m && (M & 63) != 0) {
+    if (!allow_small_m && tail_min_m > 0 && M < tail_min_m && (M & 63) != 0) {
         const MatmulKey key{M, N, K, group_size, mode};
         if (st.cache.find(key) == st.cache.end()) {
             return false;

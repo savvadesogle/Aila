@@ -301,6 +301,21 @@ public:
     void FlushMuseSpecStage0Rollback(MuseGlimmerBnb4Backend& head_target,
                                      DFlash2PendingStage0Rollback& rb);
 
+    // Stage 2B: Batched PP=2 verify across c=2..4 DFlash-2 sessions (M = sum(chunks) <= 64).
+    // Routes target linear projections through oneDNN 3.13.2 hybrid m0/m1 so weights are read 1x.
+    // Every surviving session keeps Stage 0 == Stage 1 == draft prefix_len on return.
+    std::vector<DFlash2StepResult> RunMuseVerifyBatchRound(
+        Context& head_ctx,
+        MuseGlimmerBnb4Backend& head_target,
+        std::vector<DFlash2SpecSessionCtx*>& ctxs,
+        const std::vector<int>& chunks,
+        const std::vector<int>& max_emit_tokens,
+        const std::vector<std::function<bool(int32_t)>>& is_eos_fns,
+        const std::vector<const DFlash2DraftSamplingParams*>& samplings,
+        const std::vector<bool>& draft_next_flags,
+        const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+        uint32_t slot = 0);
+
 private:
     void EnsureCommonBuffers(Context& ctx);
     void EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& target);

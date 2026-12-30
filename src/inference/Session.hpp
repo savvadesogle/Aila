@@ -176,6 +176,14 @@ public:
         (void)poolHandle; (void)stage0In; (void)stage0Slot; (void)tailIn; (void)tailSlot; (void)preludeDrafts;
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec ping-pong");
     }
+    virtual bool SupportsPipelineSpecBatchVerify() const noexcept { return false; }
+    virtual std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& inputs,
+        uint32_t slot) {
+        (void)poolHandle; (void)inputs; (void)slot;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec batch verify");
+    }
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
     virtual void OnLeaseAcquired() noexcept {}
@@ -279,6 +287,10 @@ private:
         const SessionSpecPingPongInput* stage0In, uint32_t stage0Slot,
         const SessionSpecPingPongInput* tailIn, uint32_t tailSlot,
         const std::vector<SessionSpecPingPongInput>& preludeDrafts);
+    static std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        SessionState* anchor, void* poolHandle,
+        const std::vector<SessionSpecPingPongInput>& inputs,
+        uint32_t slot);
 
     std::unique_ptr<SessionBackend> backend;
     const int capacity;

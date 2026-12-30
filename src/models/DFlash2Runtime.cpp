@@ -4633,4 +4633,243 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     return res;
 }
 
+std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
+    Context& head_ctx,
+    MuseGlimmerBnb4Backend& head_target,
+    std::vector<DFlash2SpecSessionCtx*>& ctxs,
+    const std::vector<int>& chunks,
+    const std::vector<int>& max_emit_tokens,
+    const std::vector<std::function<bool(int32_t)>>& is_eos_fns,
+    const std::vector<const DFlash2DraftSamplingParams*>& samplings,
+    const std::vector<bool>& draft_next_flags,
+    const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+    uint32_t slot) {
+    const size_t c = ctxs.size();
+    if (c < 2 || c > 4 || chunks.size() != c || max_emit_tokens.size() != c ||
+        is_eos_fns.size() != c || samplings.size() != c ||
+        draft_next_flags.size() != c || next_samplings.size() != c) {
+        throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchRound: invalid batch size");
+    }
+    if (muse_stages_.size() != 2) {
+        throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchRound requires PP=2");
+    }
+
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int total_taps = cfg.num_taps();
+    const int aux_cap = static_cast<int>(aux_capture_buf_.shape(0));
+
+    Context& dctx = *ctx_;
+    auto& st0 = *muse_stages_[0];
+    auto& st_tail = *muse_stages_[1];
+    const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
+
+    std::vector<MuseGlimmerBnb4Backend::Session*> head_sessions(c, nullptr);
+    std::vector<int> start_pos(c, 0);
+    std::vector<int> row_offs(c, 0);
+    std::vector<int32_t> batch_host_ids;
+    int total_rows = 0;
+    for (size_t s = 0; s < c; ++s) {
+        auto* sctx = ctxs[s];
+        if (!sctx || !sctx->has_draft || !sctx->muse_session || !sctx->state) {
+            throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchRound: session missing draft");
+        }
+        const int ch = chunks[s];
+        if (ch < 2 || ch > static_cast<int>(sctx->verify_ids.size()) || ch > 16) {
+            throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchRound: invalid chunk");
+        }
+        head_sessions[s] = sctx->muse_session;
+        start_pos[s] = sctx->muse_session->CurrentLength();
+        row_offs[s] = total_rows;
+        for (int j = 0; j < ch; ++j) {
+            batch_host_ids.push_back(sctx->verify_ids[static_cast<size_t>(j)]);
+        }
+        total_rows += ch;
+    }
+
+    const bool run_prof = aila::env::read_flag("AILA_MUSE_VB_PROF", false);
+    const auto t0 = run_prof ? Clock::now() : Clock::time_point{};
+
+    // Stage 0 (GPU 0): run batched forward + capture local taps + Send hidden & aux.
+    {
+        struct Stage0Guard {
+            MuseGlimmerBnb4Backend* b;
+            ~Stage0Guard() { b->dflash2_capture_ = {}; }
+        } guard{st0.backend};
+        const void* aux_src = nullptr;
+        size_t aux_bytes = 0;
+        if (local_taps > 0) {
+            st0.backend->dflash2_capture_.capture_layer_indices = &st0.stage_tap_layer_indices;
+            st0.backend->dflash2_capture_.aux_hidden_concat_dev = st0.stage_aux_buf.data_as<bf16>();
+            st0.backend->dflash2_capture_.aux_max_rows = static_cast<int>(st0.stage_aux_buf.shape(0));
+            st0.backend->dflash2_capture_.aux_row_offset = 0;
+            aux_src = st0.stage_aux_buf.data();
+            aux_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(local_taps) *
+                        static_cast<size_t>(H) * sizeof(bf16);
+        }
+        head_target.ForwardVerifyBatchStage0(
+            head_ctx, head_sessions, chunks, batch_host_ids.data(), slot, aux_src, aux_bytes);
+    }
+    const auto t1 = run_prof ? Clock::now() : Clock::time_point{};
+
+    // Stage 1 (GPU 1): Recv hidden & aux + run batched forward + lm_head + epilogue.
+    void* tail_aux_dst = (local_taps > 0) ? st0.tail_aux_recv_buf.data() : nullptr;
+    const size_t tail_aux_cap = (local_taps > 0) ? st0.tail_aux_recv_buf.size_bytes() : 0u;
+    Tensor* verify_logits = nullptr;
+    {
+        struct TailGuard {
+            MuseGlimmerBnb4Backend* b;
+            ~TailGuard() { b->dflash2_capture_ = {}; }
+        } guard{st_tail.backend};
+        st_tail.backend->dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+        st_tail.backend->dflash2_capture_.aux_hidden_concat_dev = aux_capture_buf_.data_as<bf16>();
+        st_tail.backend->dflash2_capture_.aux_max_rows = aux_cap;
+        st_tail.backend->dflash2_capture_.aux_row_offset = 0;
+        verify_logits = &head_target.ForwardVerifyBatchStageTail(
+            head_sessions, chunks, slot, tail_aux_dst, tail_aux_cap);
+    }
+    const auto t2 = run_prof ? Clock::now() : Clock::time_point{};
+
+    std::vector<DFlash2StepResult> results(c);
+    double acc_verify = 0.0, acc_ctx = 0.0, acc_draft = 0.0;
+
+    std::array<int, 16> slot_map{};
+    for (int lt = 0; lt < local_taps; ++lt) {
+        slot_map[static_cast<size_t>(lt)] = st0.stage_tap_global_slots[static_cast<size_t>(lt)];
+    }
+
+    for (size_t s = 0; s < c; ++s) {
+        auto& sctx = *ctxs[s];
+        const int ch = chunks[s];
+        const int ro = row_offs[s];
+        const int sp = start_pos[s];
+        auto& res = results[s];
+
+        const auto tv0 = run_prof ? Clock::now() : Clock::time_point{};
+        bf16* logits_row = verify_logits->data_as<bf16>() + static_cast<size_t>(ro) * static_cast<size_t>(V);
+        const auto* sampling = samplings[s];
+        const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+        const std::vector<int>* banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty())
+            ? sampling->banned_tokens : nullptr;
+        std::vector<int32_t> proposals(sctx.verify_ids.begin() + 1, sctx.verify_ids.begin() + ch);
+
+        if (max_emit_tokens[s] <= 0) {
+            res.stopped_budget = true;
+        } else {
+            if (banned) {
+                Tensor slice_view = Tensor::view(dctx, logits_row, {ch, static_cast<int64_t>(V)});
+                ::ops::mask_banned_logits_bf16(dctx, slice_view, ch, V, *banned);
+            }
+            if (do_sample) {
+                const int eff_k = (sampling->top_k <= 0 || sampling->top_k > V) ? V : sampling->top_k;
+                std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                std::vector<float> u_target(static_cast<size_t>(ch), 0.0f);
+                for (int r = 0; r < ch; ++r) u_target[static_cast<size_t>(r)] = uniform(*sampling->rng);
+                sample_topk_topp_rows_chunked(
+                    dctx.aurex(), logits_row, ch, V,
+                    sampling->inv_temperature, eff_k, sampling->top_p, u_target.data(),
+                    sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_);
+                evaluate_sampled_block_verify(
+                    proposals, sctx.draft_dist, target_topk_ids_host_, target_topk_probs_host_,
+                    sample_ids_host_, ch, eff_k, max_emit_tokens[s], sampling, is_eos_fns[s], res);
+            } else {
+                std::vector<int32_t> target_top1;
+                GreedyRows(dctx, logits_row, ch, V, target_top1);
+                evaluate_linear_block_verify(proposals, target_top1, ch, max_emit_tokens[s], is_eos_fns[s], res);
+            }
+        }
+        const auto tv1 = run_prof ? Clock::now() : Clock::time_point{};
+
+        // Synchronously rewind BOTH stages for rejected rows (zero deferred rollback state!).
+        auto& peer_sess = *sctx.muse_session->PipelineTailSession();
+        if (res.commit_len < ch) {
+            (void)st_tail.backend->TruncateLocalStage(peer_sess, sp + res.commit_len);
+            (void)st0.backend->TruncateLocalStage(*sctx.muse_session, sp + res.commit_len);
+        }
+
+        if (res.commit_len > 0) {
+            if (local_taps > 0) {
+                if (local_taps > 16 || (H % 8) != 0) {
+                    throw std::runtime_error(
+                        "DFlash2Runtime MuseVerifyBatch: merge requires local_taps <= 16 and H % 8 == 0");
+                }
+                const int h_vec8 = H / 8;
+                const size_t total_items = static_cast<size_t>(res.commit_len) *
+                                           static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+                using vec8 = sycl::vec<bf16, 8>;
+                const vec8* src8 = reinterpret_cast<const vec8*>(st0.tail_aux_recv_buf.data_as<bf16>()) +
+                    static_cast<size_t>(ro) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
+                vec8* dst8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>()) +
+                    static_cast<size_t>(ro) * static_cast<size_t>(total_taps) * static_cast<size_t>(h_vec8);
+                const auto smap = slot_map;
+                dctx.queue().submit([&](sycl::handler& cgh) {
+                    cgh.parallel_for(sycl::range<1>(total_items), [=](sycl::id<1> idx) {
+                        const size_t i = idx[0];
+                        const size_t v = i % static_cast<size_t>(h_vec8);
+                        const size_t rl = i / static_cast<size_t>(h_vec8);
+                        const size_t lt = rl % static_cast<size_t>(local_taps);
+                        const size_t r = rl / static_cast<size_t>(local_taps);
+                        const size_t gt = static_cast<size_t>(smap[lt]);
+                        dst8[(r * static_cast<size_t>(total_taps) + gt) * static_cast<size_t>(h_vec8) + v] = src8[i];
+                    });
+                });
+            }
+            draft_.AppendTargetContext(
+                dctx, *sctx.state,
+                aux_capture_buf_.data_as<bf16>() +
+                    static_cast<size_t>(ro) * static_cast<size_t>(total_taps) * static_cast<size_t>(H),
+                sp, res.commit_len);
+            sctx.state->RecordTokens(sp, &sctx.anchor_token, 1);
+            if (res.commit_len > 1) {
+                sctx.state->RecordTokens(sp + 1, res.emitted_tokens.data(), res.commit_len - 1);
+            }
+            if (sctx.used_prompt_lookup && res.accept_len < 3) {
+                sctx.state->lookup_cooldown = 2;
+            }
+        }
+        const auto tv2 = run_prof ? Clock::now() : Clock::time_point{};
+
+        stats_.verify_steps += 1;
+        stats_.total_emitted += static_cast<uint64_t>(res.emitted_tokens.size());
+        stats_.total_accepted_draft += static_cast<uint64_t>(res.accept_len);
+        for (int j = 0; j < res.accept_len && j < static_cast<int>(stats_.pos_accepts.size()); ++j) {
+            stats_.pos_accepts[static_cast<size_t>(j)] += 1;
+        }
+        sctx.block_off = 0;
+        sctx.has_draft = false;
+        sctx.used_prompt_lookup = false;
+        if (draft_next_flags[s] && !res.stopped_eos && !res.stopped_budget && res.next_anchor >= 0) {
+            DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
+                                  res.next_anchor, next_samplings[s], sctx);
+        }
+        if (run_prof) {
+            const auto tv3 = Clock::now();
+            acc_verify += elapsed_ms(tv0, tv1);
+            acc_ctx += elapsed_ms(tv1, tv2);
+            acc_draft += elapsed_ms(tv2, tv3);
+        }
+    }
+
+    if (run_prof) {
+        const auto t3 = Clock::now();
+        static double s_vb[6]{};
+        static int s_vbn = 0;
+        s_vb[0] += elapsed_ms(t0, t1);
+        s_vb[1] += elapsed_ms(t1, t2);
+        s_vb[2] += acc_verify;
+        s_vb[3] += acc_ctx;
+        s_vb[4] += acc_draft;
+        s_vb[5] += elapsed_ms(t0, t3);
+        s_vbn += 1;
+        if (s_vbn == 10 || s_vbn % 30 == 0) {
+            const double inv = 1.0 / s_vbn;
+            AILA_LOG_INFO("[MuseVerifyBatch] c=%zu M=%d n=%d avg_ms(s0=%.2f s1=%.2f verify=%.2f ctx=%.2f draft=%.2f tot=%.2f)",
+                          c, total_rows, s_vbn,
+                          s_vb[0]*inv, s_vb[1]*inv, s_vb[2]*inv, s_vb[3]*inv, s_vb[4]*inv, s_vb[5]*inv);
+        }
+    }
+    return results;
+}
+
 } // namespace aila

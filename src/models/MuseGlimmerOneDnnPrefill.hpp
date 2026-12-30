@@ -45,9 +45,28 @@ bool try_onednn_int4sym_swiglu_down_prefill(
     int out_features,
     int ff_dim,
     int group_size,
-    bool w_is_s4_ba = false);
+    bool w_is_s4_ba = false,
+    bool allow_small_m = false);
 
 bool onednn_int4sym_prefill_enabled() noexcept;
+
+// Stage 2B: Batched DFlash-2 verify projection for M in [16, 128] (c=2..4 slots).
+// Bypasses the rows<64 prefill threshold and tail_min_m cold-JIT guard.
+// forced_mode: 0 = bf16 x s4 g64 (fastest/most accurate on mlp_gu),
+//              1 = s8 x s4 g64 per-token + binary_mul post-op (fastest on qkv/gate/o/down).
+bool try_onednn_int4sym_verify_batch(
+    Context& ctx,
+    const Tensor& in_bf16,
+    const Tensor& w_packed,
+    const Tensor& scales_bf16,
+    Tensor& out_bf16,
+    int rows,
+    int out_features,
+    int in_features,
+    int group_size,
+    bool w_is_s4_ba,
+    int forced_mode,
+    bool reuse_quantized_src = false);
 
 // 0 = bf16 x s4 g64 (default), 1 = s8 x s4 g64 per-token + binary_mul post-op,
 // 2 = s8 x s4 g64 per-group64, 3 = hybrid (ptok for K==6656, pgrp64 otherwise).
