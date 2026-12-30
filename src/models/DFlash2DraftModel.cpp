@@ -2301,6 +2301,7 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         dmark(4);
 
         // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish (1 batched launch!) -> Residual Add
+        static const bool s_fuse_conv_res = aila::env::read_flag("AILA_DF2_FUSE_CONV_RES", true);
         run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
         dmark(5);
         ::ops::dflash2_grouped_conv_bf16(
@@ -2309,9 +2310,12 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             batch_conv_delta_buf_.data_as<bf16>(),
             lw.attn_conv.base_kernel.data_as<bf16>(),
             batch_conv_out_buf_.data_as<bf16>(),
-            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
-        ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
-                              batch_h_buf_.data_as<bf16>(), mh);
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+        if (!s_fuse_conv_res) {
+            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                  batch_h_buf_.data_as<bf16>(), mh);
+        }
         dmark(2);
 
         // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare (1 batched launch!)
@@ -2351,9 +2355,12 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             batch_conv_delta_buf_.data_as<bf16>(),
             lw.mlp_conv.base_kernel.data_as<bf16>(),
             batch_conv_out_buf_.data_as<bf16>(),
-            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
-        ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
-                              batch_h_buf_.data_as<bf16>(), mh);
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+        if (!s_fuse_conv_res) {
+            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                  batch_h_buf_.data_as<bf16>(), mh);
+        }
         dmark(2);
     }
     if (s_lp) {
@@ -2366,12 +2373,20 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
     }
 
     ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
-    // Pack the c * (B - 1) prediction rows contiguously for a single lm_head call.
-    const size_t pred_bytes = static_cast<size_t>(proposals) * row_bytes;
-    for (int s = 0; s < c; ++s) {
-        const bf16* src = batch_hidden_out_.data_as<bf16>() + static_cast<size_t>(s * B + 1) * static_cast<size_t>(H);
-        bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * proposals) * static_cast<size_t>(H);
-        q.memcpy(dst, src, pred_bytes);
+    // Pack the c * (B - 1) prediction rows contiguously in 1 vectorized launch.
+    static const bool s_pack_kernel = aila::env::read_flag("AILA_DF2_PACK_KERNEL", true);
+    if (s_pack_kernel && ((H & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(batch_hidden_out_.data_as<bf16>()) |
+          reinterpret_cast<std::uintptr_t>(out_pred_hidden_dev)) & 15u) == 0) {
+        ::ops::dflash2_pack_pred_rows_bf16(
+            ctx, batch_hidden_out_.data_as<bf16>(), out_pred_hidden_dev, c, B, H);
+    } else {
+        const size_t pred_bytes = static_cast<size_t>(proposals) * row_bytes;
+        for (int s = 0; s < c; ++s) {
+            const bf16* src = batch_hidden_out_.data_as<bf16>() + static_cast<size_t>(s * B + 1) * static_cast<size_t>(H);
+            bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * proposals) * static_cast<size_t>(H);
+            q.memcpy(dst, src, pred_bytes);
+        }
     }
     return true;
 }

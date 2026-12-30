@@ -600,13 +600,19 @@ struct DeviceState {
         }
     }
 
+    static bool m1_bf16_scales() noexcept {
+        static const bool s_v = aila::env::read_flag("AILA_MUSE_ONEDNN_M1_BF16_SCALES", false);
+        return s_v;
+    }
+
     CachedMatmul& get_matmul(int M, int N, int K, int G, int mode) {
         const MatmulKey key{M, N, K, G, mode};
         auto it = cache.find(key);
         if (it != cache.end()) return it->second;
         const int NG = K / G;
+        const bool use_bf16_wsc = (mode == 0) || (mode == 1 && m1_bf16_scales());
         const auto src_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::s8;
-        const auto wsc_dt = (mode == 0) ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::f32;
+        const auto wsc_dt = use_bf16_wsc ? dnnl::memory::data_type::bf16 : dnnl::memory::data_type::f32;
         auto src_md = dnnl::memory::desc({M, K}, src_dt, dnnl::memory::format_tag::ab);
         auto wei_md = dnnl::memory::desc({K, N}, dnnl::memory::data_type::s4, dnnl::memory::format_tag::ba);
         auto dst_md = dnnl::memory::desc({M, N}, dnnl::memory::data_type::bf16, dnnl::memory::format_tag::ab);
@@ -617,8 +623,8 @@ struct DeviceState {
             attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::bf16);
             attr.set_fpmath_mode(dnnl::fpmath_mode::bf16, true);
         } else if (mode == 1) {
-            // Fast W4A8: f32 weight scales + no src scales inside inner loop + fused {M,1} binary_mul!
-            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, dnnl::memory::data_type::f32);
+            // Fast W4A8: bf16/f32 weight scales + no src scales inside inner loop + fused {M,1} binary_mul!
+            attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), {G, 1}, wsc_dt);
             auto rs_md = dnnl::memory::desc({M, 1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::ab);
             dnnl::post_ops po;
             po.append_binary(dnnl::algorithm::binary_mul, rs_md);
@@ -822,8 +828,9 @@ bool try_onednn_int4sym_prefill(
         }
     }
 
-    // 2. Cached pre-transposed scales [N, G] -> [G, N] (BF16 for mode 0, F32 for W4A8).
-    void* scales_ptr = (mode == 0)
+    // 2. Cached pre-transposed scales [N, G] -> [G, N] (BF16 for mode 0 or m1_bf16_scales, else F32).
+    const bool use_bf16_wsc = (mode == 0) || (mode == 1 && DeviceState::m1_bf16_scales());
+    void* scales_ptr = use_bf16_wsc
         ? static_cast<void*>(st.get_or_transpose_scales(scales_bf16.data(), N, G))
         : static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
 
@@ -952,7 +959,8 @@ bool try_onednn_int4sym_verify_batch(
         }
     }
 
-    void* scales_ptr = (mode == 0)
+    const bool use_bf16_wsc_vb = (mode == 0) || (mode == 1 && DeviceState::m1_bf16_scales());
+    void* scales_ptr = use_bf16_wsc_vb
         ? static_cast<void*>(st.get_or_transpose_scales(scales_bf16.data(), N, G))
         : static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
 
@@ -1077,7 +1085,9 @@ bool try_onednn_int4sym_swiglu_down_prefill(
         }
     }
 
-    void* scales_ptr = static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
+    void* scales_ptr = (mode == 1 && DeviceState::m1_bf16_scales())
+        ? static_cast<void*>(st.get_or_transpose_scales(scales_bf16.data(), N, G))
+        : static_cast<void*>(st.get_or_transpose_scales_f32(scales_bf16.data(), N, G));
 
     // Fused split_gate_up + silu(g)*u + dynamic INT8 quant directly into src_s8_scratch.
     if (mode == 1) {

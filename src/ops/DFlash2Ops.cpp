@@ -30,7 +30,8 @@ void dflash2_grouped_conv_bf16(
     int block_size,
     int taps,
     int group_size,
-    int side) {
+    int side,
+    bf16* add_residual) {
     if (rows <= 0 || hidden_size <= 0) return;
     if (group_size <= 0 || (hidden_size % group_size) != 0) {
         throw std::invalid_argument("dflash2_grouped_conv_bf16: invalid group_size");
@@ -43,7 +44,8 @@ void dflash2_grouped_conv_bf16(
         ((hidden_size & 7) == 0) && ((group_size & 7) == 0) &&
         ((reinterpret_cast<std::uintptr_t>(hidden) |
           reinterpret_cast<std::uintptr_t>(base) |
-          reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0;
+          reinterpret_cast<std::uintptr_t>(out) |
+          reinterpret_cast<std::uintptr_t>(add_residual)) & 15u) == 0;
     if (vec_ok) {
         const int h8 = hidden_size >> 3;
         const int gs8 = group_size >> 3;
@@ -54,6 +56,7 @@ void dflash2_grouped_conv_bf16(
         const auto* hv = reinterpret_cast<const sycl::vec<bf16, 8>*>(hidden);
         const auto* bv = reinterpret_cast<const sycl::vec<bf16, 8>*>(base);
         auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(out);
+        auto* rv = reinterpret_cast<sycl::vec<bf16, 8>*>(add_residual);
         ctx.queue().parallel_for(
             sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), g_c),
                               sycl::range<2>(1, wg_c)),
@@ -85,10 +88,19 @@ void dflash2_grouped_conv_bf16(
                         }
                     }
                 }
-                sycl::vec<bf16, 8> res;
+                const size_t oidx = static_cast<size_t>(row) * h8 + col8;
+                if (rv) {
+                    const auto r0 = rv[oidx];
+                    sycl::vec<bf16, 8> res;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) res[e] = bf16(acc[e]);
-                ov[static_cast<size_t>(row) * h8 + col8] = res;
+                    for (int e = 0; e < 8; ++e) res[e] = bf16(static_cast<float>(r0[e]) + static_cast<float>(bf16(acc[e])));
+                    rv[oidx] = res;
+                } else {
+                    sycl::vec<bf16, 8> res;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) res[e] = bf16(acc[e]);
+                    ov[oidx] = res;
+                }
             });
         return;
     }
@@ -132,7 +144,11 @@ void dflash2_grouped_conv_bf16(
                         acc += coef * x_prev;
                     }
                 }
-                out[idx] = bf16(acc);
+                if (add_residual) {
+                    add_residual[idx] = bf16(static_cast<float>(add_residual[idx]) + static_cast<float>(bf16(acc)));
+                } else {
+                    out[idx] = bf16(acc);
+                }
             });
     });
 }
@@ -1057,6 +1073,27 @@ void dflash2_scatter_tap_bf16(
     int num_taps,
     int tap_idx) {
     if (rows <= 0 || hidden_size <= 0 || tap_idx < 0 || tap_idx >= num_taps) return;
+    if (((hidden_size & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(src_hidden) |
+          reinterpret_cast<std::uintptr_t>(dst_concat)) & 15u) == 0) {
+        const int h8 = hidden_size >> 3;
+        const size_t dst_stride8 = static_cast<size_t>(num_taps) * static_cast<size_t>(h8);
+        const size_t tap_off8 = static_cast<size_t>(tap_idx) * static_cast<size_t>(h8);
+        const size_t wg_c = 128;
+        const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+        const auto* sv = reinterpret_cast<const sycl::vec<bf16, 8>*>(src_hidden);
+        auto* dv = reinterpret_cast<sycl::vec<bf16, 8>*>(dst_concat);
+        ctx.queue().parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), g_c),
+                              sycl::range<2>(1, wg_c)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const size_t row = item.get_global_id(0);
+                const size_t col8 = item.get_global_id(1);
+                if (col8 >= static_cast<size_t>(h8)) return;
+                dv[row * dst_stride8 + tap_off8 + col8] = sv[row * static_cast<size_t>(h8) + col8];
+            });
+        return;
+    }
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden_size);
     const size_t wg = 256;
     const size_t global = ((total + wg - 1) / wg) * wg;
@@ -1073,6 +1110,34 @@ void dflash2_scatter_tap_bf16(
                 dst_concat[row * dst_stride + tap_off + col] = src_hidden[idx];
             });
     });
+}
+
+void dflash2_pack_pred_rows_bf16(
+    Context& ctx,
+    const bf16* src_hidden,
+    bf16* dst_pred,
+    int c,
+    int block_size,
+    int hidden_size) {
+    const int prop = block_size - 1;
+    if (c <= 0 || prop <= 0 || hidden_size <= 0) return;
+    const int h8 = hidden_size >> 3;
+    const size_t wg_c = 128;
+    const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+    const auto* sv = reinterpret_cast<const sycl::vec<bf16, 8>*>(src_hidden);
+    auto* dv = reinterpret_cast<sycl::vec<bf16, 8>*>(dst_pred);
+    ctx.queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c * prop), g_c),
+                          sycl::range<2>(1, wg_c)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int dst_r = static_cast<int>(item.get_global_id(0));
+            const int col8 = static_cast<int>(item.get_global_id(1));
+            if (col8 >= h8) return;
+            const int s = dst_r / prop;
+            const int j = dst_r - s * prop;
+            const int src_r = s * block_size + 1 + j;
+            dv[static_cast<size_t>(dst_r) * h8 + col8] = sv[static_cast<size_t>(src_r) * h8 + col8];
+        });
 }
 
 } // namespace ops

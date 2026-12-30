@@ -28,7 +28,8 @@ void dflash2_grouped_conv_bf16(
     int block_size,
     int taps,
     int group_size,
-    int side);
+    int side,
+    bf16* add_residual = nullptr);
 
 // Standard Qwen3 per-head RMSNorm (direct weight multiply, NOT 1+w) + 1D NeoX RoPE (full head_dim).
 //   src: [rows, num_heads, head_dim] bf16
@@ -210,5 +211,15 @@ void dflash2_scatter_tap_bf16(
     int hidden_size,
     int num_taps,
     int tap_idx);
+
+// Pack prediction rows [s * block_size + 1 .. s * block_size + block_size - 1]
+// for s in [0, c) into contiguous [c * (block_size - 1), hidden_size] bf16.
+void dflash2_pack_pred_rows_bf16(
+    Context& ctx,
+    const bf16* src_hidden,
+    bf16* dst_pred,
+    int c,
+    int block_size,
+    int hidden_size);
 
 } // namespace ops

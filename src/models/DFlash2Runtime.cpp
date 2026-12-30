@@ -4744,6 +4744,51 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
     std::vector<size_t> draft_indices;
     draft_indices.reserve(c);
 
+    // Stage 2J: Opt-in batched Aurex ESIMD greedy_stats_bf16 (cuts verify -4 ms, but currently
+    // shows +1.6 ms DF2 fwd5L & c=4 EAL drop without per-slot sync; keep default false pending RCA).
+    static const bool s_vb_batch_greedy = aila::env::read_flag("AILA_MUSE_VB_BATCH_GREEDY", false);
+    bool all_greedy_batch = s_vb_batch_greedy && (total_rows > 0 && total_rows <= 128);
+    for (size_t s = 0; all_greedy_batch && s < c; ++s) {
+        const auto* sampling = samplings[s];
+        const bool do_sample = (sampling != nullptr && sampling->do_sample && sampling->rng != nullptr);
+        const bool has_banned = (sampling && sampling->banned_tokens && !sampling->banned_tokens->empty());
+        if (do_sample || has_banned || max_emit_tokens[s] <= 0) all_greedy_batch = false;
+    }
+    std::vector<int32_t> batch_top1_host;
+    if (all_greedy_batch) {
+        const int64_t need_part_bytes =
+            static_cast<int64_t>(total_rows) * ::ops::GreedyGroups * static_cast<int64_t>(sizeof(::ops::GreedyResult));
+        const int64_t need_res_bytes =
+            static_cast<int64_t>(total_rows) * static_cast<int64_t>(sizeof(::ops::GreedyResult));
+        if (!batch_greedy_partials_.valid() || batch_greedy_partials_.shape(0) < need_part_bytes) {
+            const int cap = std::max(total_rows, 64);
+            batch_greedy_partials_ = Tensor::allocate(
+                dctx, {static_cast<int64_t>(cap) * ::ops::GreedyGroups * static_cast<int64_t>(sizeof(::ops::GreedyResult))},
+                aila::DType::u8);
+            batch_greedy_res_dev_ = Tensor::allocate(
+                dctx, {static_cast<int64_t>(cap) * static_cast<int64_t>(sizeof(::ops::GreedyResult))},
+                aila::DType::u8);
+        }
+        const auto tg0 = run_prof ? Clock::now() : Clock::time_point{};
+        ::ops::greedy_bf16(
+            dctx, verify_logits->data_as<bf16>(), V,
+            batch_greedy_partials_.data_as<::ops::GreedyResult>(),
+            batch_greedy_res_dev_.data_as<::ops::GreedyResult>(),
+            total_rows);
+        std::vector<::ops::GreedyResult> res_host(static_cast<size_t>(total_rows));
+        dctx.queue().memcpy(res_host.data(), batch_greedy_res_dev_.data(), static_cast<size_t>(need_res_bytes));
+        dctx.synchronize();
+        batch_top1_host.resize(static_cast<size_t>(total_rows));
+        for (int r = 0; r < total_rows; ++r) {
+            const auto& gr = res_host[static_cast<size_t>(r)];
+            if (gr.nonfinite || gr.index < 0 || gr.index >= V) {
+                throw std::runtime_error("DFlash2Runtime MuseVerifyBatch: non-finite or invalid greedy logits");
+            }
+            batch_top1_host[static_cast<size_t>(r)] = gr.index;
+        }
+        if (run_prof) acc_verify += elapsed_ms(tg0, Clock::now());
+    }
+
     for (size_t s = 0; s < c; ++s) {
         auto& sctx = *ctxs[s];
         const int ch = chunks[s];
@@ -4778,6 +4823,11 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
                 evaluate_sampled_block_verify(
                     proposals, sctx.draft_dist, target_topk_ids_host_, target_topk_probs_host_,
                     sample_ids_host_, ch, eff_k, max_emit_tokens[s], sampling, is_eos_fns[s], res);
+            } else if (all_greedy_batch) {
+                std::vector<int32_t> target_top1(
+                    batch_top1_host.begin() + ro,
+                    batch_top1_host.begin() + ro + ch);
+                evaluate_linear_block_verify(proposals, target_top1, ch, max_emit_tokens[s], is_eos_fns[s], res);
             } else {
                 std::vector<int32_t> target_top1;
                 GreedyRows(dctx, logits_row, ch, V, target_top1);

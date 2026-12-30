@@ -382,6 +382,8 @@ private:
     Tensor block_embeds_dev_;   // [B, H] bf16
     Tensor draft_logits_dev_;   // [B-1, V] bf16
     Tensor greedy_partials_;    // [4 * GreedyGroups * sizeof(GreedyResult)] u8
+    Tensor batch_greedy_partials_;
+    Tensor batch_greedy_res_dev_;
     ::ops::GreedyResult* greedy_host_ = nullptr;
     int32_t* sample_ids_host_ = nullptr;
     int32_t* target_topk_ids_host_ = nullptr;
