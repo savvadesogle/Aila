@@ -1523,6 +1523,7 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
             lm_desc.weight_ptr = lm_target.lm_head_nf4_weight_.data();
             lm_desc.scale_ptr = lm_target.lm_head_nf4_absmax_.data();
             lm_desc.scale_is_bf16 = (lm_target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.s4_ba = lm_target.lm_head_int4sym_s4_ba_;
             lm_desc.group_size = 64;
         } else if (lm_target.lm_head_q8_enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;
@@ -4335,6 +4336,7 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
             lm_desc.weight_ptr = lm_target.lm_head_nf4_weight_.data();
             lm_desc.scale_ptr = lm_target.lm_head_nf4_absmax_.data();
             lm_desc.scale_is_bf16 = (lm_target.lm_head_nf4_absmax_.dtype() == aila::DType::bf16);
+            lm_desc.s4_ba = lm_target.lm_head_int4sym_s4_ba_;
             lm_desc.group_size = 64;
         } else if (lm_target.lm_head_q8_enabled_) {
             lm_desc.kind = DFlash2LmHeadL0Desc::Kind::W8A16;

@@ -457,6 +457,24 @@ struct CachedMatmul {
     std::unordered_map<int, dnnl::memory> args;
 };
 
+struct ScaleKey {
+    const void* ptr;
+    int N;
+    int G;
+    bool operator==(const ScaleKey& o) const noexcept {
+        return ptr == o.ptr && N == o.N && G == o.G;
+    }
+};
+
+struct ScaleKeyHash {
+    size_t operator()(const ScaleKey& k) const noexcept {
+        size_t h = std::hash<const void*>{}(k.ptr);
+        h ^= std::hash<int>{}(k.N) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.G) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
 struct DeviceState {
     std::mutex mu;
     sycl::queue q;
@@ -478,10 +496,10 @@ struct DeviceState {
     int last_q_M = 0;
     int last_q_K = 0;
     int last_q_mode = 0;
-    // Cached pre-transposed BF16 scale tables [G, N] keyed by immutable weight
-    // scale pointer (BF16 mode) or F32 scale tables [G, N] (W4A8 mode).
-    std::unordered_map<const void*, bf16*> scale_cache;
-    std::unordered_map<const void*, float*> scale_cache_f32;
+    // Cached pre-transposed BF16 scale tables [G, N] keyed by (scale ptr, N, G)
+    // (BF16 mode) or F32 scale tables [G, N] (W4A8 mode).
+    std::unordered_map<ScaleKey, bf16*, ScaleKeyHash> scale_cache;
+    std::unordered_map<ScaleKey, float*, ScaleKeyHash> scale_cache_f32;
     std::unordered_map<MatmulKey, CachedMatmul, MatmulKeyHash> cache;
 
     explicit DeviceState(sycl::queue queue)
@@ -506,7 +524,8 @@ struct DeviceState {
     }
 
     bf16* get_or_transpose_scales(const void* src_ptr, int N, int G) {
-        auto it = scale_cache.find(src_ptr);
+        const ScaleKey key{src_ptr, N, G};
+        auto it = scale_cache.find(key);
         if (it != scale_cache.end()) return it->second;
         const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
         bf16* dst = sycl::aligned_alloc_device<bf16>(64, s_elems, q);
@@ -515,12 +534,13 @@ struct DeviceState {
         q.parallel_for(sycl::nd_range<2>(sycl::range<2>(gg, nn), sycl::range<2>(16, 16)),
                        TransposeScalesBf16Kernel{
                            reinterpret_cast<const bf16*>(src_ptr), dst, N, G});
-        scale_cache.emplace(src_ptr, dst);
+        scale_cache.emplace(key, dst);
         return dst;
     }
 
     float* get_or_transpose_scales_f32(const void* src_ptr, int N, int G) {
-        auto it = scale_cache_f32.find(src_ptr);
+        const ScaleKey key{src_ptr, N, G};
+        auto it = scale_cache_f32.find(key);
         if (it != scale_cache_f32.end()) return it->second;
         const size_t s_elems = static_cast<size_t>(N) * static_cast<size_t>(G);
         float* dst = sycl::aligned_alloc_device<float>(64, s_elems, q);
@@ -529,7 +549,7 @@ struct DeviceState {
         q.parallel_for(sycl::nd_range<2>(sycl::range<2>(gg, nn), sycl::range<2>(16, 16)),
                        TransposeScalesBf16ToF32Kernel{
                            reinterpret_cast<const bf16*>(src_ptr), dst, N, G});
-        scale_cache_f32.emplace(src_ptr, dst);
+        scale_cache_f32.emplace(key, dst);
         return dst;
     }
 

@@ -548,7 +548,7 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
             const auto x_v = aurex::TensorView::make_1d(normed_ptr, H, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_1d(logits_ptr, V, aurex::DType::BF16);
             if (lm_head_int4sym_enabled_) {
-                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, lm_head_int4sym_s4_ba_);
             } else {
                 aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
             }
@@ -1215,7 +1215,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                     const auto x_v = aurex::TensorView::make_2d(normed_ptr, rows, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_ptr, rows, V, aurex::DType::BF16);
                     const bool used_16 = lm_head_int4sym_enabled_
-                        ? ((rows >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64))
+                        ? ((rows >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64, lm_head_int4sym_s4_ba_))
                         : ((rows >= 5) && aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64));
                     if (!used_16) {
                         for (int off = 0; off < rows; off += 4) {
@@ -1223,7 +1223,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                             const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                             const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
                             if (lm_head_int4sym_enabled_) {
-                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, lm_head_int4sym_s4_ba_);
                             } else {
                                 aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
                             }
@@ -1760,7 +1760,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                     const auto x_v = aurex::TensorView::make_2d(normed_ptr, B, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_ptr, B, V, aurex::DType::BF16);
                     const bool used_16 = lm_head_int4sym_enabled_
-                        ? ((B >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64))
+                        ? ((B >= 2) && aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64, lm_head_int4sym_s4_ba_))
                         : ((B >= 5) && aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64));
                     if (!used_16) {
                         for (int off = 0; off < B; off += 4) {
@@ -1768,7 +1768,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                             const auto xc = aurex::TensorView::make_2d(normed_ptr + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                             const auto yc = aurex::TensorView::make_2d(logits_ptr + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
                             if (lm_head_int4sym_enabled_) {
-                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64);
+                                aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, lm_head_int4sym_s4_ba_);
                             } else {
                                 aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, xc, yc, 64, nullptr);
                             }

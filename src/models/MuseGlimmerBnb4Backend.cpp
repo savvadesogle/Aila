@@ -652,6 +652,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     lm_head_nf4_absmax_ = Tensor();
     lm_head_nf4_enabled_ = false;
     lm_head_int4sym_enabled_ = false;
+    lm_head_int4sym_s4_ba_ = false;
     logitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
@@ -1407,10 +1408,18 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                 weights.erase(lm_head_name);
                 lm_head_nf4_enabled_ = true;
                 lm_head_int4sym_enabled_ = true;
+                static const bool s_lm_s4_ba = aila::env::read_flag("AILA_MUSE_LM_HEAD_S4_BA", true);
+                if (s_lm_s4_ba && bf16_scales && aila::muse::onednn_s4_inplace_enabled() &&
+                    aila::muse::repack_aurex_to_onednn_s4_inplace(
+                        ctx, lm_head_nf4_weight_, cfg.vocab_size, hidden_size_)) {
+                    ctx.synchronize();
+                    lm_head_int4sym_s4_ba_ = true;
+                }
                 const size_t i4_bytes =
                     lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes();
-                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to INT4Sym group-64 (%s scales, %.1f MiB, saved %.1f MiB VRAM)",
+                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to INT4Sym group-64 (%s scales, s4_ba=%d, %.1f MiB, saved %.1f MiB VRAM)",
                               bf16_scales ? "bf16" : "f32",
+                              lm_head_int4sym_s4_ba_ ? 1 : 0,
                               i4_bytes / (1024.0 * 1024.0),
                               (bf16_bytes > i4_bytes ? bf16_bytes - i4_bytes : 0) / (1024.0 * 1024.0));
             } else if (want_nf4_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
@@ -2458,6 +2467,15 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
             lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
             lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
         if (lm_head_int4sym_enabled_) {
+            static const bool s_lm_onednn = aila::env::read_flag("AILA_MUSE_LM_HEAD_ONEDNN", true);
+            if (s_lm_onednn && rows >= 16 &&
+                lm_head_nf4_absmax_.dtype() == aila::DType::bf16 &&
+                aila::muse::try_onednn_int4sym_verify_batch(
+                    ctx, input, lm_head_nf4_weight_, lm_head_nf4_absmax_, output,
+                    rows, cfg_.vocab_size, hidden_size_, 64,
+                    lm_head_int4sym_s4_ba_, /*forced_mode=*/0, /*reuse_quantized_src=*/false)) {
+                return;
+            }
             const auto x_v = (rows == 1)
                 ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)
                 : aurex::TensorView::make_2d(input.data(), rows, hidden_size_, aurex::DType::BF16);
@@ -2465,9 +2483,9 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
                 ? aurex::TensorView::make_1d(output.data(), cfg_.vocab_size, aurex::DType::BF16)
                 : aurex::TensorView::make_2d(output.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
             if (rows == 1) {
-                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64);
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, lm_head_int4sym_s4_ba_);
             } else {
-                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64);
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, lm_head_int4sym_s4_ba_);
             }
             return;
         }

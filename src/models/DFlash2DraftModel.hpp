@@ -79,6 +79,7 @@ struct DFlash2LmHeadL0Desc {
     const void* scale_ptr = nullptr;
     bool weight_is_u8 = false;  // for W8A16 (false = I8, true = U8)
     bool scale_is_bf16 = false;
+    bool s4_ba = false;         // for INT4Sym (in-place oneDNN s4 format_tag::ba)
     int group_size = 64;
 };
 
