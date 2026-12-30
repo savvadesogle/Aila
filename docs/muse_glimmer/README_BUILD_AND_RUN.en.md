@@ -2,7 +2,7 @@
 
 > **English translation** of [README_BUILD_AND_RUN.md](README_BUILD_AND_RUN.md) — the Russian original is the source of truth for this branch.
 
-Valid for the pairing **`Aila@77e13f29` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
+Valid for the pairing **`Aila@7c5e82df` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d51e` (`feat/int4sym-kernels`)**.
 
 > **Quick start (launcher included in the repo):**
 > [`tools/server/start_muse_glimmer_2xa770.ps1`](../../tools/server/start_muse_glimmer_2xa770.ps1) auto-locates `build-server/AilaServer.exe` and `build-aot/AilaWorker.exe` and enables all verified flags (`DFlash-2 int4sym-all`, `draft_trees`, `VerifyBatch`, `BG=1`, `fused df_qkv_6144 m1`, `AILA_PP_SHARED_CTX=1`).
@@ -27,12 +27,12 @@ Valid for the pairing **`Aila@77e13f29` (`feat/mg15-pp3200-opt`) ↔ `Aurex@478d
 > ```
 > *Supports both the recommended BF16 drafter `Muse-Glimmer-1.5-30B-assistant` and the pre-quantized `fractional_q4` `Muse-Glimmer-1.5-30B-INT4-assistant` (`617c4898`: auto-dequantized to BF16 at load → `int4sym-all + s4_ba`).*
 >
-> **Latest verified benchmarks (`2× A770`, `PP=2 26,26`, `Event ID 4101` delta = `0`, `be70f701`):**
+> **Latest verified benchmarks (`2× A770`, `PP=2 26,26`, `Event ID 4101` delta = `0`, `7c5e82df`):**
 > - `256 tok/slot` (`AILA_PP_SHARED_CTX=1`): `c=1: 57.99` · `c=2: 73.53` · `c=3: 78.34` · **`c=4: 100.33 t/s`** (`[26.34 / 26.05 / 25.72 / 25.09]`)
 > - `512 tok/slot` (`PL=0`, `9287d2de`): `c=1: 87.67` · `c=2: 78.71` · `c=3: 90.38` · **`c=4: 104.00 t/s`** (`[29.73 / 29.84 / 29.62 / 26.01]`)
 > - Live `prefill` (`4K–16K`): `4K: 2,673–2,832` · `8K: 3,152` *(warm 3,342)* · `12K: 3,237` · `16K: 3,203 t/s`
 > - Long-context `prefill` (`92,906t`, `-Sessions 1`, `NIAH=True`): dense `57.96 s (1,603 t/s)` → `-KvQsa` (`top_k=512`) `50.44 s (1,842 t/s)` → **`-KvQsa -KvQsaTopK 256` `42.85 s (2,168 t/s, −26.1% TTFT, 2,021 t/s @ 64–80K)`**!
-> - Multimodal **`-Vision`** (`AILA_MUSE_VISION=1`, 50L BF16 ViT, 809 tensors): `448×448` (`256` tok) **`348.8 ms`**, `1024×1024` (`1296` tok) **`3.53 s`**, text-only `c=1..4`: `58.19 / 73.48 / 78.89 / 100.33 t/s` (0% regression), VRAM `11.90 / 11.14 GiB` (`~4 GiB` free per A770).
+> - Multimodal **`-Vision`** (`AILA_MUSE_VISION=1`, 50L BF16 ViT, 809 tensors): `448×448` (`256` tok) **`348.8 ms`**, `1024×1024` (`1296` tok) **`3.53 s`**; `DFlash-2` stays active after vision prefill (`448×448`, `256t`: **`56.80 t/s`**, Turn 1 `47t`: `1.66 s / 28.28 t/s`, **`1.88×`** faster than `L0Decode`); text-only `c=1..4`: `58.19 / 73.48 / 78.89 / 100.33 t/s` (0% regression), VRAM `11.90 / 11.14 GiB` (`~4 GiB` free per A770).
 >
 > **Rule of thumb for `-KvQsa` (13 global layers, 4-token blocks):**
 > - everyday work & fastest long `PP` → **`-KvQsa -KvQsaTopK 256`** (`~1K` tokens + sink/recent);

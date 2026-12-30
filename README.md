@@ -174,8 +174,8 @@ Aila-v0.4.2-win64/
 >   -PpDevices '0,1' -PpSplit '26,26' -Context 32768 -Sessions 4 -DecodeBatch 4
 > ```
 >
-> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + `AILA_PP_SHARED_CTX=1` + fused `df_qkv_6144 m1`, `77e13f29`)**:
-> `c=1: 58.0 t/s (256t) / 87.7 t/s (512t)` · `c=2: 73.5 / 78.7 t/s` · `c=3: 78.3–81.8 / 90.4 t/s` · **`c=4: 100.3 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s` · `93K prefill (-KvQsa -KvQsaTopK 256): 2,168 t/s avg (+35.3%), 2,021 t/s @ 64–80K (+67.6%)` · opt-in `-Vision` (50L BF16 ViT): `448×448` in `348.8 ms`, 0% text-only TG regression.
+> Verified on **2× A770 (`PP=2 26,26`, `DFlash-2 int4sym-all` + `draft_trees` + `VerifyBatch` + `AILA_PP_SHARED_CTX=1` + fused `df_qkv_6144 m1`, `7c5e82df`)**:
+> `c=1: 58.0 t/s (256t) / 87.7 t/s (512t)` · `c=2: 73.5 / 78.7 t/s` · `c=3: 78.3–81.8 / 90.4 t/s` · **`c=4: 100.3 t/s (256t) / 104.0 t/s (512t)`** · `8K–16K prefill: 3,152–3,297 t/s` · `93K prefill (-KvQsa -KvQsaTopK 256): 2,168 t/s avg (+35.3%), 2,021 t/s @ 64–80K (+67.6%)` · opt-in `-Vision` (50L BF16 ViT): `448×448` in `348.8 ms`, `DFlash-2` active after vision prefill (`56.80 t/s` @ `256t`, `1.88×` faster Turn 1), 0% text-only TG regression.
 
 ```powershell
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
@@ -224,7 +224,7 @@ Open `http://127.0.0.1:8080/` for the built-in **Chat**, **Monitor** (live telem
 Key CLI & Server flags (see `--help` and [docs/Environment_Variables.md](docs/Environment_Variables.md) for the full reference):
 - `--kv-type auto|bf16|int8` — Auto selects INT8 KV + streaming above 64K on `Qwen4Exp`.
 - `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
-- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
+- `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3|int4sym-all` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; Muse Glimmer keeps DFlash 2 active after vision prefill, while Qwen4/Qwen3.5 vision and penalties fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
 - `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
 - `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
