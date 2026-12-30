@@ -2858,8 +2858,9 @@ struct GlobalInt8PrefillXmxI8Dpas1Bar64KeyKernel {
 // once to int8 (32x dp4a per key), uses 16-key interleaved blocks across kSplitK=16,
 // double-buffered 8.25 KB SLM (1 barrier/16 keys), and rescales O_acc once per 16 keys!
 template <bool UseCtrl, bool TwoRows>
-SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
-    sycl::nd_item<1> it,
+SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
+    int tid,
+    int gid,
     const bf16* q_ptr,
     const int8_t* k_i8,
     const int8_t* v_i8,
@@ -2884,8 +2885,6 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
     constexpr uint32_t kSlmBytes = 8448u;     // 8.25 KB total
     esimd::slm_init<kSlmBytes>();
 
-    const int tid = static_cast<int>(it.get_local_linear_id()); // 0..15 (Q head within KV group)
-    const int gid = static_cast<int>(it.get_group(0));
     const int split = gid % kSplitK;
     const int tmp = gid / kSplitK;
     const int kv_h = tmp % num_kv_heads;
@@ -3106,6 +3105,175 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
         }
     }
 }
+
+template <bool UseCtrl, bool TwoRows>
+SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
+    sycl::nd_item<1> it,
+    const bf16* q_ptr,
+    const int8_t* k_i8,
+    const int8_t* v_i8,
+    const float* k_scale,
+    const float* v_scale,
+    float* partial_o,
+    float* partial_m,
+    float* partial_l,
+    const aurex::GraphControl* d_ctrl,
+    int rows,
+    int start_pos_val,
+    int num_heads,
+    int num_kv_heads,
+    int cache_rows,
+    float scale_log2e) {
+    gi8_s1_esimd_dp4a_body_ids<UseCtrl, TwoRows>(
+        static_cast<int>(it.get_local_linear_id()), static_cast<int>(it.get_group(0)),
+        q_ptr, k_i8, v_i8, k_scale, v_scale, partial_o, partial_m, partial_l,
+        d_ctrl, rows, start_pos_val, num_heads, num_kv_heads, cache_rows, scale_log2e);
+}
+
+struct GlobalInt8Stage1EsimdDp4aBatchKernel {
+    const bf16* q_all;
+    float* partial_o_all;
+    float* partial_m_all;
+    float* partial_l_all;
+    MuseVerifyBatchInt8Slots slots;
+    int num_heads;
+    int num_kv_heads;
+    float scale_log2e;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>};
+    }
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int s = static_cast<int>(it.get_group(0));
+        const int gid = static_cast<int>(it.get_group(1));
+        const int tid = static_cast<int>(it.get_local_id(1));
+        const int rows = slots.rows[s];
+        const int tmp = gid / kSplitK;
+        const int q_chunk = tmp / num_kv_heads;
+        if (q_chunk * 2 >= rows) return;
+        const int q_row_off = slots.q_row_off[s];
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+        gi8_s1_esimd_dp4a_body_ids<false, true>(
+            tid, gid,
+            q_all + static_cast<size_t>(q_row_off) * num_heads * kD,
+            slots.k_i8[s], slots.v_i8[s], slots.k_scale[s], slots.v_scale[s],
+            partial_o_all + static_cast<size_t>(q_row_off) * ml_stride * kD,
+            partial_m_all + static_cast<size_t>(q_row_off) * ml_stride,
+            partial_l_all + static_cast<size_t>(q_row_off) * ml_stride,
+            nullptr, rows, slots.start_pos[s], num_heads, num_kv_heads, slots.cache_rows[s], scale_log2e);
+    }
+};
+
+struct MusePrepareQkvBatchGlobalInt8D128Kernel {
+    const bf16* qkv_all;
+    bf16* q_out_all;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    MuseVerifyBatchInt8Slots slots;
+    float eps;
+    int num_heads_q;
+    int num_kv_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+        using vec4 = sycl::vec<bf16, 4>;
+        using vec8 = sycl::vec<bf16, 8>;
+        constexpr int kHalf = 64;
+        const int s = static_cast<int>(item.get_group(0));
+        const int gid = static_cast<int>(item.get_group(1));
+        const int per_row = num_heads_q + num_kv_heads;
+        const int row = gid / per_row;
+        if (row >= slots.rows[s]) return;
+        const int local_g = gid - row * per_row;
+        const bool is_kv = (local_g >= num_heads_q);
+        const int head = is_kv ? (local_g - num_heads_q) : local_g;
+        const int lid = static_cast<int>(item.get_local_id(1));
+        const auto sg = item.get_sub_group();
+
+        const int q_dim = num_heads_q * kD;
+        const int kv_dim = num_kv_heads * kD;
+        const int qkv_stride = q_dim + 2 * kv_dim;
+        const int global_row = slots.q_row_off[s] + row;
+        const bf16* row_qkv = qkv_all + static_cast<size_t>(global_row) * qkv_stride;
+
+        if (!is_kv) {
+            const bf16* q_src = row_qkv + head * kD;
+            bf16* q_dst = q_out_all + static_cast<size_t>(global_row) * q_dim + head * kD;
+            vec4 q0 = reinterpret_cast<const vec4*>(q_src)[lid];
+            vec4 q1 = reinterpret_cast<const vec4*>(q_src + kHalf)[lid];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float x0 = static_cast<float>(q0[kk]);
+                const float x1 = static_cast<float>(q1[kk]);
+                sum_sq = sycl::fma(x0, x0, sum_sq);
+                sum_sq = sycl::fma(x1, x1, sum_sq);
+            }
+            const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>()) * (1.0f / static_cast<float>(kD)) + eps);
+            const vec4 qn0 = reinterpret_cast<const vec4*>(q_norm)[lid];
+            const vec4 qn1 = reinterpret_cast<const vec4*>(q_norm + kHalf)[lid];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                q0[kk] = bf16(static_cast<float>(q0[kk]) * inv * static_cast<float>(qn0[kk]));
+                q1[kk] = bf16(static_cast<float>(q1[kk]) * inv * static_cast<float>(qn1[kk]));
+            }
+            reinterpret_cast<vec4*>(q_dst)[lid] = q0;
+            reinterpret_cast<vec4*>(q_dst + kHalf)[lid] = q1;
+            return;
+        }
+
+        // K: RMSNorm (NoPE) -> symmetric INT8 quant -> store; V: INT8 quant -> store.
+        const bf16* k_src = row_qkv + q_dim + head * kD;
+        const bf16* v_src = row_qkv + q_dim + kv_dim + head * kD;
+        const vec8 kv = reinterpret_cast<const vec8*>(k_src)[lid];
+        const vec8 kn = reinterpret_cast<const vec8*>(k_norm)[lid];
+        const vec8 vv = reinterpret_cast<const vec8*>(v_src)[lid];
+        float kf[8], vf[8];
+        float sum_sq = 0.0f, vamax = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float x = static_cast<float>(kv[e]);
+            kf[e] = x;
+            sum_sq = sycl::fma(x, x, sum_sq);
+            const float vx = static_cast<float>(vv[e]);
+            vf[e] = vx;
+            vamax = sycl::fmax(vamax, sycl::fabs(vx));
+        }
+        const float k_inv = sycl::rsqrt(sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>()) * (1.0f / static_cast<float>(kD)) + eps);
+        float kamax = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float knorm = static_cast<float>(bf16(kf[e] * k_inv * static_cast<float>(kn[e])));
+            kf[e] = knorm;
+            kamax = sycl::fmax(kamax, sycl::fabs(knorm));
+        }
+        kamax = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>{});
+        vamax = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>{});
+        const float ks = (kamax > 0.0f) ? (kamax * (1.0f / 127.0f)) : 1.0f;
+        const float vs = (vamax > 0.0f) ? (vamax * (1.0f / 127.0f)) : 1.0f;
+        const float kq_inv = 1.0f / ks;
+        const float vq_inv = 1.0f / vs;
+        sycl::vec<int8_t, 8> kq, vq;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            int ki = static_cast<int>(sycl::rint(kf[e] * kq_inv));
+            int vi = static_cast<int>(sycl::rint(vf[e] * vq_inv));
+            if (ki > 127) ki = 127; else if (ki < -127) ki = -127;
+            if (vi > 127) vi = 127; else if (vi < -127) vi = -127;
+            kq[e] = static_cast<int8_t>(ki);
+            vq[e] = static_cast<int8_t>(vi);
+        }
+        const int abs_pos = slots.start_pos[s] + row;
+        const size_t sc_off = static_cast<size_t>(head) * static_cast<size_t>(slots.cache_rows[s]) +
+                              static_cast<size_t>(abs_pos);
+        const size_t dst_off = sc_off * kD + lid * 8;
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(slots.k_i8[s] + dst_off) = kq;
+        *reinterpret_cast<sycl::vec<int8_t, 8>*>(slots.v_i8[s] + dst_off) = vq;
+        if (lid == 0) {
+            slots.k_scale[s][sc_off] = ks;
+            slots.v_scale[s][sc_off] = vs;
+        }
+    }
+};
 
 template <bool TwoRows>
 struct GlobalInt8Stage1EsimdDp4aKernel {
@@ -3445,6 +3613,98 @@ void store_global_kv_int8_d128(
         sycl::nd_range<1>(sycl::range<1>(wgs * 16u), sycl::range<1>(16u)),
         StoreGlobalKvInt8Kernel{k_bf16, v_bf16, k_i8, v_i8, k_scale, v_scale,
                                 start_pos, num_kv_heads, cache_rows});
+}
+
+bool prepare_qkv_batch_global_int8_d128(
+    sycl::queue& q,
+    const bf16* qkv_all, bf16* q_out_all,
+    const bf16* q_norm, const bf16* k_norm,
+    const MuseVerifyBatchInt8Slots& slots,
+    int c, int max_rows, int num_heads_q, int num_kv_heads,
+    float eps) {
+    if (!qkv_all || !q_out_all || !q_norm || !k_norm) return false;
+    if (c < 1 || c > MuseVerifyBatchInt8Slots::kMaxSlots || max_rows < 1 ||
+        num_heads_q <= 0 || num_kv_heads <= 0) {
+        return false;
+    }
+    std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(qkv_all) |
+                                reinterpret_cast<std::uintptr_t>(q_out_all) |
+                                reinterpret_cast<std::uintptr_t>(q_norm) |
+                                reinterpret_cast<std::uintptr_t>(k_norm);
+    for (int s = 0; s < c; ++s) {
+        if (!slots.k_i8[s] || !slots.v_i8[s] || !slots.k_scale[s] || !slots.v_scale[s] ||
+            slots.start_pos[s] < 0 || slots.start_pos[s] + slots.rows[s] > slots.cache_rows[s]) {
+            return false;
+        }
+        align_mask |= reinterpret_cast<std::uintptr_t>(slots.k_i8[s]) |
+                      reinterpret_cast<std::uintptr_t>(slots.v_i8[s]);
+    }
+    if ((align_mask & 15u) != 0) return false;
+    const size_t wgs = static_cast<size_t>(max_rows) * static_cast<size_t>(num_heads_q + num_kv_heads);
+    q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c), wgs * 16u),
+                          sycl::range<2>(1, 16u)),
+        MusePrepareQkvBatchGlobalInt8D128Kernel{
+            qkv_all, q_out_all, q_norm, k_norm, slots, eps, num_heads_q, num_kv_heads});
+    return true;
+}
+
+bool attention_verify_global_int8_batch_d128(
+    sycl::queue& q,
+    const bf16* q_all,
+    const bf16* gate_all,
+    bf16* out_all,
+    float* partials,
+    int total_rows,
+    int max_rows,
+    const MuseVerifyBatchInt8Slots& slots,
+    int c,
+    int num_heads,
+    int num_kv_heads) {
+    if (!q_all || !out_all || !partials) return false;
+    if (c < 1 || c > MuseVerifyBatchInt8Slots::kMaxSlots || total_rows < 1 ||
+        max_rows < 2 || max_rows > 16 || num_kv_heads <= 0 || num_heads != num_kv_heads * 16) {
+        return false;
+    }
+    std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(q_all) |
+                                reinterpret_cast<std::uintptr_t>(partials);
+    for (int s = 0; s < c; ++s) {
+        if (!slots.k_i8[s] || !slots.v_i8[s] || !slots.k_scale[s] || !slots.v_scale[s] ||
+            slots.rows[s] < 1 || slots.rows[s] > max_rows ||
+            slots.start_pos[s] < 0 || slots.start_pos[s] + slots.rows[s] > slots.cache_rows[s]) {
+            return false;
+        }
+        align_mask |= reinterpret_cast<std::uintptr_t>(slots.k_i8[s]) |
+                      reinterpret_cast<std::uintptr_t>(slots.v_i8[s]);
+    }
+    if ((align_mask & 15u) != 0) return false;
+    static const bool s_dec_dp4a = aila::env::read_flag("AILA_MUSE_GI8_DECODE_DP4A", true);
+    if (!s_dec_dp4a) return false;
+
+    const size_t total_qh = static_cast<size_t>(total_rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kSplitK * kD;
+    const size_t pm_elems = total_qh * kSplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+
+    const int q_chunks = (max_rows + 1) / 2;
+    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kSplitK;
+    q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c), wgs1 * 16u),
+                          sycl::range<2>(1, 16u)),
+        GlobalInt8Stage1EsimdDp4aBatchKernel{
+            q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, scale_log2e});
+
+    const size_t wgs2 = (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) /
+                        GlobalInt8Stage2Kernel::kSgsPerWg;
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs2 * GlobalInt8Stage2Kernel::kWg),
+                          sycl::range<1>(GlobalInt8Stage2Kernel::kWg)),
+        GlobalInt8Stage2Kernel{partial_o, partial_m, partial_l, gate_all, out_all,
+                               static_cast<int>(total_qh)});
+    return true;
 }
 
 bool attention_verify_global_int8_d128(

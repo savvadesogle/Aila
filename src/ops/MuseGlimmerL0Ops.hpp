@@ -187,6 +187,44 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
     const bf16* next_w, bf16* norm_out,
     int rows, int hidden_size, float post_eps, float next_eps);
 
+struct MuseVerifyBatchBf16Slots {
+    static constexpr int kMaxSlots = 4;
+    bf16* k_cache[kMaxSlots]{};
+    bf16* v_cache[kMaxSlots]{};
+    int start_pos[kMaxSlots]{};
+    int rows[kMaxSlots]{};
+    int cache_rows[kMaxSlots]{};
+    int q_row_off[kMaxSlots]{};
+};
+
+// Stage 2G: Batched fused QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store
+// across c<=4 sessions in ONE launch.
+bool prepare_qkv_batch_d128_bf16(
+    sycl::queue& q,
+    const bf16* qkv_all, bf16* q_out_all,
+    const bf16* q_norm, const bf16* k_norm,
+    const MuseVerifyBatchBf16Slots& slots,
+    int c, int max_rows, int num_heads_q, int num_kv_heads,
+    bool is_ring, float eps, float theta);
+
+// Stage 2G: Batched GQA-16 verify attention across c<=4 sessions (1 Stage-1 + 1 Stage-2 launch).
+// Caller must allocate partials for at least total_rows * num_heads.
+bool attention_verify_gqa16_batch_bf16(
+    sycl::queue& q,
+    const bf16* q_all,
+    const bf16* gate_all,
+    bf16* out_all,
+    float* partials,
+    int total_rows,
+    int max_rows,
+    const MuseVerifyBatchBf16Slots& slots,
+    int c,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int window,
+    bool is_ring);
+
 // Eager fused multi-row QKV split + Q/K RMSNorm + optional RoPE + ring/linear KV store (C6-4b).
 bool prepare_qkv_d128_bf16(
     sycl::queue& q,

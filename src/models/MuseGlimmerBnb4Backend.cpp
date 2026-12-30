@@ -4098,6 +4098,7 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
     static const bool s_fused_norm = aila::env::read_flag("AILA_MUSE_FUSED_NORM", true);
     static const bool s_vb_fused_swiglu = aila::env::read_flag("AILA_MUSE_VB_FUSED_SWIGLU", true);
     static const bool s_fused_prep = aila::env::read_flag("AILA_MUSE_FUSED_PREFILL_PREP", true);
+    static const bool s_vb_batch_attn = aila::env::read_flag("AILA_MUSE_VB_BATCH_ATTN", true);
     static const bool s_vb_lprof = aila::env::read_flag("AILA_MUSE_VB_LAYER_PROF", false);
     using VbClk = std::chrono::steady_clock;
     auto vb_ms = [](VbClk::time_point a, VbClk::time_point b) {
@@ -4113,11 +4114,12 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         lt0 = lt1;
     };
 
-    if (verify_attn_partials_rows_ < 16) {
-        const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+    const int want_part_rows = std::max(16, total_rows);
+    if (verify_attn_partials_rows_ < want_part_rows) {
+        const size_t bytes = ops::muse_attn_verify_partials_bytes(want_part_rows, nHeads, headDim);
         verify_attn_partials_ = Tensor::allocate(
             ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
-        verify_attn_partials_rows_ = 16;
+        verify_attn_partials_rows_ = want_part_rows;
     }
 
     const int l_begin = stage_layer_begin();
@@ -4141,10 +4143,77 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*forced_mode=*/1, /*reuse=*/true);
         lp_mark(2);
 
-        // 2. Per-session QK-norm + RoPE + KV write + verify GQA-16 attention.
+        // 2. Batched QK-norm + RoPE + KV write + verify GQA-16 attention (Stage 2G: 3 launches/layer!).
         const int cacheIndex = layerIndex - l_begin;
+        bool batch_attn_done = false;
+        if (s_vb_batch_attn && s_fused_prep && c >= 2 && c <= 4 && headDim == 128 && nHeads == nKv * 16) {
+            bool all_ring = true, all_int8 = true, all_lin_bf16 = true;
+            int max_rows = 0, common_window = -1, row_off_b = 0;
+            ops::MuseVerifyBatchBf16Slots bf16_slots{};
+            ops::MuseVerifyBatchInt8Slots i8_slots{};
+            for (int s = 0; s < c; ++s) {
+                const int cnt = counts[static_cast<size_t>(s)];
+                const int sp = positions[static_cast<size_t>(s)];
+                auto& kvL = sessions[static_cast<size_t>(s)]->kv(static_cast<std::size_t>(cacheIndex));
+                max_rows = std::max(max_rows, cnt);
+                if (s == 0) common_window = kvL.window;
+                else if (kvL.window != common_window) { all_ring = false; }
+                if (!kvL.ring || kvL.int8_kv || cnt > kvL.rows || (kvL.window > 0 && cnt > kvL.window)) {
+                    all_ring = false;
+                }
+                if (kvL.ring || !kvL.int8_kv || layer.ropeTheta > 0.0f || sp + cnt > kvL.rows) {
+                    all_int8 = false;
+                }
+                if (kvL.ring || kvL.int8_kv || sp + cnt > kvL.rows) {
+                    all_lin_bf16 = false;
+                }
+                bf16_slots.k_cache[s] = kvL.k.data_as<bf16>();
+                bf16_slots.v_cache[s] = kvL.v.data_as<bf16>();
+                bf16_slots.start_pos[s] = sp;
+                bf16_slots.rows[s] = cnt;
+                bf16_slots.cache_rows[s] = kvL.rows;
+                bf16_slots.q_row_off[s] = row_off_b;
+
+                i8_slots.k_i8[s] = kvL.k.data_as<int8_t>();
+                i8_slots.v_i8[s] = kvL.v.data_as<int8_t>();
+                i8_slots.k_scale[s] = kvL.k_scale.data_as<float>();
+                i8_slots.v_scale[s] = kvL.v_scale.data_as<float>();
+                i8_slots.start_pos[s] = sp;
+                i8_slots.rows[s] = cnt;
+                i8_slots.cache_rows[s] = kvL.rows;
+                i8_slots.q_row_off[s] = row_off_b;
+                row_off_b += cnt;
+            }
+            if (max_rows >= 2 && max_rows <= 16) {
+                if (all_ring || all_lin_bf16) {
+                    const bool is_ring = all_ring;
+                    const int eff_win = is_ring ? common_window : (layer.sliding ? cfg_.sliding_window : 0);
+                    if (ops::prepare_qkv_batch_d128_bf16(
+                            ctx.queue(), buf_.qkv.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                            layer.q_norm_weight->data_as<bf16>(), layer.k_norm_weight->data_as<bf16>(),
+                            bf16_slots, c, max_rows, nHeads, nKv, is_ring, cfg_.rms_norm_eps, layer.ropeTheta) &&
+                        ops::attention_verify_gqa16_batch_bf16(
+                            ctx.queue(), buf_.q.data_as<bf16>(), buf_.attn_gate.data_as<bf16>(),
+                            buf_.attn_out.data_as<bf16>(), verify_attn_partials_.data_as<float>(),
+                            total_rows, max_rows, bf16_slots, c, nHeads, nKv, headDim, eff_win, is_ring)) {
+                        batch_attn_done = true;
+                    }
+                } else if (all_int8) {
+                    if (ops::prepare_qkv_batch_global_int8_d128(
+                            ctx.queue(), buf_.qkv.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                            layer.q_norm_weight->data_as<bf16>(), layer.k_norm_weight->data_as<bf16>(),
+                            i8_slots, c, max_rows, nHeads, nKv, cfg_.rms_norm_eps) &&
+                        ops::attention_verify_global_int8_batch_d128(
+                            ctx.queue(), buf_.q.data_as<bf16>(), buf_.attn_gate.data_as<bf16>(),
+                            buf_.attn_out.data_as<bf16>(), verify_attn_partials_.data_as<float>(),
+                            total_rows, max_rows, i8_slots, c, nHeads, nKv)) {
+                        batch_attn_done = true;
+                    }
+                }
+            }
+        }
         int row_off = 0;
-        for (int s = 0; s < c; ++s) {
+        for (int s = 0; !batch_attn_done && s < c; ++s) {
             const int cnt = counts[static_cast<size_t>(s)];
             const int start_pos = positions[static_cast<size_t>(s)];
             auto& sess = *sessions[static_cast<size_t>(s)];

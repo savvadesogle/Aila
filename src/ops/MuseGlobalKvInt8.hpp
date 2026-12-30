@@ -43,6 +43,41 @@ bool attention_decode_global_int8_d128(
     int num_kv_heads,
     int cache_rows);
 
+struct MuseVerifyBatchInt8Slots {
+    static constexpr int kMaxSlots = 4;
+    int8_t* k_i8[kMaxSlots]{};
+    int8_t* v_i8[kMaxSlots]{};
+    float* k_scale[kMaxSlots]{};
+    float* v_scale[kMaxSlots]{};
+    int start_pos[kMaxSlots]{};
+    int rows[kMaxSlots]{};
+    int cache_rows[kMaxSlots]{};
+    int q_row_off[kMaxSlots]{};
+};
+
+// Stage 2G: Batched fused split_qkv + Q/K RMSNorm (NoPE) + INT8 KV quant/store across c<=4 sessions.
+bool prepare_qkv_batch_global_int8_d128(
+    sycl::queue& q,
+    const bf16* qkv_all, bf16* q_out_all,
+    const bf16* q_norm, const bf16* k_norm,
+    const MuseVerifyBatchInt8Slots& slots,
+    int c, int max_rows, int num_heads_q, int num_kv_heads,
+    float eps);
+
+// Stage 2G: Batched ESIMD dp4a verify attention over INT8 global KV (1 Stage-1 + 1 Stage-2 launch).
+bool attention_verify_global_int8_batch_d128(
+    sycl::queue& q,
+    const bf16* q_all,
+    const bf16* gate_all,
+    bf16* out_all,
+    float* partials,
+    int total_rows,
+    int max_rows,
+    const MuseVerifyBatchInt8Slots& slots,
+    int c,
+    int num_heads,
+    int num_kv_heads);
+
 bool attention_verify_global_int8_d128(
     sycl::queue& q,
     const bf16* q_ptr,

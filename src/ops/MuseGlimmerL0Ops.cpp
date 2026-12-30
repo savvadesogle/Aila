@@ -3609,4 +3609,430 @@ bool prepare_qkv_d128_bf16(
     return true;
 }
 
+namespace {
+
+template <bool Pow2Ring, bool IsRing>
+struct MuseAttnVerifyGqa16BatchStage1Kernel {
+    static constexpr int kLanes = 16;
+    static constexpr int kHeadDim = 128;
+    static constexpr int kDPerLane = 8;
+    static constexpr int kQChunk = 2;
+    static constexpr int kHeadsPerKv = 16;
+    static constexpr int kSplitK = kMuseAttnVerifySplitK;
+    static constexpr int kWg = kHeadsPerKv * kLanes;
+
+    const bf16* q_all;
+    float* partial_o_all;
+    float* partial_m_all;
+    float* partial_l_all;
+    MuseVerifyBatchBf16Slots slots;
+    int num_heads;
+    int num_kv_heads;
+    int window;
+    float scale_log2e;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int s = static_cast<int>(item.get_group(0));
+        const int gid = static_cast<int>(item.get_group(1));
+
+        const int rows = slots.rows[s];
+        const int start_pos = slots.start_pos[s];
+        const int cache_rows = slots.cache_rows[s];
+        const int q_row_off = slots.q_row_off[s];
+        const bf16* k_cache = slots.k_cache[s];
+        const bf16* v_cache = slots.v_cache[s];
+
+        const int split = gid % kSplitK;
+        const int rest = gid / kSplitK;
+        const int kv_h = rest % num_kv_heads;
+        const int q_chunk_idx = rest / num_kv_heads;
+        const int q_base = q_chunk_idx * kQChunk;
+        if (q_base >= rows) return;
+        const int q_cnt = (q_base + kQChunk <= rows) ? kQChunk : (rows - q_base);
+        const int head = kv_h * kHeadsPerKv + sg_id;
+        const int d_base = lane * kDPerLane;
+
+        const size_t ml_stride = static_cast<size_t>(num_heads) * kSplitK;
+        const bf16* q_ptr = q_all + static_cast<size_t>(q_row_off) * num_heads * kHeadDim;
+        float* partial_o = partial_o_all + static_cast<size_t>(q_row_off) * ml_stride * kHeadDim;
+        float* partial_m = partial_m_all + static_cast<size_t>(q_row_off) * ml_stride;
+        float* partial_l = partial_l_all + static_cast<size_t>(q_row_off) * ml_stride;
+
+        const int q_pos0 = start_pos + q_base;
+        const int q_pos1 = q_pos0 + 1;
+        const int first_pos = (window > 0 && q_pos0 - window + 1 > 0) ? (q_pos0 - window + 1) : 0;
+        const int end_pos = start_pos + q_base + q_cnt;
+        const int total_vis = end_pos - first_pos;
+        const int chunk = (total_vis + kSplitK - 1) / kSplitK;
+        const int t_beg = split * chunk;
+        const int t_end = (t_beg + chunk < total_vis) ? (t_beg + chunk) : total_vis;
+
+        if (t_beg >= t_end) {
+            if (lane == 0) {
+                for (int qi = 0; qi < q_cnt; ++qi) {
+                    const size_t ml_idx = static_cast<size_t>(q_base + qi) * ml_stride +
+                                          static_cast<size_t>(head) * kSplitK + split;
+                    partial_m[ml_idx] = -1.0e30f;
+                    partial_l[ml_idx] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        using vec8 = sycl::vec<bf16, 8>;
+        vec8 q_bf0 = *reinterpret_cast<const vec8*>(
+            q_ptr + (static_cast<size_t>(q_base) * num_heads + head) * kHeadDim + d_base);
+        vec8 q_bf1{};
+        if (q_cnt > 1) {
+            q_bf1 = *reinterpret_cast<const vec8*>(
+                q_ptr + (static_cast<size_t>(q_base + 1) * num_heads + head) * kHeadDim + d_base);
+        }
+        float acc0[kDPerLane];
+        float acc1[kDPerLane];
+        #pragma unroll
+        for (int e = 0; e < kDPerLane; ++e) { acc0[e] = 0.0f; acc1[e] = 0.0f; }
+        float m0 = -1.0e30f, l0 = 0.0f;
+        float m1 = -1.0e30f, l1 = 0.0f;
+
+        const bf16* k_head = k_cache + static_cast<size_t>(kv_h) * cache_rows * kHeadDim + d_base;
+        const bf16* v_head = v_cache + static_cast<size_t>(kv_h) * cache_rows * kHeadDim + d_base;
+        const int mask = cache_rows - 1;
+        int slot = IsRing
+            ? (Pow2Ring ? ((first_pos + t_beg) & mask) : ((first_pos + t_beg) % cache_rows))
+            : (first_pos + t_beg);
+
+        const int win_min1 = (window > 0) ? (q_pos1 - window + 1) : 0;
+        for (int t = t_beg; t < t_end; ++t) {
+            const int k_pos = first_pos + t;
+            const vec8 kv = *reinterpret_cast<const vec8*>(k_head + static_cast<size_t>(slot) * kHeadDim);
+            const vec8 vv = *reinterpret_cast<const vec8*>(v_head + static_cast<size_t>(slot) * kHeadDim);
+            if (k_pos <= q_pos0) {
+                float dot0 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot0 = sycl::fma(static_cast<float>(q_bf0[e]), static_cast<float>(kv[e]), dot0);
+                }
+                const float s0 = sycl::reduce_over_group(sg, dot0, sycl::plus<float>{}) * scale_log2e;
+                if (s0 > m0) {
+                    const float eo = (m0 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m0 - s0);
+                    l0 = l0 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(acc0[e], eo, static_cast<float>(vv[e]));
+                    m0 = s0;
+                } else {
+                    const float ec = sycl::native::exp2(s0 - m0);
+                    l0 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc0[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc0[e]);
+                }
+            }
+            if (q_cnt > 1 && k_pos >= win_min1 && k_pos <= q_pos1) {
+                float dot1 = 0.0f;
+                #pragma unroll
+                for (int e = 0; e < kDPerLane; ++e) {
+                    dot1 = sycl::fma(static_cast<float>(q_bf1[e]), static_cast<float>(kv[e]), dot1);
+                }
+                const float s1 = sycl::reduce_over_group(sg, dot1, sycl::plus<float>{}) * scale_log2e;
+                if (s1 > m1) {
+                    const float eo = (m1 <= -1.0e20f) ? 0.0f : sycl::native::exp2(m1 - s1);
+                    l1 = l1 * eo + 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(acc1[e], eo, static_cast<float>(vv[e]));
+                    m1 = s1;
+                } else {
+                    const float ec = sycl::native::exp2(s1 - m1);
+                    l1 += ec;
+                    #pragma unroll
+                    for (int e = 0; e < kDPerLane; ++e) acc1[e] = sycl::fma(ec, static_cast<float>(vv[e]), acc1[e]);
+                }
+            }
+            if constexpr (IsRing) {
+                if constexpr (Pow2Ring) slot = (slot + 1) & mask;
+                else { slot += 1; if (slot == cache_rows) slot = 0; }
+            } else {
+                slot += 1;
+            }
+        }
+
+        const size_t ml_idx0 = static_cast<size_t>(q_base) * ml_stride +
+                               static_cast<size_t>(head) * kSplitK + split;
+        if (lane == 0) {
+            partial_m[ml_idx0] = m0;
+            partial_l[ml_idx0] = l0;
+        }
+        sycl::vec<float, 8> out0;
+        #pragma unroll
+        for (int e = 0; e < kDPerLane; ++e) out0[e] = acc0[e];
+        *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx0 * kHeadDim + d_base) = out0;
+
+        if (q_cnt > 1) {
+            const size_t ml_idx1 = static_cast<size_t>(q_base + 1) * ml_stride +
+                                   static_cast<size_t>(head) * kSplitK + split;
+            if (lane == 0) {
+                partial_m[ml_idx1] = m1;
+                partial_l[ml_idx1] = l1;
+            }
+            sycl::vec<float, 8> out1;
+            #pragma unroll
+            for (int e = 0; e < kDPerLane; ++e) out1[e] = acc1[e];
+            *reinterpret_cast<sycl::vec<float, 8>*>(partial_o + ml_idx1 * kHeadDim + d_base) = out1;
+        }
+    }
+};
+
+template <bool DoRope, bool IsRing, bool Pow2Ring>
+struct MusePrepareQkvBatchD128Kernel {
+    const bf16* qkv_all;
+    bf16* q_out_all;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    MuseVerifyBatchBf16Slots slots;
+    float eps;
+    float log2_theta_over_64;
+    int num_heads_q;
+    int num_kv_heads;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+        using vec4 = sycl::vec<bf16, 4>;
+        constexpr int kD = 128;
+        constexpr int kHalf = 64;
+        const int s = static_cast<int>(item.get_group(0));
+        const int gid = static_cast<int>(item.get_group(1));
+        const int per_row_groups = num_heads_q + num_kv_heads;
+        const int row = gid / per_row_groups;
+        if (row >= slots.rows[s]) return;
+        const int local_g = gid - row * per_row_groups;
+        const bool is_kv_group = (local_g >= num_heads_q);
+        const int head = is_kv_group ? (local_g - num_heads_q) : local_g;
+        const int lid = static_cast<int>(item.get_local_id(1));
+        const auto sg = item.get_sub_group();
+
+        const int q_dim = num_heads_q * kD;
+        const int kv_dim = num_kv_heads * kD;
+        const int qkv_stride = q_dim + 2 * kv_dim;
+        const int global_row = slots.q_row_off[s] + row;
+        const bf16* row_qkv = qkv_all + static_cast<size_t>(global_row) * qkv_stride;
+
+        const int pos = slots.start_pos[s] + row;
+        const float pos_val = static_cast<float>(pos);
+
+        if (!is_kv_group) {
+            const bf16* q_src = row_qkv + head * kD;
+            bf16* q_dst = q_out_all + static_cast<size_t>(global_row) * q_dim + head * kD;
+            vec4 q0 = reinterpret_cast<const vec4*>(q_src)[lid];
+            vec4 q1 = reinterpret_cast<const vec4*>(q_src + kHalf)[lid];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float x0 = static_cast<float>(q0[kk]);
+                const float x1 = static_cast<float>(q1[kk]);
+                sum_sq = sycl::fma(x0, x0, sum_sq);
+                sum_sq = sycl::fma(x1, x1, sum_sq);
+            }
+            const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float q_inv_rms = sycl::rsqrt(q_sum * (1.0f / static_cast<float>(kD)) + eps);
+            const vec4 qn0 = reinterpret_cast<const vec4*>(q_norm)[lid];
+            const vec4 qn1 = reinterpret_cast<const vec4*>(q_norm + kHalf)[lid];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                q0[kk] = bf16(static_cast<float>(q0[kk]) * q_inv_rms * static_cast<float>(qn0[kk]));
+                q1[kk] = bf16(static_cast<float>(q1[kk]) * q_inv_rms * static_cast<float>(qn1[kk]));
+            }
+            if constexpr (DoRope) {
+                #pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int d = lid * 4 + kk;
+                    const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                    const float angle = pos_val * freq;
+                    const float c = sycl::native::cos(angle);
+                    const float sn = sycl::native::sin(angle);
+                    const float v0 = static_cast<float>(q0[kk]);
+                    const float v1 = static_cast<float>(q1[kk]);
+                    q0[kk] = bf16(v0 * c - v1 * sn);
+                    q1[kk] = bf16(v1 * c + v0 * sn);
+                }
+            }
+            reinterpret_cast<vec4*>(q_dst)[lid] = q0;
+            reinterpret_cast<vec4*>(q_dst + kHalf)[lid] = q1;
+            return;
+        }
+
+        const int ring_rows = slots.cache_rows[s];
+        int slot = pos;
+        if constexpr (IsRing) {
+            if constexpr (Pow2Ring) slot = pos & (ring_rows - 1);
+            else slot = pos % ring_rows;
+        }
+        const bf16* k_src = row_qkv + q_dim + head * kD;
+        const bf16* v_src = row_qkv + q_dim + kv_dim + head * kD;
+        vec4 k0 = reinterpret_cast<const vec4*>(k_src)[lid];
+        vec4 k1 = reinterpret_cast<const vec4*>(k_src + kHalf)[lid];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const float x0 = static_cast<float>(k0[kk]);
+            const float x1 = static_cast<float>(k1[kk]);
+            sum_sq = sycl::fma(x0, x0, sum_sq);
+            sum_sq = sycl::fma(x1, x1, sum_sq);
+        }
+        const float k_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float k_inv_rms = sycl::rsqrt(k_sum * (1.0f / static_cast<float>(kD)) + eps);
+        const vec4 kn0 = reinterpret_cast<const vec4*>(k_norm)[lid];
+        const vec4 kn1 = reinterpret_cast<const vec4*>(k_norm + kHalf)[lid];
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            k0[kk] = bf16(static_cast<float>(k0[kk]) * k_inv_rms * static_cast<float>(kn0[kk]));
+            k1[kk] = bf16(static_cast<float>(k1[kk]) * k_inv_rms * static_cast<float>(kn1[kk]));
+        }
+        if constexpr (DoRope) {
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lid * 4 + kk;
+                const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                const float angle = pos_val * freq;
+                const float c = sycl::native::cos(angle);
+                const float sn = sycl::native::sin(angle);
+                const float v0 = static_cast<float>(k0[kk]);
+                const float v1 = static_cast<float>(k1[kk]);
+                k0[kk] = bf16(v0 * c - v1 * sn);
+                k1[kk] = bf16(v1 * c + v0 * sn);
+            }
+        }
+        const vec4 v0 = reinterpret_cast<const vec4*>(v_src)[lid];
+        const vec4 v1 = reinterpret_cast<const vec4*>(v_src + kHalf)[lid];
+        const size_t cache_base = (static_cast<size_t>(head) * static_cast<size_t>(ring_rows) +
+                                   static_cast<size_t>(slot)) * kD;
+        reinterpret_cast<vec4*>(slots.k_cache[s] + cache_base)[lid] = k0;
+        reinterpret_cast<vec4*>(slots.k_cache[s] + cache_base + kHalf)[lid] = k1;
+        reinterpret_cast<vec4*>(slots.v_cache[s] + cache_base)[lid] = v0;
+        reinterpret_cast<vec4*>(slots.v_cache[s] + cache_base + kHalf)[lid] = v1;
+    }
+};
+
+} // namespace
+
+bool prepare_qkv_batch_d128_bf16(
+    sycl::queue& q,
+    const bf16* qkv_all, bf16* q_out_all,
+    const bf16* q_norm, const bf16* k_norm,
+    const MuseVerifyBatchBf16Slots& slots,
+    int c, int max_rows, int num_heads_q, int num_kv_heads,
+    bool is_ring, float eps, float theta) {
+    if (!qkv_all || !q_out_all || !q_norm || !k_norm) return false;
+    if (c < 1 || c > MuseVerifyBatchBf16Slots::kMaxSlots || max_rows < 1 ||
+        num_heads_q <= 0 || num_kv_heads <= 0) {
+        return false;
+    }
+    std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(qkv_all) |
+                                reinterpret_cast<std::uintptr_t>(q_out_all) |
+                                reinterpret_cast<std::uintptr_t>(q_norm) |
+                                reinterpret_cast<std::uintptr_t>(k_norm);
+    bool all_pow2 = is_ring;
+    for (int s = 0; s < c; ++s) {
+        if (!slots.k_cache[s] || !slots.v_cache[s] || slots.cache_rows[s] <= 0 || slots.start_pos[s] < 0) {
+            return false;
+        }
+        if (!is_ring && slots.start_pos[s] + slots.rows[s] > slots.cache_rows[s]) return false;
+        if (is_ring && slots.rows[s] > slots.cache_rows[s]) return false;
+        align_mask |= reinterpret_cast<std::uintptr_t>(slots.k_cache[s]) |
+                      reinterpret_cast<std::uintptr_t>(slots.v_cache[s]);
+        if (is_ring && (slots.cache_rows[s] & (slots.cache_rows[s] - 1)) != 0) all_pow2 = false;
+    }
+    if ((align_mask & 7u) != 0) return false;
+
+    const bool do_rope = (theta > 0.0f);
+    const float log2_t = do_rope ? (std::log2(theta) * 0.015625f) : 0.0f;
+    const size_t wgs = static_cast<size_t>(max_rows) * static_cast<size_t>(num_heads_q + num_kv_heads);
+    const sycl::nd_range<2> ndr(sycl::range<2>(static_cast<size_t>(c), wgs * 16u),
+                                sycl::range<2>(1, 16u));
+    if (do_rope) {
+        if (is_ring) {
+            if (all_pow2) q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<true, true, true>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+            else          q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<true, true, false>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+        } else {
+            q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<true, false, false>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+        }
+    } else {
+        if (is_ring) {
+            if (all_pow2) q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<false, true, true>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+            else          q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<false, true, false>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+        } else {
+            q.parallel_for(ndr, MusePrepareQkvBatchD128Kernel<false, false, false>{qkv_all, q_out_all, q_norm, k_norm, slots, eps, log2_t, num_heads_q, num_kv_heads});
+        }
+    }
+    return true;
+}
+
+bool attention_verify_gqa16_batch_bf16(
+    sycl::queue& q,
+    const bf16* q_all,
+    const bf16* gate_all,
+    bf16* out_all,
+    float* partials,
+    int total_rows,
+    int max_rows,
+    const MuseVerifyBatchBf16Slots& slots,
+    int c,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int window,
+    bool is_ring) {
+    if (!q_all || !out_all || !partials) return false;
+    if (c < 1 || c > MuseVerifyBatchBf16Slots::kMaxSlots || total_rows < 1 ||
+        max_rows < 2 || max_rows > 16 || head_dim != 128 || num_kv_heads <= 0) {
+        return false;
+    }
+    if (num_heads != num_kv_heads * 16) return false;
+    bool all_pow2 = is_ring;
+    for (int s = 0; s < c; ++s) {
+        if (!slots.k_cache[s] || !slots.v_cache[s] || slots.cache_rows[s] <= 0 ||
+            slots.start_pos[s] < 0 || slots.rows[s] < 1 || slots.rows[s] > max_rows) {
+            return false;
+        }
+        if (!is_ring && slots.start_pos[s] + slots.rows[s] > slots.cache_rows[s]) return false;
+        if (is_ring && window > 0 && slots.rows[s] > slots.cache_rows[s]) return false;
+        if (is_ring && (slots.cache_rows[s] & (slots.cache_rows[s] - 1)) != 0) all_pow2 = false;
+    }
+
+    const size_t total_qh = static_cast<size_t>(total_rows) * static_cast<size_t>(num_heads);
+    const size_t po_elems = total_qh * kMuseAttnVerifySplitK * 128u;
+    const size_t pm_elems = total_qh * kMuseAttnVerifySplitK;
+    float* partial_o = partials;
+    float* partial_m = partials + po_elems;
+    float* partial_l = partial_m + pm_elems;
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
+    const int q_chunks = (max_rows + 1) / 2;
+    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kMuseAttnVerifySplitK;
+    const sycl::nd_range<2> ndr1(sycl::range<2>(static_cast<size_t>(c), wgs1 * 256u),
+                                 sycl::range<2>(1, 256u));
+
+    if (is_ring) {
+        if (all_pow2) {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<true, true>{
+                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+        } else {
+            q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, true>{
+                q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+        }
+    } else {
+        q.parallel_for(ndr1, MuseAttnVerifyGqa16BatchStage1Kernel<false, false>{
+            q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, window, scale_log2e});
+    }
+
+    const size_t wgs2 = (total_qh + MuseAttnVerifyGqa16Stage2Kernel::kSgsPerWg - 1) /
+                        MuseAttnVerifyGqa16Stage2Kernel::kSgsPerWg;
+    const auto ndr2 = sycl::nd_range<1>(
+        sycl::range<1>(wgs2 * MuseAttnVerifyGqa16Stage2Kernel::kWg),
+        sycl::range<1>(MuseAttnVerifyGqa16Stage2Kernel::kWg));
+    q.parallel_for(ndr2, MuseAttnVerifyGqa16Stage2Kernel{
+        partial_o, partial_m, partial_l, gate_all, out_all, static_cast<int>(total_qh)});
+    return true;
+}
+
 } // namespace ops
