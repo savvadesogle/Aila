@@ -255,6 +255,15 @@ public:
                            const bf16* mask_embeds_dev,
                            const std::vector<int>& start_positions,
                            bf16* out_pred_hidden_dev);
+    // Batched Top-K + selector hidden projection across cd sessions (1 launch instead of cd).
+    void BatchSelectTokensFromLogits(Context& ctx,
+                                     const bf16* pred_hidden_dev,
+                                     const bf16* unary_logits_dev,
+                                     const std::vector<int32_t>& anchor_token_ids,
+                                     std::vector<std::vector<int32_t>>& out_tokens,
+                                     const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
+                                     std::vector<DFlash2DraftDist*>& out_dists,
+                                     std::vector<std::vector<float>*>& out_margins);
 
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
@@ -387,6 +396,12 @@ private:
     Tensor batch_attn_partial_m_;
     Tensor batch_attn_partial_l_;
     Tensor batch_prefix_lens_dev_;
+    int batch_topk_cap_rows_ = 0;
+    Tensor batch_sel_proj_h_;
+    Tensor batch_topk_scratch_vals_;
+    Tensor batch_topk_scratch_ids_;
+    Tensor batch_topk_ids_dev_;
+    Tensor batch_topk_vals_dev_;
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;

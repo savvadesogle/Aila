@@ -4931,26 +4931,38 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
                 if (run_prof) dctx.synchronize();
                 const auto tb2 = run_prof ? Clock::now() : Clock::time_point{};
 
+                std::vector<int32_t> b_anchors(need_gpu_draft.size());
+                std::vector<const DFlash2DraftSamplingParams*> b_samps(need_gpu_draft.size(), nullptr);
+                std::vector<DFlash2DraftDist*> b_dists(need_gpu_draft.size(), nullptr);
+                std::vector<std::vector<float>*> b_margs(need_gpu_draft.size(), nullptr);
+                std::vector<std::vector<int32_t>> b_props;
                 for (size_t i = 0; i < need_gpu_draft.size(); ++i) {
                     const size_t s = need_gpu_draft[i];
                     auto& sctx = *ctxs[s];
-                    const int anchor = results[s].next_anchor;
                     const auto* ns = next_samplings[s];
                     const bool do_sample = (ns != nullptr && ns->do_sample && ns->rng != nullptr);
                     const std::vector<int>* banned = (ns && ns->banned_tokens && !ns->banned_tokens->empty())
                         ? ns->banned_tokens : nullptr;
-                    const DFlash2DraftSamplingParams* sel_s = (do_sample || banned) ? ns : nullptr;
-                    std::vector<int32_t> props;
                     sctx.draft_margins.clear();
                     sctx.draft_dist = {};
-                    const bf16* ph_i = muse_vb_pred_hidden_.data_as<bf16>() + i * static_cast<size_t>(prop) * H;
-                    const bf16* lg_i = muse_vb_logits_.data_as<bf16>() + i * static_cast<size_t>(prop) * V;
-                    draft_.SelectTokensFromLogits(dctx, ph_i, lg_i, anchor, props, sel_s,
-                                                  do_sample ? &sctx.draft_dist : nullptr, &sctx.draft_margins);
+                    b_anchors[i] = results[s].next_anchor;
+                    b_samps[i] = (do_sample || banned) ? ns : nullptr;
+                    b_dists[i] = do_sample ? &sctx.draft_dist : nullptr;
+                    b_margs[i] = &sctx.draft_margins;
+                }
+                draft_.BatchSelectTokensFromLogits(
+                    dctx, muse_vb_pred_hidden_.data_as<bf16>(), muse_vb_logits_.data_as<bf16>(),
+                    b_anchors, b_props, b_samps, b_dists, b_margs);
+                for (size_t i = 0; i < need_gpu_draft.size(); ++i) {
+                    const size_t s = need_gpu_draft[i];
+                    auto& sctx = *ctxs[s];
+                    const int anchor = b_anchors[i];
                     sctx.anchor_token = anchor;
                     sctx.verify_ids.resize(static_cast<size_t>(B));
                     sctx.verify_ids[0] = anchor;
-                    for (int j = 0; j < prop; ++j) sctx.verify_ids[static_cast<size_t>(j + 1)] = props[static_cast<size_t>(j)];
+                    for (int j = 0; j < prop; ++j) {
+                        sctx.verify_ids[static_cast<size_t>(j + 1)] = b_props[i][static_cast<size_t>(j)];
+                    }
                     sctx.block_off = 0;
                     sctx.used_l0_draft = false;
                     sctx.used_prompt_lookup = false;

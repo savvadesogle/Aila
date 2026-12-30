@@ -471,9 +471,15 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 return false;
             };
 
-            // Stage 2B (opt-in AILA_MUSE_VERIFY_BATCH=1): batch c=2..4 DFlash-2 verify
-            // passes (M = 16*c) through oneDNN 3.13.2 so target weights are read 1x per round.
-            if (anchorReq->SupportsPipelineSpecBatchVerify()) {
+            // Stage 2B/2C (opt-in AILA_MUSE_VERIFY_BATCH=1): batch c>=min_c (default 4,
+            // since SpecPingPong wins c=2..3 on 2xA770 while VB1+DB1 wins c=4!).
+            static const size_t s_vb_min_c = []() -> size_t {
+                const char* v = std::getenv("AILA_MUSE_VERIFY_BATCH_MIN_C");
+                if (!v || !*v) return 4;
+                const int n = std::atoi(v);
+                return static_cast<size_t>(std::clamp(n, 2, 4));
+            }();
+            if (anchorReq->SupportsPipelineSpecBatchVerify() && readyQueue.size() >= s_vb_min_c) {
                 for (;;) {
                     std::vector<size_t> batchIdx;
                     std::vector<std::shared_ptr<RequestState>> batchReqs;

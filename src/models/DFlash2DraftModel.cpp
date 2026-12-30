@@ -1485,6 +1485,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
         if (q_aux && (H % 64 == 0)) {
             lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
+            maybe_repack_s4_ba(lw.attn_conv.kernel_proj_nf4);
         } else {
             lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
             lw.attn_conv.kernel_proj.init(ctx, lw.attn_conv.kernel_proj_w, H, conv_proj_out, false, false);
@@ -1493,6 +1494,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
         if (q_aux && (H % 64 == 0)) {
             lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
+            maybe_repack_s4_ba(lw.mlp_conv.kernel_proj_nf4);
         } else {
             lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
             lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
@@ -2192,28 +2194,46 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
     };
 
     const size_t mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+    static const bool s_lp = aila::env::read_flag("AILA_DF2_LPROF", false);
+    double dp[8]{}; // 0:norm 1:conv_p 2:conv_op 3:qkv 4:attn 5:o 6:gu 7:dn
+    using DClk = std::chrono::steady_clock;
+    DClk::time_point dt0{}, dt1{};
+    auto dmark = [&](int k) {
+        if (!s_lp) return;
+        ctx.synchronize();
+        dt1 = DClk::now();
+        if (k >= 0) dp[k] += std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+        dt0 = dt1;
+    };
+    if (s_lp) { ctx.synchronize(); dt0 = DClk::now(); }
+
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
         auto& lw = layers_[static_cast<size_t>(l)];
 
-        // 1. Input RMSNorm -> Attention Grouped Conv prepare
+        // 1. Input RMSNorm -> Attention Grouped Conv prepare (1 batched launch: pos = row % B!)
         ::ops::rms_norm(ctx, batch_h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
-        RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
-                  lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
-        for (int s = 0; s < c; ++s) {
-            const size_t off = static_cast<size_t>(s * B);
-            ::ops::dflash2_grouped_conv_bf16(
-                ctx,
-                batch_normed_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
-                lw.attn_conv.base_kernel.data_as<bf16>(),
-                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(0);
+        if (lw.attn_conv.kernel_proj_nf4.valid() && lw.attn_conv.kernel_proj_nf4.s4_ba) {
+            run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+        } else {
+            RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
+                      lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
         }
+        dmark(1);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_normed_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.attn_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(2);
 
         // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3!)
         run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
         run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
         run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+        dmark(3);
 
         // 3. Per-session Q/K RMSNorm + RoPE + GQA Block Attention
         for (int s = 0; s < c; ++s) {
@@ -2249,39 +2269,44 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
                     cfg_.is_causal, cfg_.sliding_window);
             }
         }
+        dmark(4);
 
-        // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish -> Residual Add
+        // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish (1 batched launch!) -> Residual Add
         run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
-        for (int s = 0; s < c; ++s) {
-            const size_t off = static_cast<size_t>(s * B);
-            ::ops::dflash2_grouped_conv_bf16(
-                ctx,
-                batch_o_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
-                lw.attn_conv.base_kernel.data_as<bf16>(),
-                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
-        }
+        dmark(5);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_o_out_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.attn_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
         ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
                               batch_h_buf_.data_as<bf16>(), mh);
+        dmark(2);
 
-        // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare
+        // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare (1 batched launch!)
         ::ops::rms_norm(ctx, batch_h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
-        RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
-                  lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
-        for (int s = 0; s < c; ++s) {
-            const size_t off = static_cast<size_t>(s * B);
-            ::ops::dflash2_grouped_conv_bf16(
-                ctx,
-                batch_normed_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
-                lw.mlp_conv.base_kernel.data_as<bf16>(),
-                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(0);
+        if (lw.mlp_conv.kernel_proj_nf4.valid() && lw.mlp_conv.kernel_proj_nf4.s4_ba) {
+            run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+        } else {
+            RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
+                      lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
         }
+        dmark(1);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_normed_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.mlp_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(2);
 
         // 6. MLP gate_up (oneDNN m0: bf16 x s4) -> fused SwiGLU+quant+down (oneDNN m1)
         run_onednn_proj(lw.gate_up_nf4, batch_conv_out_buf_, batch_gu_buf_, /*forced_mode=*/0);
+        dmark(6);
         if (!aila::muse::try_onednn_int4sym_swiglu_down_prefill(
                 ctx, batch_gu_buf_, lw.down_proj_nf4.packed, lw.down_proj_nf4.absmax,
                 batch_mlp_out_buf_, M, H, I, 64, lw.down_proj_nf4.s4_ba, /*allow_small_m=*/true)) {
@@ -2289,19 +2314,26 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
             run_onednn_proj(lw.down_proj_nf4, batch_gate_buf_, batch_mlp_out_buf_, /*forced_mode=*/1);
         }
+        dmark(7);
 
-        for (int s = 0; s < c; ++s) {
-            const size_t off = static_cast<size_t>(s * B);
-            ::ops::dflash2_grouped_conv_bf16(
-                ctx,
-                batch_mlp_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                batch_conv_delta_buf_.data_as<bf16>() + off * static_cast<size_t>(conv_out),
-                lw.mlp_conv.base_kernel.data_as<bf16>(),
-                batch_conv_out_buf_.data_as<bf16>() + off * static_cast<size_t>(H),
-                B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
-        }
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_mlp_out_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.mlp_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1);
         ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
                               batch_h_buf_.data_as<bf16>(), mh);
+        dmark(2);
+    }
+    if (s_lp) {
+        static int s_dfn = 0;
+        if (++s_dfn == 5 || s_dfn % 25 == 0) {
+            const double tot = dp[0]+dp[1]+dp[2]+dp[3]+dp[4]+dp[5]+dp[6]+dp[7];
+            AILA_LOG_INFO("[DF2 LProf] c=%d M=%d norm=%.2f conv_p=%.2f conv_op=%.2f qkv=%.2f attn=%.2f o=%.2f gu=%.2f dn=%.2f sum=%.2f ms",
+                          c, M, dp[0], dp[1], dp[2], dp[3], dp[4], dp[5], dp[6], dp[7], tot);
+        }
     }
 
     ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
@@ -2313,6 +2345,109 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         q.memcpy(dst, src, pred_bytes);
     }
     return true;
+}
+
+void DFlash2DraftModel::BatchSelectTokensFromLogits(
+    Context& ctx,
+    const bf16* pred_hidden_dev,
+    const bf16* unary_logits_dev,
+    const std::vector<int32_t>& anchor_token_ids,
+    std::vector<std::vector<int32_t>>& out_tokens,
+    const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
+    std::vector<DFlash2DraftDist*>& out_dists,
+    std::vector<std::vector<float>*>& out_margins) {
+    const int cd = static_cast<int>(anchor_token_ids.size());
+    const int prop = cfg_.num_proposals();
+    const int total_rows = cd * prop;
+    const int K = cfg_.selector_top_k;
+    const int R = cfg_.selector_rank;
+    const int num_chunks = ::ops::dflash2_topk_num_chunks(cfg_.vocab_size);
+    if (batch_topk_cap_rows_ < total_rows) {
+        ctx.synchronize();
+        const int cap = std::max(total_rows, 4 * prop);
+        batch_sel_proj_h_        = Tensor::allocate(ctx, {cap, R}, aila::DType::bf16);
+        batch_topk_scratch_vals_ = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::f32);
+        batch_topk_scratch_ids_  = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::s32);
+        batch_topk_ids_dev_      = Tensor::allocate(ctx, {cap, K}, aila::DType::s32);
+        batch_topk_vals_dev_     = Tensor::allocate(ctx, {cap, K}, aila::DType::f32);
+        batch_topk_cap_rows_ = cap;
+    }
+
+    // 1 single batched top-k launch + 1 single selector projection launch over all cd * prop rows!
+    ::ops::dflash2_row_topk_bf16(
+        ctx, unary_logits_dev, total_rows, cfg_.vocab_size, K,
+        cfg_.output_multiplier, cfg_.final_logit_softcapping,
+        batch_topk_scratch_vals_.data_as<float>(),
+        batch_topk_scratch_ids_.data_as<int32_t>(),
+        batch_topk_ids_dev_.data_as<int32_t>(),
+        batch_topk_vals_dev_.data_as<float>());
+    auto pred_view = Tensor::view(ctx, const_cast<bf16*>(pred_hidden_dev), {total_rows, cfg_.hidden_size}, aila::DType::bf16);
+    RunLinear(ctx, selector_hidden_proj_, selector_hidden_proj_w_,
+              selector_hidden_proj_nf4_, pred_view, batch_sel_proj_h_, total_rows, R, cfg_.hidden_size);
+
+    out_tokens.resize(static_cast<size_t>(cd));
+    const bool host_ready = (pred_codebook_host_ != nullptr);
+    if (host_ready) {
+        std::vector<bf16> proj_h_host(static_cast<size_t>(total_rows) * static_cast<size_t>(R));
+        std::vector<int32_t> cand_ids_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
+        std::vector<float> unary_vals_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
+        // 3 single D2H transfers instead of 3 * cd!
+        ctx.memcpy_d2h(proj_h_host.data(), batch_sel_proj_h_.data(), proj_h_host.size() * sizeof(bf16));
+        ctx.memcpy_d2h(cand_ids_host.data(), batch_topk_ids_dev_.data(), cand_ids_host.size() * sizeof(int32_t));
+        ctx.memcpy_d2h(unary_vals_host.data(), batch_topk_vals_dev_.data(), unary_vals_host.size() * sizeof(float));
+
+        for (int i = 0; i < cd; ++i) {
+            const auto* sp = sample_params[static_cast<size_t>(i)];
+            const bool do_sample = (sp != nullptr && sp->do_sample && sp->rng != nullptr);
+            auto* dist = out_dists[static_cast<size_t>(i)];
+            auto* marg = out_margins[static_cast<size_t>(i)];
+            auto& toks = out_tokens[static_cast<size_t>(i)];
+            toks.resize(static_cast<size_t>(prop));
+            const size_t r_off = static_cast<size_t>(i) * static_cast<size_t>(prop);
+            const bf16* ph = proj_h_host.data() + r_off * static_cast<size_t>(R);
+            const int32_t* cid = cand_ids_host.data() + r_off * static_cast<size_t>(K);
+            const float* uval = unary_vals_host.data() + r_off * static_cast<size_t>(K);
+            if (do_sample) {
+                if (dist) {
+                    dist->top_k = K;
+                    dist->ids.assign(static_cast<size_t>(prop) * static_cast<size_t>(K), -1);
+                    dist->probs.assign(static_cast<size_t>(prop) * static_cast<size_t>(K), 0.0f);
+                    dist->counts.assign(static_cast<size_t>(prop), 0);
+                    dist->confidences.assign(static_cast<size_t>(prop), 0.0f);
+                }
+                ::ops::dflash2_selector_sample_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    sp->inv_temperature, sp->top_k, sp->top_p, sp->banned_tokens, *sp->rng,
+                    toks.data(),
+                    dist ? dist->ids.data() : nullptr,
+                    dist ? dist->probs.data() : nullptr,
+                    dist ? dist->counts.data() : nullptr,
+                    dist ? dist->confidences.data() : nullptr);
+                if (marg) {
+                    if (dist) *marg = dist->confidences;
+                    else marg->clear();
+                }
+            } else {
+                if (marg) marg->resize(static_cast<size_t>(prop));
+                ::ops::dflash2_selector_greedy_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    toks.data(), marg ? marg->data() : nullptr,
+                    sp ? sp->banned_tokens : nullptr);
+            }
+        }
+    } else {
+        for (int i = 0; i < cd; ++i) {
+            const size_t r_off = static_cast<size_t>(i) * static_cast<size_t>(prop);
+            SelectTokensFromLogits(
+                ctx, pred_hidden_dev + r_off * static_cast<size_t>(cfg_.hidden_size),
+                unary_logits_dev + r_off * static_cast<size_t>(cfg_.vocab_size),
+                anchor_token_ids[static_cast<size_t>(i)], out_tokens[static_cast<size_t>(i)],
+                sample_params[static_cast<size_t>(i)], out_dists[static_cast<size_t>(i)],
+                out_margins[static_cast<size_t>(i)]);
+        }
+    }
 }
 
 void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
