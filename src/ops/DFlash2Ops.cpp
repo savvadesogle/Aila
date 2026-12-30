@@ -355,6 +355,83 @@ int dflash2_topk_num_chunks(int vocab_size) {
     return (vocab_size + kTopkChunkSize - 1) / kTopkChunkSize;
 }
 
+bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
+    Context& ctx,
+    bf16* q_all, const bf16* q_norm_weight,
+    bf16* k_all, const bf16* k_norm_weight,
+    int c, int block_size,
+    int num_heads_q, int num_kv_heads,
+    const DFlash2BatchRopeSlots& slots,
+    float rope_theta, float eps) {
+    if (!q_all || !k_all || !q_norm_weight || !k_norm_weight) return false;
+    if (c < 1 || c > DFlash2BatchRopeSlots::kMaxSlots || block_size <= 0 ||
+        num_heads_q <= 0 || num_kv_heads <= 0) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(q_all) |
+          reinterpret_cast<std::uintptr_t>(k_all) |
+          reinterpret_cast<std::uintptr_t>(q_norm_weight) |
+          reinterpret_cast<std::uintptr_t>(k_norm_weight)) & 7u) != 0) {
+        return false;
+    }
+    const float log2_theta_over_64 = std::log2(rope_theta) * 0.015625f;
+    const int per_row_heads = num_heads_q + num_kv_heads;
+    const size_t total_rows = static_cast<size_t>(c) * static_cast<size_t>(block_size);
+    const size_t total_groups = total_rows * static_cast<size_t>(per_row_heads);
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(total_groups * 16u), sycl::range<1>(16u)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            using vec4 = sycl::vec<bf16, 4>;
+            constexpr int kD = 128;
+            constexpr int kHalf = 64;
+            const auto sg = item.get_sub_group();
+            const int lid = static_cast<int>(sg.get_local_linear_id());
+            const int gid = static_cast<int>(item.get_group(0));
+            const int global_row = gid / per_row_heads;
+            const int local_h = gid - global_row * per_row_heads;
+            const int s = global_row / block_size;
+            const int row_in_blk = global_row - s * block_size;
+            const float pos = static_cast<float>(slots.start_pos[s] + row_in_blk);
+
+            const bool is_k = (local_h >= num_heads_q);
+            const int head = is_k ? (local_h - num_heads_q) : local_h;
+            bf16* ptr = is_k
+                ? (k_all + (static_cast<size_t>(global_row) * num_kv_heads + head) * kD)
+                : (q_all + (static_cast<size_t>(global_row) * num_heads_q + head) * kD);
+            const bf16* nw = is_k ? k_norm_weight : q_norm_weight;
+
+            vec4 x0 = reinterpret_cast<const vec4*>(ptr)[lid];
+            vec4 x1 = reinterpret_cast<const vec4*>(ptr + kHalf)[lid];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float v0 = static_cast<float>(x0[kk]);
+                const float v1 = static_cast<float>(x1[kk]);
+                sum_sq = sycl::fma(v0, v0, sum_sq);
+                sum_sq = sycl::fma(v1, v1, sum_sq);
+            }
+            const float inv_rms = sycl::rsqrt(
+                sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{}) * (1.0f / static_cast<float>(kD)) + eps);
+            const vec4 w0 = reinterpret_cast<const vec4*>(nw)[lid];
+            const vec4 w1 = reinterpret_cast<const vec4*>(nw + kHalf)[lid];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lid * 4 + kk;
+                const float a = static_cast<float>(x0[kk]) * inv_rms * static_cast<float>(w0[kk]);
+                const float b = static_cast<float>(x1[kk]) * inv_rms * static_cast<float>(w1[kk]);
+                const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                const float ang = pos * freq;
+                const float cs = sycl::native::cos(ang);
+                const float sn = sycl::native::sin(ang);
+                x0[kk] = bf16(a * cs - b * sn);
+                x1[kk] = bf16(b * cs + a * sn);
+            }
+            reinterpret_cast<vec4*>(ptr)[lid] = x0;
+            reinterpret_cast<vec4*>(ptr + kHalf)[lid] = x1;
+        });
+    return true;
+}
+
 void dflash2_row_topk_bf16(
     Context& ctx,
     const bf16* logits,
@@ -373,15 +450,22 @@ void dflash2_row_topk_bf16(
     }
     const int num_chunks = dflash2_topk_num_chunks(vocab_size);
     constexpr int kWg = 256;
+    constexpr int kNumSg = kWg / 16; // 16 subgroups
 
-    // Stage 1: Per-(row, chunk) top-k over up to 1024 columns
+    // Stage 1: Per-(row, chunk) top-k over up to 1024 columns.
+    // Subgroup-first register reduction cuts barriers 5x vs 8-step SLM tree!
     const size_t total_chunks = static_cast<size_t>(rows) * static_cast<size_t>(num_chunks);
     ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kWg), cgh);
-        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kWg), cgh);
+        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> win_val_sm(sycl::range<1>(1), cgh);
+        sycl::local_accessor<int32_t, 1> win_id_sm(sycl::range<1>(1), cgh);
         cgh.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(total_chunks * kWg), sycl::range<1>(kWg)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
                 const size_t grp = item.get_group(0);
                 const int lid = static_cast<int>(item.get_local_id(0));
                 const int row = static_cast<int>(grp / static_cast<size_t>(num_chunks));
@@ -389,17 +473,28 @@ void dflash2_row_topk_bf16(
                 const int col_base = chunk * kTopkChunkSize;
                 const bf16* row_ptr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
 
-                // Each thread holds 4 elements (256 * 4 = 1024)
+                // Each thread holds 4 elements (coalesced vec4 when aligned).
                 float v[4];
                 int32_t id[4];
-                for (int j = 0; j < 4; ++j) {
-                    const int col = col_base + lid + j * kWg;
-                    if (col < vocab_size) {
-                        v[j] = static_cast<float>(row_ptr[col]);
-                        id[j] = col;
-                    } else {
-                        v[j] = -std::numeric_limits<float>::infinity();
-                        id[j] = vocab_size;
+                const int col0 = col_base + lid * 4;
+                if (col0 + 3 < vocab_size && ((vocab_size & 3) == 0)) {
+                    const auto qv = *reinterpret_cast<const sycl::vec<bf16, 4>*>(row_ptr + col0);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = static_cast<float>(qv[j]);
+                        id[j] = col0 + j;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = col0 + j;
+                        if (col < vocab_size) {
+                            v[j] = static_cast<float>(row_ptr[col]);
+                            id[j] = col;
+                        } else {
+                            v[j] = -std::numeric_limits<float>::infinity();
+                            id[j] = vocab_size;
+                        }
                     }
                 }
 
@@ -407,50 +502,61 @@ void dflash2_row_topk_bf16(
                 for (int t = 0; t < k; ++t) {
                     float best_v = -std::numeric_limits<float>::infinity();
                     int32_t best_id = vocab_size;
+#pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (v[j] > best_v || (v[j] == best_v && id[j] < best_id)) {
                             best_v = v[j];
                             best_id = id[j];
                         }
                     }
-                    sm_val[lid] = best_v;
-                    sm_id[lid] = best_id;
-                    item.barrier(sycl::access::fence_space::local_space);
-                    for (int stride = kWg / 2; stride > 0; stride >>= 1) {
-                        if (lid < stride) {
-                            const float ov = sm_val[lid + stride];
-                            const int32_t oi = sm_id[lid + stride];
-                            if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                                sm_val[lid] = ov;
-                                sm_id[lid] = oi;
-                            }
+                    // Register-only subgroup argmax with lowest-ID tie-break.
+                    const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>{});
+                    const int32_t sg_best_id = sycl::reduce_over_group(
+                        sg, (best_v == sg_max) ? best_id : vocab_size, sycl::minimum<int32_t>{});
+                    if (lane == 0) {
+                        sm_val[sg_id] = sg_max;
+                        sm_id[sg_id] = sg_best_id;
+                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    if (sg_id == 0) {
+                        const float sv = sm_val[lane];
+                        const int32_t si = sm_id[lane];
+                        const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>{});
+                        const int32_t g_id = sycl::reduce_over_group(
+                            sg, (sv == g_max) ? si : vocab_size, sycl::minimum<int32_t>{});
+                        if (lane == 0) {
+                            win_val_sm[0] = g_max;
+                            win_id_sm[0] = g_id;
+                            scratch_vals[out_off + t] = g_max;
+                            scratch_ids[out_off + t] = g_id;
                         }
-                        item.barrier(sycl::access::fence_space::local_space);
                     }
-                    const float win_v = sm_val[0];
-                    const int32_t win_id = sm_id[0];
-                    if (lid == 0) {
-                        scratch_vals[out_off + t] = win_v;
-                        scratch_ids[out_off + t] = win_id;
-                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    const int32_t win_id = win_id_sm[0];
+#pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (id[j] == win_id) {
                             v[j] = -std::numeric_limits<float>::infinity();
                         }
                     }
-                    item.barrier(sycl::access::fence_space::local_space);
                 }
             });
     });
 
-    // Stage 2: Merge all num_chunks * k candidates per row -> final top-k with optional transform
+    // Stage 2: Merge all num_chunks * k candidates per row -> final top-k with optional transform.
+    // Subgroup-first register reduction cuts barriers 5x here too!
     const int n_cand = num_chunks * k;
     ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kWg), cgh);
-        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kWg), cgh);
+        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> win_val_sm(sycl::range<1>(1), cgh);
+        sycl::local_accessor<int32_t, 1> win_id_sm(sycl::range<1>(1), cgh);
         cgh.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
                 const int row = static_cast<int>(item.get_group(0));
                 const int lid = static_cast<int>(item.get_local_id(0));
                 float* rv = scratch_vals + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
@@ -469,34 +575,36 @@ void dflash2_row_topk_bf16(
                             best_pos = idx;
                         }
                     }
-                    sm_val[lid] = best_v;
-                    sm_id[lid] = best_id;
-                    item.barrier(sycl::access::fence_space::local_space);
-                    for (int stride = kWg / 2; stride > 0; stride >>= 1) {
-                        if (lid < stride) {
-                            const float ov = sm_val[lid + stride];
-                            const int32_t oi = sm_id[lid + stride];
-                            if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                                sm_val[lid] = ov;
-                                sm_id[lid] = oi;
-                            }
-                        }
-                        item.barrier(sycl::access::fence_space::local_space);
+                    const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>{});
+                    const int32_t sg_best_id = sycl::reduce_over_group(
+                        sg, (best_v == sg_max) ? best_id : vocab_size, sycl::minimum<int32_t>{});
+                    if (lane == 0) {
+                        sm_val[sg_id] = sg_max;
+                        sm_id[sg_id] = sg_best_id;
                     }
-                    const float win_v = sm_val[0];
-                    const int32_t win_id = sm_id[0];
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    if (sg_id == 0) {
+                        const float sv = sm_val[lane];
+                        const int32_t si = sm_id[lane];
+                        const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>{});
+                        const int32_t g_id = sycl::reduce_over_group(
+                            sg, (sv == g_max) ? si : vocab_size, sycl::minimum<int32_t>{});
+                        if (lane == 0) {
+                            win_val_sm[0] = g_max;
+                            win_id_sm[0] = g_id;
+                            float x = g_max * output_multiplier;
+                            if (softcap > 0.0f) {
+                                x = sycl::tanh(x / softcap) * softcap;
+                            }
+                            out_ids_dev[static_cast<size_t>(row) * k + t] = g_id;
+                            out_vals_dev[static_cast<size_t>(row) * k + t] = x;
+                        }
+                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    const int32_t win_id = win_id_sm[0];
                     if (best_pos >= 0 && best_id == win_id) {
                         rv[best_pos] = -std::numeric_limits<float>::infinity();
                     }
-                    if (lid == 0) {
-                        float x = win_v * output_multiplier;
-                        if (softcap > 0.0f) {
-                            x = sycl::tanh(x / softcap) * softcap;
-                        }
-                        out_ids_dev[static_cast<size_t>(row) * k + t] = win_id;
-                        out_vals_dev[static_cast<size_t>(row) * k + t] = x;
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
                 }
             });
     });

@@ -2152,7 +2152,7 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         batch_gu_buf_         = Tensor::allocate(ctx, {cap, 2 * I}, aila::DType::bf16);
         batch_mlp_out_buf_    = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
         batch_hidden_out_     = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
-        const int64_t part_qh = static_cast<int64_t>(B) * static_cast<int64_t>(cfg_.num_attention_heads) *
+        const int64_t part_qh = static_cast<int64_t>(cap) * static_cast<int64_t>(cfg_.num_attention_heads) *
                                 static_cast<int64_t>(::ops::kDFlash2AttnSplitK);
         batch_attn_partial_o_ = Tensor::allocate(ctx, {part_qh * cfg_.head_dim}, aila::DType::f32);
         batch_attn_partial_m_ = Tensor::allocate(ctx, {part_qh}, aila::DType::f32);
@@ -2235,8 +2235,37 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
         dmark(3);
 
-        // 3. Per-session Q/K RMSNorm + RoPE + GQA Block Attention
-        for (int s = 0; s < c; ++s) {
+        // 3. Batched Q/K RMSNorm + RoPE + GQA Block Attention (Stage 2H: 80->15 launches across 5L!).
+        bool df2_batch_attn_done = false;
+        if (cfg_.head_dim == 128 && B >= 4 && c >= 1 && c <= 4) {
+            ::ops::DFlash2BatchRopeSlots r_slots{};
+            ::ops::DFlash2BatchAttnSlots a_slots{};
+            for (int s = 0; s < c; ++s) {
+                const auto& kv = states[static_cast<size_t>(s)]->layers[static_cast<size_t>(l)];
+                r_slots.start_pos[s] = start_positions[static_cast<size_t>(s)];
+                a_slots.k_cache[s] = kv.k.data_as<bf16>();
+                a_slots.v_cache[s] = kv.v.data_as<bf16>();
+                a_slots.kv_capacity[s] = states[static_cast<size_t>(s)]->kv_capacity;
+            }
+            if (::ops::dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
+                    ctx, batch_q_buf_.data_as<bf16>(), lw.q_norm_w.data_as<bf16>(),
+                    batch_k_cur_buf_.data_as<bf16>(), lw.k_norm_w.data_as<bf16>(),
+                    c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    r_slots, cfg_.rope_theta, cfg_.rms_norm_eps)) {
+                ::ops::dflash2_block_attention_splitk_batch_sycl(
+                    q, batch_q_buf_.data_as<bf16>(),
+                    batch_k_cur_buf_.data_as<bf16>(), batch_v_cur_buf_.data_as<bf16>(),
+                    a_slots, batch_attn_out_buf_.data_as<bf16>(),
+                    batch_prefix_lens_dev_.data_as<int32_t>(),
+                    batch_attn_partial_o_.data_as<float>(),
+                    batch_attn_partial_m_.data_as<float>(),
+                    batch_attn_partial_l_.data_as<float>(),
+                    c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
+                df2_batch_attn_done = true;
+            }
+        }
+        for (int s = 0; !df2_batch_attn_done && s < c; ++s) {
             const size_t off = static_cast<size_t>(s * B);
             const auto& kv = states[static_cast<size_t>(s)]->layers[static_cast<size_t>(l)];
             const int sp = start_positions[static_cast<size_t>(s)];

@@ -99,6 +99,21 @@ void dflash2_add_bf16(
     bf16* dst,
     size_t count);
 
+struct DFlash2BatchRopeSlots {
+    static constexpr int kMaxSlots = 4;
+    int start_pos[kMaxSlots]{};
+};
+
+// Stage 2H: Batched zero-barrier SG16 Q+K RMSNorm + NeoX RoPE (head_dim=128) across c<=4 sessions in ONE launch.
+bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
+    Context& ctx,
+    bf16* q_all, const bf16* q_norm_weight,
+    bf16* k_all, const bf16* k_norm_weight,
+    int c, int block_size,
+    int num_heads_q, int num_kv_heads,
+    const DFlash2BatchRopeSlots& slots,
+    float rope_theta, float eps);
+
 // Row-wise Top-K over [rows, vocab_size] bf16 logits with FP32 comparison and lowest-ID tie-break.
 //   out_ids_host: [rows, k] int32 (pinned host or device accessible)
 //   out_vals_host: [rows, k] float32 (after optional output_multiplier and tanh softcap)
