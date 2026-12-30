@@ -2711,7 +2711,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             } else if (const auto envQ = ReadProcessEnvUtf8("AILA_DFLASH2_QUANT"); envQ && !envQ->empty()) {
                 dfQuant = *envQ;
             } else {
-                _putenv_s("AILA_DFLASH2_QUANT", "nf4");
+                _putenv_s("AILA_DFLASH2_QUANT", "int4sym-all");
             }
             // Reuse outer hasPpMultiGpu resolved from options.env / process env above.
             bool gpuCodebooks = false;

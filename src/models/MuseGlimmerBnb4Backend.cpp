@@ -1386,7 +1386,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             Tensor* lm_w = require_bf16(lm_head_name, cfg.vocab_size, hidden_size_);
             if (!lm_w) return false;
             const bool bf16_scales = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true);
-            const bool want_int4sym_head = aila::env::read_flag("AILA_MUSE_LM_HEAD_INT4SYM", false);
+            const bool want_int4sym_head = aila::env::read_flag("AILA_MUSE_LM_HEAD_INT4SYM", true);
             const bool want_nf4_head = !want_int4sym_head && aila::env::read_flag("AILA_MUSE_LM_HEAD_NF4", false);
             const bool want_q8_head = !want_int4sym_head && !want_nf4_head &&
                 aila::env::read_flag("AILA_MUSE_LM_HEAD_Q8", large_model_embed);

@@ -63,6 +63,12 @@ namespace {
 namespace host = runtime;
 using namespace aila::server::detail;
 
+inline bool IsDeepRingRewindError(const std::exception& e) noexcept {
+    const char* msg = e.what();
+    return msg != nullptr &&
+           std::string_view(msg).find("exceeds the retained sliding ring rewind") != std::string_view::npos;
+}
+
 // P1 prefix-reuse diagnostics (AILA_SERVER_PREFIX_DIAG=1). The server runs at
 // Warning level, so the lines are emitted as warnings; they never change the
 // reuse decision itself.
@@ -3267,8 +3273,14 @@ void RequestRun::Execute() noexcept {
                     if (keepLen > completedTokens.size()) {
                         // Speculative windows can verify tokens ahead of streamed output;
                         // roll back to a verified snapshot within known completedTokens.
-                        const auto trunc = session->Truncate(static_cast<uint32_t>(completedTokens.size()), 5s);
-                        keepLen = trunc.contextLength ? static_cast<size_t>(*trunc.contextLength) : 0;
+                        try {
+                            const auto trunc = session->Truncate(static_cast<uint32_t>(completedTokens.size()), 5s);
+                            keepLen = trunc.contextLength ? static_cast<size_t>(*trunc.contextLength) : 0;
+                        } catch (const std::exception& e) {
+                            if (!IsDeepRingRewindError(e)) throw;
+                            AILA_LOG_INFO("[SessionReuse] tail truncate exceeded sliding ring rewind; dropping cached tail (%s)", e.what());
+                            keepLen = 0;
+                        }
                         if (keepLen == 0 || keepLen > completedTokens.size()) {
                             keep = false;
                         }
@@ -3513,13 +3525,25 @@ void RequestRun::Execute() noexcept {
                 cachedPromptTokens = lcp;
                 truncRestored = lcp;
             } else {
-                const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
                 size_t restored = 0;
-                if (truncated.contextLength && *truncated.contextLength <= lcp) {
-                    restored = *truncated.contextLength;
-                } else {
+                bool fellBackToReset = false;
+                try {
+                    const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
+                    if (truncated.contextLength && *truncated.contextLength <= lcp) {
+                        restored = *truncated.contextLength;
+                    } else {
+                        fellBackToReset = true;
+                    }
+                } catch (const std::exception& e) {
+                    if (!IsDeepRingRewindError(e)) throw;
+                    AILA_LOG_INFO("[SessionReuse] truncate cached_len=%zu lcp=%zu exceeded sliding ring rewind; resetting for full re-prefill",
+                                  cachedLen, lcp);
+                    fellBackToReset = true;
+                }
+                if (fellBackToReset) {
                     if (preservePendingVision) (void)session->Truncate(0, budget);
                     else session->Reset(budget);
+                    restored = 0;
                 }
                 if (prefix_diag_enabled()) {
                     AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
@@ -3632,11 +3656,23 @@ void RequestRun::Execute() noexcept {
                             } else if (pLcp == pLen) {
                                 pCachedTokens = pLcp;
                             } else {
-                                const auto trunc = pSession->Truncate(static_cast<uint32_t>(pLcp), budget);
-                                if (trunc.contextLength && *trunc.contextLength <= pLcp) {
-                                    pCachedTokens = *trunc.contextLength;
-                                } else {
+                                bool fellBackToReset = false;
+                                try {
+                                    const auto trunc = pSession->Truncate(static_cast<uint32_t>(pLcp), budget);
+                                    if (trunc.contextLength && *trunc.contextLength <= pLcp) {
+                                        pCachedTokens = *trunc.contextLength;
+                                    } else {
+                                        fellBackToReset = true;
+                                    }
+                                } catch (const std::exception& e) {
+                                    if (!IsDeepRingRewindError(e)) throw;
+                                    AILA_LOG_INFO("[SessionReuse] PD truncate p_len=%zu p_lcp=%zu exceeded sliding ring rewind; resetting",
+                                                  pLen, pLcp);
+                                    fellBackToReset = true;
+                                }
+                                if (fellBackToReset) {
                                     pSession->Reset(budget);
+                                    pCachedTokens = 0;
                                 }
                             }
                         } else {

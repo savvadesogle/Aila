@@ -174,7 +174,7 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Max context length tracked by MTP before T1 fallback.", ""},
         {"AILA_DFLASH2_MODEL", "Qwen3.8-Flash-Next", "string", "",
          "Opt-in DFlash 2 speculative drafter directory (text-only greedy; supports Qwen4Exp and Qwen3.5).", ""},
-        {"AILA_DFLASH2_QUANT", "Qwen3.8-Flash-Next", "string", "nf4",
+        {"AILA_DFLASH2_QUANT", "Qwen3.8-Flash-Next", "string", "int4sym-all",
          "DFlash 2 drafter weight precision: nf4/q2 (default, saves ~360-725 MiB VRAM), bf16, q1, q3.", ""},
         {"AILA_DFLASH2_GPU_CODEBOOKS", "Qwen3.8-Flash-Next", "bool", "0",
          "Keep DFlash 2 selector codebooks (~242.5 MiB) in VRAM instead of host RAM.", ""},
